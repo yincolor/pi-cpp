@@ -1,0 +1,251 @@
+{
+  "name": "prompt-queue-io",
+  "commands": [
+    {
+      "id": "p01",
+      "type": "prompt",
+      "message": "Reply with the single token: pong"
+    },
+    {
+      "id": "p02",
+      "type": "steer",
+      "message": "queued steer"
+    },
+    {
+      "id": "p03",
+      "type": "follow_up",
+      "message": "queued follow up"
+    },
+    {
+      "id": "p04",
+      "type": "clear_queue"
+    },
+    {
+      "id": "p05",
+      "type": "abort"
+    },
+    {
+      "id": "p06",
+      "type": "abort_bash"
+    },
+    {
+      "id": "p07",
+      "type": "bash",
+      "command": "printf hello"
+    },
+    {
+      "id": "p08",
+      "type": "compact"
+    },
+    {
+      "id": "p09",
+      "type": "export_html"
+    },
+    {
+      "id": "p10",
+      "type": "new_session"
+    },
+    {
+      "id": "p11",
+      "type": "clone"
+    },
+    {
+      "id": "p12",
+      "type": "fork",
+      "entryId": "nonexistent"
+    },
+    {
+      "id": "p13",
+      "type": "switch_session",
+      "sessionPath": "/nonexistent/session.jsonl"
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "command": "prompt",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "disposition": "started"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "steer",
+        "success": true,
+        "shape": {
+          "command": "steer",
+          "data": {
+            "disposition": "queued"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "follow_up",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "disposition": "queued"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "clear_queue",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "followUp": [
+              "string"
+            ],
+            "steering": [
+              "string"
+            ]
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "abort",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "abort_bash",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "bash",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "cancelled": "bool",
+            "exitCode": "number",
+            "output": "string",
+            "truncated": "bool"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "compact",
+        "success": false,
+        "shape": {
+          "command": "string",
+          "error": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "export_html",
+        "success": false,
+        "shape": {
+          "command": "string",
+          "error": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "new_session",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "cancelled": "bool"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "clone",
+        "success": false,
+        "shape": {
+          "command": "string",
+          "error": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "fork",
+        "success": false,
+        "shape": {
+          "command": "string",
+          "error": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "switch_session",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "cancelled": "bool"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      }
+    ],
+    "events": [
+      "agent_start",
+      "turn_start",
+      "message_start",
+      "message_end",
+      "message_start",
+      "message_end",
+      "message_start",
+      "message_update",
+      "message_update",
+      "message_update",
+      "message_end",
+      "turn_end",
+      "agent_end",
+      "agent_settled",
+      "queue_update",
+      "queue_update",
+      "queue_update",
+      "bash_execution_update"
+    ],
+    "ui": []
+  }
+}

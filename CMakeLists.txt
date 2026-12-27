@@ -477,6 +477,9 @@ if(PI_CPP_BUILD_TESTS)
     add_test(NAME rpc
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/rpc_test.py
               $<TARGET_FILE:pi-cpp>)
+    add_test(NAME rpc_conformance
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/rpc_conformance.py
+              --binary $<TARGET_FILE:pi-cpp>)
   else()
     message(WARNING "Python3 not found; skipping mock SSE integration test")
   endif()

@@ -14888,6 +14888,8 @@ def main() -> int:
         test_cli_sessions_and_file_args(binary, server)
         test_reload_hot_reload(binary, server)
         test_settings_themes_keybindings_builtins_and_session_cwd(binary, server)
+        test_rpc_client_compat(binary, server)
+        test_extension_ui_details(binary, server)
     finally:
         server.close()
     for failure in server.failures:
@@ -14898,6 +14900,147 @@ def main() -> int:
         return 1
     print("rpc tests passed")
     return 0
+
+
+def test_rpc_client_compat(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-client-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi", "extensions", "rpc-client-fixture")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    fixture = os.path.join(os.path.dirname(__file__), "fixtures", "rpc", "extensions",
+                           "rpc_client_fixture.js")
+    shutil.copyfile(fixture, os.path.join(ext_dir, "index.js"))
+    env = {**os.environ, "PI_CPP_TEST_BIN": binary, "PI_CPP_TEST_AGENT_DIR": agent_dir}
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                  extra_args=["--approve"], env=env)
+    try:
+        rpc.send({"id": "rc1", "type": "prompt", "message": "/rpcconf-client"})
+        response = None
+        settled = False
+        deadline = time.time() + 20.0
+        while time.time() < deadline and (response is None or not settled):
+            record = rpc.next_record(8.0)
+            if record.get("type") == "response" and record.get("id") == "rc1":
+                response = record
+            elif record.get("type") == "agent_settled":
+                settled = True
+        check(response is not None and response.get("success") is True,
+              f"rpc client command response {response!r}")
+        check(settled, "rpc client command settled")
+        msgs = response_for(rpc, {"id": "rc2", "type": "get_messages"})
+        contents = [content_text(m.get("content")) for m in msgs.get("data", {}).get("messages", [])
+                    if m.get("role") == "user"]
+        payload = next((c for c in contents if c.strip().startswith("RCLIENT|")), None)
+        check(payload is not None, f"rpc client result message missing: {contents!r}")
+        if payload is not None:
+            summary = json.loads(payload.strip()[len("RCLIENT|"):])
+            check(summary.get("nestedStateModel") == "mock-model", f"nested getState {summary!r}")
+            check(summary.get("modelCount") == 1, f"nested models {summary!r}")
+            check(summary.get("commandIsArray") is True, f"nested commands {summary!r}")
+            check(summary.get("entriesKeys") == ["entries", "leafId"], f"nested entries {summary!r}")
+            check("tree" in summary.get("treeKeys", []) and "leafId" in summary.get("treeKeys", []),
+                  f"nested tree {summary!r}")
+            check(summary.get("queueKeys") == ["followUp", "steering"], f"nested queue {summary!r}")
+            check(summary.get("settled") is True, f"nested promptAndWait events {summary!r}")
+            check(summary.get("lastText") == "pong", f"nested last assistant text {summary!r}")
+            check(summary.get("exitErrorMatched") is True, f"nested exit error {summary!r}")
+            check(summary.get("lineStateOk") is True, f"nested jsonl state {summary!r}")
+            check(summary.get("jsonlValue") == "a\u2028b", f"nested jsonl U+2028 {summary!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_extension_ui_details(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-ui-details-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi", "extensions", "rpc-ui-fixture")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    fixture = os.path.join(os.path.dirname(__file__), "fixtures", "rpc", "extensions",
+                           "rpc_ui_fixture.js")
+    shutil.copyfile(fixture, os.path.join(ext_dir, "index.js"))
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                  extra_args=["--approve"])
+    try:
+        rpc.send({"id": "ui1", "type": "prompt", "message": "/rpcconf-ui"})
+        response = None
+        settled = False
+        ui_records = []
+        deadline = time.time() + 15.0
+        while time.time() < deadline and (response is None or not settled):
+            record = rpc.next_record(6.0)
+            rtype = record.get("type")
+            if rtype == "extension_ui_request":
+                ui_records.append(record)
+                method = record.get("method")
+                title = record.get("title")
+                if method == "select":
+                    rpc.send({"type": "extension_ui_response", "id": record.get("id"),
+                              "value": "two", "cancelled": False})
+                elif method == "confirm":
+                    rpc.send({"type": "extension_ui_response", "id": record.get("id"),
+                              "confirmed": True, "cancelled": False})
+                elif method == "editor":
+                    rpc.send({"type": "extension_ui_response", "id": record.get("id"),
+                              "value": "Edited body", "cancelled": False})
+                elif method == "input" and title != "Timeout input":
+                    rpc.send({"type": "extension_ui_response", "id": record.get("id"),
+                              "value": "unexpected", "cancelled": False})
+            elif rtype == "response" and record.get("id") == "ui1":
+                response = record
+            elif rtype == "agent_settled":
+                settled = True
+        check(response is not None and response.get("success") is True,
+              f"ui details command response {response!r}")
+        check(settled, "ui details command settled")
+        by_method = {}
+        for rec in ui_records:
+            by_method.setdefault(rec.get("method"), []).append(rec)
+        notifies = by_method.get("notify", [])
+        check(len(notifies) == 2, f"notify count {notifies!r}")
+        if len(notifies) == 2:
+            check("notifyType" not in notifies[0], f"default notify omits notifyType {notifies[0]!r}")
+            check(notifies[1].get("notifyType") == "warning", f"warning notify {notifies[1]!r}")
+        statuses = by_method.get("setStatus", [])
+        check(len(statuses) == 2, f"setStatus count {statuses!r}")
+        if len(statuses) == 2:
+            check(statuses[1].get("statusKey") == "fixture" and
+                  "statusText" not in statuses[1], f"cleared status {statuses[1]!r}")
+        widgets = by_method.get("setWidget", [])
+        check(len(widgets) == 2, f"setWidget count {widgets!r}")
+        if len(widgets) == 2:
+            check(widgets[1].get("widgetKey") == "fixture" and
+                  "widgetLines" not in widgets[1], f"cleared widget {widgets[1]!r}")
+        checks = by_method.get("set_editor_text", [])
+        check([c.get("text") for c in checks] == ["seed text", "pasted text"],
+              f"set_editor_text sequence {checks!r}")
+        selects = by_method.get("select", [])
+        check(len(selects) == 1 and selects[0].get("timeout") == 100,
+              f"select timeout {selects!r}")
+        confirms = by_method.get("confirm", [])
+        check(len(confirms) == 1 and confirms[0].get("timeout") == 100,
+              f"confirm timeout {confirms!r}")
+        inputs = by_method.get("input", [])
+        check(len(inputs) == 1 and inputs[0].get("title") == "Timeout input" and
+              inputs[0].get("timeout") == 30, f"input timeout {inputs!r}")
+        editors = by_method.get("editor", [])
+        check(len(editors) == 1 and editors[0].get("prefill") == "prefill",
+              f"editor details {editors!r}")
+        msgs = response_for(rpc, {"id": "ui2", "type": "get_messages"})
+        contents = [content_text(m.get("content")) for m in msgs.get("data", {}).get("messages", [])
+                    if m.get("role") == "user"]
+        payload = next((c for c in contents if c.strip().startswith("UIFIX|")), "")
+        check(payload.strip() == "UIFIX|undefined|false|undefined|two|true|undefined|Edited body|false",
+              f"ui result payload {payload!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
 
 
 if __name__ == "__main__":

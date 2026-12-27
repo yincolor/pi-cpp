@@ -588,7 +588,11 @@
   session services 细节。
 - B3 纯类型导出（`AgentSessionEvent`/`Extension`/`ExtensionAPI`/各 Hook/Event/ToolInput/ToolOptions/
   Result 等约 60+ type-only）：ts-strip 剥离，非实质差距。
-- B4 明确不做：modes（`RpcClient`/`InteractiveMode`/`runPrintMode`/`runRpcMode`/`main`/
+- ✅ RPC 模式 SDK 兼容（2026-12-31）：`@earendil-works/pi-coding-agent/rpc-entry` 与 `RpcClient`
+  已补齐（全部命令方法、事件监听、请求超时、退出错误、JSONL 行读取与 U+2028 安全）；
+  `scripts/rpc_conformance.py` + 3 组 fixtures 覆盖全部 33 命令与扩展 UI 并纳入 ctest；
+  扩展 UI 细节（pre-abort、input timeout、notify/status/widget 可选字段省略、pasteToEditor）已对齐。
+- B4 明确不做：modes（`InteractiveMode`/`runPrintMode`/`runRpcMode`/`main`/
   `JsonAgentSessionEvent`）、TUI 深度组件库与主题（`LoginDialogComponent`/`FooterComponent`/
   `SessionSelectorComponent`/`TreeSelectorComponent`/`renderDiff`/`initTheme`/完整 `Theme`/
   `SettingsSelectorComponent`/`OAuthSelectorComponent` 等）、session-export/export-html、clipboard。
@@ -687,7 +691,8 @@
 ### 明确不做（B3/B4）
 
 - B3 type-only 导出：由 ts-strip 剥离，非运行时目标；
-- B4：modes（`RpcClient`/`InteractiveMode`/`main`）、TUI 深度组件库/主题、session-export/clipboard。
+- B4：modes（`InteractiveMode`/`runPrintMode`/`runRpcMode`/`main`；`RpcClient`/`rpc-entry` 已补齐）、
+  TUI 深度组件库/主题、session-export/clipboard。
 
 ## 常用验证
 

@@ -1,7 +1,7 @@
 # pi-cpp vs 原版 pi-agent 差距审计与补足计划
 
 > 基线：pi-cpp 为 C++17 重实现，行为基准 `tmp/pi-1.11.0`（pi-agent）。当前构建无告警、
-> `ctest` 12/12、`rpc_test.py` 全绿、`compare_rpc.py` 6 records 0 diff、QuickJS 扩展
+> `ctest` 13/13（含 rpc_conformance）、`rpc_test.py` 全绿、`compare_rpc.py` 6 records 0 diff、QuickJS 扩展
 > examples 70/70 event_errors=0、静态导出审计 0 missing。
 >
 > 结论概览：核心自动化/协议矩阵/TUI/扩展运行时/MCP/packages 主体已接近 parity；本轮已完成
@@ -84,7 +84,7 @@
 
 ## 八、补足优先级（建议顺序）
 
-1. **已有测试基线**：Linux 构建无告警、`ctest` 12/12、`rpc_test.py` 全绿；`compare_rpc.py` 需
+1. **已有测试基线**：Linux 构建无告警、`ctest` 13/13（含全量 RPC conformance fixtures）、`rpc_test.py` 全绿；`compare_rpc.py` 需
    修采样窗口（真实 HOME 下 0.2s grace 未收齐 agent events）。
 2. **真实验收（按可用账号）**：DeepSeek key 已通过 `real_provider_e2e.py`；其他 provider 暂按用户
    条件只复刻逻辑不实测，待有 key/账号后补真实 OAuth/MCP/`update models`。
@@ -93,6 +93,9 @@
    Windows 实机与 tag Release 流程待最终确认；Windows/macOS 安装包不在当前范围。
 
 ## 九、明确不做（不变）
+
+> 已移出明确不做：RPC 模式 SDK 兼容（`rpc-entry`/`RpcClient`）与全量 RPC conformance fixtures、
+> 扩展 UI 协议细节补齐（2026-12-31）。
 
 themes、ACP、PowerShell、MCPApps UI、pi-rust native 扩展协议、
 TUI 真 overlay/坐标焦点/完整主题组件库/富编辑器、TUI Markdown 表格/链接/斜体与选择器搜索、

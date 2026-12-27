@@ -1,0 +1,113 @@
+{
+  "name": "extension-ui",
+  "extension": "extensions/rpc_ui_fixture.js",
+  "ui_timeout_title": "Timeout input",
+  "commands": [
+    {
+      "id": "u01",
+      "type": "prompt",
+      "message": "/rpcconf-ui"
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "command": "prompt",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "disposition": "handled"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      }
+    ],
+    "events": [
+      "agent_start",
+      "turn_start",
+      "message_start",
+      "message_end",
+      "message_start",
+      "message_end",
+      "message_start",
+      "message_update",
+      "message_update",
+      "message_update",
+      "message_end",
+      "turn_end",
+      "agent_end",
+      "agent_settled"
+    ],
+    "ui": [
+      {
+        "message": "string",
+        "method": "notify"
+      },
+      {
+        "message": "string",
+        "method": "notify",
+        "notifyType": "warning"
+      },
+      {
+        "method": "setStatus",
+        "statusKey": "string",
+        "statusText": "string"
+      },
+      {
+        "method": "setStatus",
+        "statusKey": "string"
+      },
+      {
+        "method": "setWidget",
+        "widgetKey": "string",
+        "widgetLines": [
+          "string"
+        ]
+      },
+      {
+        "method": "setWidget",
+        "widgetKey": "string"
+      },
+      {
+        "method": "setTitle",
+        "title": "string"
+      },
+      {
+        "method": "set_editor_text",
+        "text": "string"
+      },
+      {
+        "method": "set_editor_text",
+        "text": "string"
+      },
+      {
+        "method": "select",
+        "options": [
+          "string"
+        ],
+        "timeout": "number",
+        "title": "string"
+      },
+      {
+        "message": "string",
+        "method": "confirm",
+        "timeout": "number",
+        "title": "string"
+      },
+      {
+        "method": "input",
+        "placeholder": "string",
+        "timeout": "number",
+        "title": "string"
+      },
+      {
+        "method": "editor",
+        "prefill": "string",
+        "title": "string"
+      }
+    ]
+  }
+}

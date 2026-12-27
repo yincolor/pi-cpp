@@ -1,0 +1,423 @@
+{
+  "name": "state-and-models",
+  "commands": [
+    {
+      "id": "s01",
+      "type": "get_state"
+    },
+    {
+      "id": "s02",
+      "type": "get_available_models"
+    },
+    {
+      "id": "s03",
+      "type": "set_model",
+      "provider": "mock",
+      "modelId": "mock-model"
+    },
+    {
+      "id": "s04",
+      "type": "cycle_model"
+    },
+    {
+      "id": "s05",
+      "type": "set_thinking_level",
+      "level": "off"
+    },
+    {
+      "id": "s06",
+      "type": "cycle_thinking_level"
+    },
+    {
+      "id": "s07",
+      "type": "get_available_thinking_levels"
+    },
+    {
+      "id": "s08",
+      "type": "set_steering_mode",
+      "mode": "all"
+    },
+    {
+      "id": "s09",
+      "type": "set_follow_up_mode",
+      "mode": "one-at-a-time"
+    },
+    {
+      "id": "s10",
+      "type": "set_auto_compaction",
+      "enabled": true
+    },
+    {
+      "id": "s11",
+      "type": "set_auto_retry",
+      "enabled": true
+    },
+    {
+      "id": "s12",
+      "type": "abort_retry"
+    },
+    {
+      "id": "s13",
+      "type": "set_session_name",
+      "name": "conformance"
+    },
+    {
+      "id": "s14",
+      "type": "get_session_stats"
+    },
+    {
+      "id": "s15",
+      "type": "get_last_assistant_text"
+    },
+    {
+      "id": "s16",
+      "type": "get_messages"
+    },
+    {
+      "id": "s17",
+      "type": "get_commands"
+    },
+    {
+      "id": "s18",
+      "type": "get_entries"
+    },
+    {
+      "id": "s19",
+      "type": "get_tree"
+    },
+    {
+      "id": "s20",
+      "type": "get_fork_messages"
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "command": "get_state",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "autoCompactionEnabled": "bool",
+            "followUpMode": "one-at-a-time",
+            "isCompacting": "bool",
+            "isStreaming": "bool",
+            "messageCount": "number",
+            "model": {
+              "api": "string",
+              "baseUrl": "string",
+              "contextWindow": "number",
+              "cost": {
+                "cacheRead": "number",
+                "cacheWrite": "number",
+                "input": "number",
+                "output": "number"
+              },
+              "id": "<str>",
+              "input": [
+                "string"
+              ],
+              "maxTokens": "number",
+              "name": "string",
+              "provider": "string",
+              "reasoning": "bool",
+              "type": "string"
+            },
+            "pendingMessageCount": "number",
+            "sessionId": "<str>",
+            "steeringMode": "one-at-a-time",
+            "thinkingLevel": "off"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_available_models",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "models": [
+              {
+                "api": "string",
+                "baseUrl": "string",
+                "contextWindow": "number",
+                "cost": {
+                  "cacheRead": "number",
+                  "cacheWrite": "number",
+                  "input": "number",
+                  "output": "number"
+                },
+                "id": "<str>",
+                "input": [
+                  "string"
+                ],
+                "maxTokens": "number",
+                "name": "string",
+                "provider": "string",
+                "reasoning": "bool",
+                "type": "string"
+              }
+            ]
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "set_model",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "api": "string",
+            "baseUrl": "string",
+            "contextWindow": "number",
+            "cost": {
+              "cacheRead": "number",
+              "cacheWrite": "number",
+              "input": "number",
+              "output": "number"
+            },
+            "id": "<str>",
+            "input": [
+              "string"
+            ],
+            "maxTokens": "number",
+            "name": "string",
+            "provider": "string",
+            "reasoning": "bool",
+            "type": "string"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "cycle_model",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "set_thinking_level",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "cycle_thinking_level",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_available_thinking_levels",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "levels": [
+              "off"
+            ]
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "set_steering_mode",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "set_follow_up_mode",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "set_auto_compaction",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "set_auto_retry",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "abort_retry",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "set_session_name",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_session_stats",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "assistantMessages": "number",
+            "contextUsage": {
+              "contextWindow": "number",
+              "percent": "number",
+              "tokens": "number"
+            },
+            "cost": "number",
+            "sessionId": "<str>",
+            "tokens": {
+              "cacheRead": "number",
+              "cacheWrite": "number",
+              "input": "number",
+              "output": "number",
+              "total": "number"
+            },
+            "toolCalls": "number",
+            "toolResults": "number",
+            "totalMessages": "number",
+            "userMessages": "number"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_last_assistant_text",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "text": "null"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_messages",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "messages": []
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_commands",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "commands": []
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_entries",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "entries": [],
+            "leafId": "null"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_tree",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "branchSummarySkipPrompt": "bool",
+            "leafId": "null",
+            "tree": []
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_fork_messages",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "messages": []
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      }
+    ],
+    "events": [
+      "session_info_changed"
+    ],
+    "ui": []
+  }
+}

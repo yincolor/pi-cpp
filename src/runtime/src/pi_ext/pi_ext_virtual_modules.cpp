@@ -1597,6 +1597,7 @@ class URL {
       ui: {
         theme: noopTheme,
         select: async (title, options, opts) => {
+          if (opts && opts.signal && opts.signal.aborted) return undefined;
           const value = callHost("ui.select", {
             title: String(title),
             options: Array.isArray(options) ? options.map(String) : [],
@@ -1605,16 +1606,19 @@ class URL {
           return value === null || value === undefined ? undefined : value;
         },
         confirm: async (title, message, opts) => {
+          if (opts && opts.signal && opts.signal.aborted) return false;
           return !!callHost("ui.confirm", {
             title: String(title),
             message: String(message),
             timeout: opts && opts.timeout,
           });
         },
-        input: async (title, placeholder) => {
+        input: async (title, placeholder, opts) => {
+          if (opts && opts.signal && opts.signal.aborted) return undefined;
           const value = callHost("ui.input", {
             title: String(title),
             placeholder: placeholder === undefined ? undefined : String(placeholder),
+            timeout: opts && opts.timeout,
           });
           return value === null || value === undefined ? undefined : value;
         },
@@ -1628,13 +1632,13 @@ class URL {
         notify: (message, notifyType) => {
           callHost("ui.notify", {
             message: String(message),
-            notifyType: notifyType ? String(notifyType) : "info",
+            notifyType: notifyType === undefined ? undefined : String(notifyType),
           });
         },
         setStatus: (statusKey, statusText) => {
           callHost("ui.setStatus", {
             statusKey: String(statusKey),
-            statusText: statusText === undefined ? "" : String(statusText),
+            statusText: statusText === undefined ? undefined : String(statusText),
           });
         },
         setWidget: (widgetKey, lines, opts) => {
@@ -1648,15 +1652,14 @@ class URL {
                 widgetPlacement: opts && opts.placement,
               });
             } catch (error) {
-              callHost("ui.setWidget", { widgetKey: String(widgetKey), widgetLines: [], widgetPlacement: opts && opts.placement });
+              callHost("ui.setWidget", { widgetKey: String(widgetKey), widgetPlacement: opts && opts.placement });
             }
             return;
           }
-          callHost("ui.setWidget", {
-            widgetKey: String(widgetKey),
-            widgetLines: Array.isArray(lines) ? lines.map(String) : (lines === undefined || lines === null ? [] : [String(lines)]),
-            widgetPlacement: opts && opts.placement,
-          });
+          const payload = { widgetKey: String(widgetKey), widgetPlacement: opts && opts.placement };
+          if (Array.isArray(lines)) payload.widgetLines = lines.map(String);
+          else if (lines !== undefined && lines !== null) payload.widgetLines = [String(lines)];
+          callHost("ui.setWidget", payload);
         },
         setTitle: (title) => { callHost("ui.setTitle", { title: String(title) }); },
         setEditorText: (text) => { callHost("ui.setEditorText", { text: String(text) }); },
@@ -1726,7 +1729,7 @@ class URL {
             } catch (_) { callHost("ui.setHeader", { lines: [] }); }
           } else callHost("ui.setHeader", { lines: null });
         },
-        pasteToEditor: (text) => { callHost("ui.pasteToEditor", { text: String(text) }); },
+        pasteToEditor: (text) => { callHost("ui.setEditorText", { text: String(text) }); },
         getEditorText: () => { const v = callHost("ui.getEditorText", {}); return typeof v === "string" ? v : ""; },
         addAutocompleteProvider: (factory) => {
           if (typeof factory !== "function") return;
@@ -1738,13 +1741,12 @@ class URL {
           state.editorComponent = null;
           callHost("ui.setEditorComponent", { enabled: !!state.editorFactory });
         },
-        getEditorComponent: () => state.editorFactory || undefined,
+        getEditorComponent: () => undefined,
         setToolsExpanded: (expanded) => { callHost("ui.setToolsExpanded", { expanded: !!expanded }); },
         getToolsExpanded: () => false,
-        theme: noopTheme,
         getAllThemes: () => [],
         getTheme: () => undefined,
-        setTheme: () => ({ success: false, error: "Themes are not supported in pi-cpp" }),
+        setTheme: () => ({ success: false, error: "Theme switching not supported in RPC mode" }),
       },
     };
     return ctx;
@@ -5561,7 +5563,412 @@ export const defaultExport = {};
 export default { Text, Box, Spacer, Container, HStack, VStack, TruncatedText, Input, Editor, CustomEditor, SelectList, SettingsList, Markdown, Loader, CancellableLoader, Image, MouseRegion, ScrollView, TUI, Key, matchesKey, parseKey, decodePrintableKey, isKeyRelease, visibleWidth, truncateToWidth, wrapTextWithAnsi, getCapabilities };
 )PIJS";
 
+const char* kPiRpcClient = R"PIJS(import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
+
+export function serializeJsonLine(value) {
+  return `${JSON.stringify(value)}\n`;
+}
+
+export function attachJsonlLineReader(stream, onLine) {
+  const decoder = new StringDecoder("utf8");
+  let buffer = "";
+  const emitLine = (line) => {
+    onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
+  };
+  const onData = (chunk) => {
+    const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+    let start = 0;
+    for (let newlineIndex = text.indexOf("\n"); newlineIndex !== -1; newlineIndex = text.indexOf("\n", start)) {
+      const line = buffer + text.slice(start, newlineIndex);
+      buffer = "";
+      start = newlineIndex + 1;
+      emitLine(line);
+    }
+    buffer += text.slice(start);
+  };
+  const onEnd = () => {
+    const line = buffer + decoder.end();
+    buffer = "";
+    if (line.length > 0) emitLine(line);
+  };
+  stream.on("data", onData);
+  stream.on("end", onEnd);
+  return () => {
+    stream.off("data", onData);
+    stream.off("end", onEnd);
+  };
+}
+
+function isJavaScriptEntry(path) {
+  return typeof path === "string" && /\.(?:[cm]?js|ts)$/i.test(path);
+}
+
+export class RpcClient {
+  constructor(options = {}) {
+    this.process = null;
+    this.stopReadingStdout = null;
+    this.eventListeners = [];
+    this.pendingRequests = new Map();
+    this.requestId = 0;
+    this.stderr = "";
+    this.exitError = null;
+    this.options = options || {};
+  }
+
+  async start() {
+    if (this.process) throw new Error("Client already started");
+    this.exitError = null;
+    const cliPath = this.options.cliPath ?? "dist/cli.js";
+    const args = ["--mode", "rpc"];
+    if (this.options.provider) args.push("--provider", this.options.provider);
+    if (this.options.model) args.push("--model", this.options.model);
+    if (this.options.args) args.push(...this.options.args);
+    const spawnOptions = {
+      cwd: this.options.cwd,
+      env: { ...process.env, ...(this.options.env || {}) },
+      stdio: ["pipe", "pipe", "pipe"],
+    };
+    const childProcess = isJavaScriptEntry(cliPath)
+      ? spawn("node", [cliPath, ...args], spawnOptions)
+      : spawn(cliPath, args, spawnOptions);
+    this.process = childProcess;
+    if (childProcess.stderr) {
+      childProcess.stderr.on("data", (data) => {
+        this.stderr += data.toString();
+        try { process.stderr.write(data); } catch (_) {}
+      });
+    }
+    childProcess.once("exit", (code, signal) => {
+      if (this.process !== childProcess) return;
+      const error = this.createProcessExitError(code, signal);
+      this.exitError = error;
+      this.rejectPendingRequests(error);
+    });
+    childProcess.once("error", (error) => {
+      if (this.process !== childProcess) return;
+      const message = error && error.message !== undefined ? error.message : String(error);
+      const processError = new Error(`Agent process error: ${message}. Stderr: ${this.stderr}`);
+      this.exitError = processError;
+      this.rejectPendingRequests(processError);
+    });
+    if (childProcess.stdin) {
+      childProcess.stdin.on("error", (error) => {
+        if (this.process !== childProcess) return;
+        const message = error && error.message !== undefined ? error.message : String(error);
+        const stdinError = this.exitError ?? new Error(`Agent process stdin error: ${message}. Stderr: ${this.stderr}`);
+        this.exitError = stdinError;
+        this.rejectPendingRequests(stdinError);
+      });
+    }
+    if (childProcess.stdout) {
+      this.stopReadingStdout = attachJsonlLineReader(childProcess.stdout, (line) => {
+        this.handleLine(line);
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (this.process.exitCode !== null && this.process.exitCode !== undefined) {
+      const error = this.exitError ?? this.createProcessExitError(this.process.exitCode, this.process.signalCode);
+      this.exitError = error;
+      throw error;
+    }
+  }
+
+  async stop() {
+    if (!this.process) return;
+    const child = this.process;
+    if (this.stopReadingStdout) { this.stopReadingStdout(); this.stopReadingStdout = null; }
+    try { child.kill("SIGTERM"); } catch (_) {}
+    await new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch (_) {}
+        resolve();
+      }, 1000);
+      child.once("exit", () => { clearTimeout(timeout); resolve(); });
+    });
+    this.process = null;
+    this.pendingRequests.clear();
+  }
+
+  onEvent(listener) {
+    this.eventListeners.push(listener);
+    return () => {
+      const index = this.eventListeners.indexOf(listener);
+      if (index !== -1) this.eventListeners.splice(index, 1);
+    };
+  }
+
+  getStderr() { return this.stderr; }
+
+  async prompt(message, images, streamingBehavior) {
+    const response = await this.send({ type: "prompt", message, images, streamingBehavior });
+    return this.getData(response).disposition;
+  }
+
+  async steer(message, images) {
+    const response = await this.send({ type: "steer", message, images });
+    return this.getData(response).disposition;
+  }
+
+  async followUp(message, images) {
+    const response = await this.send({ type: "follow_up", message, images });
+    return this.getData(response).disposition;
+  }
+
+  async abort() { await this.send({ type: "abort" }); }
+
+  async clearQueue() {
+    const response = await this.send({ type: "clear_queue" });
+    return this.getData(response);
+  }
+
+  async newSession(parentSession) {
+    const response = await this.send({ type: "new_session", parentSession });
+    return this.getData(response);
+  }
+
+  async getState() {
+    const response = await this.send({ type: "get_state" });
+    return this.getData(response);
+  }
+
+  async setModel(provider, modelId) {
+    const response = await this.send({ type: "set_model", provider, modelId });
+    return this.getData(response);
+  }
+
+  async cycleModel() {
+    const response = await this.send({ type: "cycle_model" });
+    return this.getData(response);
+  }
+
+  async getAvailableModels() {
+    const response = await this.send({ type: "get_available_models" });
+    return this.getData(response).models;
+  }
+
+  async setThinkingLevel(level) {
+    await this.send({ type: "set_thinking_level", level });
+  }
+
+  async cycleThinkingLevel() {
+    const response = await this.send({ type: "cycle_thinking_level" });
+    return this.getData(response);
+  }
+
+  async getAvailableThinkingLevels() {
+    const response = await this.send({ type: "get_available_thinking_levels" });
+    return this.getData(response).levels;
+  }
+
+  async setSteeringMode(mode) {
+    await this.send({ type: "set_steering_mode", mode });
+  }
+
+  async setFollowUpMode(mode) {
+    await this.send({ type: "set_follow_up_mode", mode });
+  }
+
+  async compact(customInstructions) {
+    const response = await this.send({ type: "compact", customInstructions });
+    return this.getData(response);
+  }
+
+  async setAutoCompaction(enabled) {
+    await this.send({ type: "set_auto_compaction", enabled });
+  }
+
+  async setAutoRetry(enabled) {
+    await this.send({ type: "set_auto_retry", enabled });
+  }
+
+  async abortRetry() { await this.send({ type: "abort_retry" }); }
+
+  async bash(command) {
+    const response = await this.send({ type: "bash", command });
+    return this.getData(response);
+  }
+
+  async abortBash() { await this.send({ type: "abort_bash" }); }
+
+  async getSessionStats() {
+    const response = await this.send({ type: "get_session_stats" });
+    return this.getData(response);
+  }
+
+  async exportHtml(outputPath) {
+    const response = await this.send({ type: "export_html", outputPath });
+    return this.getData(response);
+  }
+
+  async switchSession(sessionPath) {
+    const response = await this.send({ type: "switch_session", sessionPath });
+    return this.getData(response);
+  }
+
+  async fork(entryId) {
+    const response = await this.send({ type: "fork", entryId });
+    return this.getData(response);
+  }
+
+  async clone() {
+    const response = await this.send({ type: "clone" });
+    return this.getData(response);
+  }
+
+  async getForkMessages() {
+    const response = await this.send({ type: "get_fork_messages" });
+    return this.getData(response).messages;
+  }
+
+  async getEntries(since) {
+    const response = await this.send({ type: "get_entries", since });
+    return this.getData(response);
+  }
+
+  async getTree() {
+    const response = await this.send({ type: "get_tree" });
+    return this.getData(response);
+  }
+
+  async getLastAssistantText() {
+    const response = await this.send({ type: "get_last_assistant_text" });
+    return this.getData(response).text;
+  }
+
+  async setSessionName(name) {
+    await this.send({ type: "set_session_name", name });
+  }
+
+  async getMessages() {
+    const response = await this.send({ type: "get_messages" });
+    return this.getData(response).messages;
+  }
+
+  async getCommands() {
+    const response = await this.send({ type: "get_commands" });
+    return this.getData(response).commands;
+  }
+
+  waitForIdle(timeout = 60000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        unsubscribe();
+        reject(new Error(`Timeout waiting for agent to become idle. Stderr: ${this.stderr}`));
+      }, timeout);
+      const unsubscribe = this.onEvent((event) => {
+        if (event && event.type === "agent_settled") {
+          clearTimeout(timer);
+          unsubscribe();
+          resolve();
+        }
+      });
+    });
+  }
+
+  collectEvents(timeout = 60000) {
+    return new Promise((resolve, reject) => {
+      const events = [];
+      const timer = setTimeout(() => {
+        unsubscribe();
+        reject(new Error(`Timeout collecting events. Stderr: ${this.stderr}`));
+      }, timeout);
+      const unsubscribe = this.onEvent((event) => {
+        events.push(event);
+        if (event && event.type === "agent_settled") {
+          clearTimeout(timer);
+          unsubscribe();
+          resolve(events);
+        }
+      });
+    });
+  }
+
+  async promptAndWait(message, images, timeout = 60000) {
+    const eventsPromise = this.collectEvents(timeout);
+    await this.prompt(message, images);
+    return eventsPromise;
+  }
+
+  handleLine(line) {
+    try {
+      const data = JSON.parse(line);
+      if (data.type === "response" && data.id && this.pendingRequests.has(data.id)) {
+        const pending = this.pendingRequests.get(data.id);
+        this.pendingRequests.delete(data.id);
+        pending.resolve(data);
+        return;
+      }
+      for (const listener of [...this.eventListeners]) listener(data);
+    } catch (_) {}
+  }
+
+  createProcessExitError(code, signal) {
+    return new Error(`Agent process exited (code=${code} signal=${signal}). Stderr: ${this.stderr}`);
+  }
+
+  rejectPendingRequests(error) {
+    for (const pending of this.pendingRequests.values()) pending.reject(error);
+    this.pendingRequests.clear();
+  }
+
+  async send(command) {
+    const childProcess = this.process;
+    const stdin = childProcess && childProcess.stdin;
+    if (!childProcess || !stdin) throw new Error("Client not started");
+    if (this.exitError) throw this.exitError;
+    if (childProcess.exitCode !== null && childProcess.exitCode !== undefined) {
+      const error = this.createProcessExitError(childProcess.exitCode, childProcess.signalCode);
+      this.exitError = error;
+      throw error;
+    }
+    if (stdin.destroyed || !stdin.writable) {
+      const error = new Error(`Agent process stdin is not writable. Stderr: ${this.stderr}`);
+      this.exitError = error;
+      throw error;
+    }
+    const id = `req_${++this.requestId}`;
+    const fullCommand = { ...command, id };
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.pendingRequests.delete(id);
+        reject(new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.stderr}`));
+      }, 30000);
+      this.pendingRequests.set(id, {
+        resolve: (response) => { clearTimeout(timeout); resolve(response); },
+        reject: (error) => { clearTimeout(timeout); reject(error); },
+      });
+      try {
+        stdin.write(serializeJsonLine(fullCommand));
+      } catch (error) {
+        const writeError = error instanceof Error ? error : new Error(String(error));
+        const pending = this.pendingRequests.get(id);
+        this.pendingRequests.delete(id);
+        if (pending) pending.reject(writeError);
+      }
+    });
+  }
+
+  getData(response) {
+    if (!response.success) throw new Error(response.error);
+    return response.data;
+  }
+}
+
+export default { RpcClient, serializeJsonLine, attachJsonlLineReader };
+)PIJS";
+
+const char* kPiRpcEntry = R"PIJS(import { RpcClient } from "@earendil-works/pi-coding-agent/rpc-client";
+export { RpcClient };
+export const RPC_ENTRY = true;
+export function runRpcEntry() {
+  throw new Error("rpc-entry cannot launch the CLI inside the pi-cpp extension runtime; start pi-cpp with --mode rpc instead");
+}
+export default { RpcClient, RPC_ENTRY, runRpcEntry };
+)PIJS";
+
 const char* kPiCodingAgent = R"PIJS(import { Text, Box, Container, Editor, CustomEditor } from "@earendil-works/pi-tui";
+import { RpcClient } from "@earendil-works/pi-coding-agent/rpc-client";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, streamSimple as aiStreamSimple, completeSimple as aiCompleteSimple, getCurrentSystemMessage as aiGetCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { randomUUID as nodeRandomUUID } from "node:crypto";
@@ -11560,8 +11967,8 @@ export class AgentSession {
     this._listeners.clear();
   }
 }
-export { Text, Box, Editor, CustomEditor };
-export default { VERSION, CURRENT_SESSION_VERSION, VIRTUAL_MODEL_STATE_ENTRY, migrateSessionEntries, getLatestCompactionEntry, buildContextEntries, createSyntheticSourceInfo, readStoredCredential, hasTrustRequiringProjectResources, createLocalBashOperations, Theme, buildSessionProjection, estimateTokens, shouldCompact, convertToLlm, defineTool, getAgentDir, getPackageDir, withFileMutationQueue, formatReadLineRange, formatDimensionNote, convertToPng, resizeImage, parseFrontmatter, stripFrontmatter, parseSessionEntries, parseArgs, DefaultResourceLoader, DefaultPackageManager, ProjectTrustStore, ModelRuntime, ModelRegistry, clearApiKeyCache, CredentialSynchronizationError, resolveModelReference, resolveModelScopeFromModels, resolveModelScopeWithDiagnostics, resolveCliModel, findExactModelReferenceMatch, ModelSelectorComponent, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, sessionEntryToContextMessages, truncateToVisualLines, createAgentSession, createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime, AgentSessionRuntime, SessionImportFileNotFoundError, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, loadExtensionsCached, loadExtensionFromFactory, wrapRegisteredTool, wrapRegisteredTools, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeType, detectSupportedImageMimeTypeFromFile, createMcpExtension, loadMcpConfig, createCodemodeExtension, createToolSearchExtension, getSelectListTheme, UserMessageComponent, AssistantMessageComponent, CustomMessageComponent, ToolExecutionComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, SkillInvocationMessageComponent, CONFIG_DIR_NAME, SHELL_COMMAND_ENV_VAR, POWERSHELL_ARGS, getShellConfig, getPowerShellConfig, cacheShellConfig, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, estimateContextTokens, estimateProjectedContextTokens, findTurnStartIndex, findCutPoint, prepareCompaction, compact, generateSummary, generateSummaryWithUsage, generateBranchSummary, collectEntriesForBranchSummary, prepareBranchEntries, serializeConversation, SUMMARIZATION_SYSTEM_PROMPT, createFileOps, extractFileOpsFromMessage, computeFileLists, formatFileOperations };
+export { Text, Box, Editor, CustomEditor, RpcClient };
+export default { VERSION, CURRENT_SESSION_VERSION, VIRTUAL_MODEL_STATE_ENTRY, RpcClient, migrateSessionEntries, getLatestCompactionEntry, buildContextEntries, createSyntheticSourceInfo, readStoredCredential, hasTrustRequiringProjectResources, createLocalBashOperations, Theme, buildSessionProjection, estimateTokens, shouldCompact, convertToLlm, defineTool, getAgentDir, getPackageDir, withFileMutationQueue, formatReadLineRange, formatDimensionNote, convertToPng, resizeImage, parseFrontmatter, stripFrontmatter, parseSessionEntries, parseArgs, DefaultResourceLoader, DefaultPackageManager, ProjectTrustStore, ModelRuntime, ModelRegistry, clearApiKeyCache, CredentialSynchronizationError, resolveModelReference, resolveModelScopeFromModels, resolveModelScopeWithDiagnostics, resolveCliModel, findExactModelReferenceMatch, ModelSelectorComponent, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, sessionEntryToContextMessages, truncateToVisualLines, createAgentSession, createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime, AgentSessionRuntime, SessionImportFileNotFoundError, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, loadExtensionsCached, loadExtensionFromFactory, wrapRegisteredTool, wrapRegisteredTools, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeType, detectSupportedImageMimeTypeFromFile, createMcpExtension, loadMcpConfig, createCodemodeExtension, createToolSearchExtension, getSelectListTheme, UserMessageComponent, AssistantMessageComponent, CustomMessageComponent, ToolExecutionComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, SkillInvocationMessageComponent, CONFIG_DIR_NAME, SHELL_COMMAND_ENV_VAR, POWERSHELL_ARGS, getShellConfig, getPowerShellConfig, cacheShellConfig, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, estimateContextTokens, estimateProjectedContextTokens, findTurnStartIndex, findCutPoint, prepareCompaction, compact, generateSummary, generateSummaryWithUsage, generateBranchSummary, collectEntriesForBranchSummary, prepareBranchEntries, serializeConversation, SUMMARIZATION_SYSTEM_PROMPT, createFileOps, extractFileOpsFromMessage, computeFileLists, formatFileOperations };
 )PIJS";
 
 const char* kPiDurable = R"PIJS(
@@ -19704,7 +20111,8 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-agent-core/package.json", kPiPackageJsonAgent);
   modules.addSource("@earendil-works/pi-tui", kPiTui);
   modules.addSource("@earendil-works/pi-coding-agent", kPiCodingAgent);
-  modules.addSource("@earendil-works/pi-coding-agent/rpc-entry", kEmptyModule);
+  modules.addSource("@earendil-works/pi-coding-agent/rpc-client", kPiRpcClient);
+  modules.addSource("@earendil-works/pi-coding-agent/rpc-entry", kPiRpcEntry);
   modules.addSource("@earendil-works/pi-coding-agent/package.json", kPiPackageJsonCoding);
   modules.addSource("@earendil-works/pi-durable", kPiDurable);
   modules.addSource("@earendil-works/pi-durable/package.json", kPiPackageJsonDurable);
@@ -19807,6 +20215,7 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("@mariozechner/pi-agent-core/package.json", "@earendil-works/pi-agent-core/package.json");
   modules.addAlias("@mariozechner/pi-tui", "@earendil-works/pi-tui");
   modules.addAlias("@mariozechner/pi-coding-agent", "@earendil-works/pi-coding-agent");
+  modules.addAlias("@mariozechner/pi-coding-agent/rpc-client", "@earendil-works/pi-coding-agent/rpc-client");
   modules.addAlias("@mariozechner/pi-coding-agent/rpc-entry", "@earendil-works/pi-coding-agent/rpc-entry");
   modules.addAlias("@mariozechner/pi-coding-agent/package.json", "@earendil-works/pi-coding-agent/package.json");
   modules.addAlias("@mariozechner/pi-durable", "@earendil-works/pi-durable");

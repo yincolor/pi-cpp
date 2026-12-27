@@ -3626,6 +3626,9 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
           placeholder && placeholder->isString()) {
         request.set("placeholder", placeholder->asString());
       }
+      if (const Json* timeout = params.find("timeout"); timeout && timeout->isNumber()) {
+        request.set("timeout", *timeout);
+      }
       Json result = invokeUi(method, request);
       if (result.isObject() && result.find("value") && result.find("value")->isString()) {
         return Json(result.find("value")->asString());
@@ -3645,10 +3648,16 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
     }
     if (op == "ui.notify") {
       request.set("message", jsonString(params, "message"));
-      request.set("notifyType", jsonString(params, "notifyType", "info"));
+      if (const Json* notifyType = params.find("notifyType");
+          notifyType && notifyType->isString()) {
+        request.set("notifyType", notifyType->asString());
+      }
     } else if (op == "ui.setStatus") {
       request.set("statusKey", jsonString(params, "statusKey"));
-      request.set("statusText", jsonString(params, "statusText"));
+      if (const Json* statusText = params.find("statusText");
+          statusText && statusText->isString()) {
+        request.set("statusText", statusText->asString());
+      }
     } else if (op == "ui.setWidget") {
       request.set("widgetKey", jsonString(params, "widgetKey"));
       if (const Json* lines = params.find("widgetLines"); lines && lines->isArray()) {

@@ -3139,8 +3139,10 @@ class RpcServer {
                              std::to_string(nextUiRequestId_.fetch_add(1)));
         event.set("method", "notify");
         event.set("message", params.stringOr("message"));
-        const std::string notifyType = params.stringOr("notifyType", "info");
-        event.set("notifyType", notifyType.empty() ? "info" : notifyType);
+        if (const Json* notifyType = params.find("notifyType");
+            notifyType && notifyType->isString()) {
+          event.set("notifyType", notifyType->asString());
+        }
         emitLine(event);
       }
       return Json::object();

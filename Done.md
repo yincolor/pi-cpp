@@ -2959,3 +2959,20 @@
   `CFG_TOOL_PROBE`/`CWD_TOOL_PROBE` 分支；`tests/test_tools.cpp::testToolExecutionContext` 覆盖 cwd、模型能力与
   read structuredContent；`cmake --build build -j2`、`ctest --test-dir build --output-on-failure` 12/12 通过
   （rpc 126.65s），`git diff --check` 通过。
+
+## 2026-12-31 — RPC SDK 兼容、全量 RPC conformance fixtures 与扩展 UI 细节
+
+- **RpcClient / rpc-entry**：`src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp` 新增 `RpcClient` 虚拟模块与
+  `@earendil-works/pi-coding-agent/rpc-entry`（含 `@mariozechner/*` 别名），实现全部核心命令方法、事件监听、
+  请求超时、进程退出/错误诊断、`promptAndWait`/`waitForIdle`/`collectEvents`，以及 LF 分帧、CRLF 清理、
+  UTF-8 分片与 U+2028 安全的 JSONL 行读取（`RPC_ENTRY = true`）。
+- **扩展 UI 细节**：修复 `select/confirm/input` 的 pre-aborted signal 短路、`input` timeout 透传，
+  默认 `notify` 省略 `notifyType`、`setStatus/setWidget` 清除字段省略、`pasteToEditor` 委托
+  `set_editor_text`、`getEditorComponent` 返回 undefined、`setTheme` 返回失败对象；TUI 保留原有扩展 UI 事件。
+- **Conformance fixtures**：新增 `scripts/rpc_conformance.py`（录制/回放/归一化、`--filter`、33 命令覆盖检查）与
+  `tests/fixtures/rpc/{01_state_models,02_prompt_queue_io,03_extension_ui}.json` 及扩展夹具
+  `rpc_client_fixture.js`/`rpc_ui_fixture.js`；CMake 新增 `rpc_conformance` 测试；新增
+  `tests/rpc_test.py::test_rpc_client_compat` 与 `test_extension_ui_details`。
+- **文档**：`GAPS.md`、`ToDo.md`、`docs/gap-analysis.md` 更新；新增 `docs/rpc-conformance.md`。
+- **验证**：`cmake --build build -j2 --target pi-cpp` 成功；`ctest --test-dir build --output-on-failure`
+  13/13 通过（rpc 113.84s，rpc_conformance 1.55s）；已还原 tracked pyc。
