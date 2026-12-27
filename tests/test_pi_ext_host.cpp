@@ -1,0 +1,1748 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "pi_ext/pi_ext_host.hpp"
+#include "js/js_runtime.hpp"
+#include "pi/agent/types.hpp"
+#include "pi/ai/json.hpp"
+
+namespace fs = std::filesystem;
+using pi::ai::Json;
+using pi::runtime::detail::PiExtHost;
+
+namespace {
+std::string readText(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  std::string out((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return out;
+}
+bool waitForFile(const fs::path& path, std::string* out, const std::string& needle) {
+  for (int i = 0; i < 200; ++i) {
+    std::string text = readText(path);
+    if (text.find(needle) != std::string::npos) {
+      *out = text;
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  *out = readText(path);
+  return false;
+}
+std::string contentText(const std::vector<pi::ai::ContentBlock>& content) {
+  for (const auto& block : content) {
+    if (block.type == pi::ai::ContentType::Text) return block.text;
+  }
+  return {};
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  bool ok = true;
+  auto check = [&](bool cond, const char* label) {
+    if (!cond) {
+      std::cerr << "pi_ext check failed: " << label << "\n";
+      ok = false;
+    }
+  };
+  std::error_code ec;
+  const fs::path temp = fs::temp_directory_path(ec) / ("pi_ext_test_" + std::to_string(
+      static_cast<long long>(std::chrono::steady_clock::now().time_since_epoch().count())));
+  const fs::path work = temp / "work";
+  const fs::path agent = temp / "agent";
+  const fs::path extDir = work / ".pi" / "extensions" / "test-ext";
+  fs::create_directories(extDir);
+  fs::create_directories(agent);
+
+  const std::string tsExt = R"TS(
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+export default function testExtension(pi: ExtensionAPI) {
+  pi.registerTool({
+    name: "ext_echo",
+    label: "Echo",
+    description: "Echo text",
+    parameters: Type.Object({
+      text: Type.String({ description: "text" }),
+      count: Type.Optional(Type.Number()),
+    }),
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      onUpdate({ content: [{ type: "text", text: "partial" }] });
+      return {
+        content: [{ type: "text", text: toolCallId + ":" + params.text + ":" + (params.count ?? 0) + ":" + ctx.cwd }],
+        details: { echoed: params.text },
+      };
+    },
+  });
+  pi.registerCommand("echo", {
+    description: "Echo command",
+    argumentHint: "<text>",
+    async handler(args, ctx) {
+      const picked = await ctx.ui.select("Pick one", ["one", "two"]);
+      ctx.ui.notify("picked:" + picked, "info");
+      const confirmed = await ctx.ui.confirm("Confirm", "ok?");
+      return "CMD:" + args.trim() + ":" + picked + ":" + confirmed + ":" + process.platform;
+    },
+  });
+  pi.on("session_start", (event, ctx) => {
+    fs.writeFileSync(path.join(ctx.cwd, "session_start.txt"), event.type + ":" + event.reason);
+  });
+  pi.on("custom_event", async (event) => {
+    fs.writeFileSync(path.join(process.cwd(), "custom_event.txt"), JSON.stringify(event));
+  });
+}
+)TS";
+  {
+    std::ofstream out(extDir / "index.ts");
+    out << tsExt;
+  }
+  // user-scope JS extension with package.json pi.extensions
+  const fs::path userExt = agent / "extensions" / "user-pack";
+  fs::create_directories(userExt);
+  {
+    std::ofstream out(userExt / "package.json");
+    out << R"({"name":"user-pack","pi":{"extensions":["src/main.js"]}})";
+    fs::create_directories(userExt / "src");
+    std::ofstream main(userExt / "src" / "main.js");
+    main << "export default function (pi) {\n"
+         << "  pi.registerCommand('user-cmd', { description: 'user cmd', handler: async () => 'USER:' + (await pi.getCommands()).length });\n"
+         << "}\n";
+  }
+
+  std::vector<std::string> uiMethods;
+  std::vector<Json> uiParams;
+  PiExtHost host(work.string(), agent.string(), true, {"bash"}, {}, {}, {}, true);
+  host.setUiHandler([&](const std::string& method, const Json& params) {
+    uiMethods.push_back(method);
+    uiParams.push_back(params);
+    if (method == "ui/select") {
+      Json out = Json::object();
+      out.set("value", "two");
+      out.set("cancelled", false);
+      return out;
+    }
+    if (method == "ui/confirm") {
+      Json out = Json::object();
+      out.set("confirmed", true);
+      return out;
+    }
+    return Json::object();
+  });
+  check(host.loadedCount() == 2, "loaded project + user extension");
+  check(host.tools().size() == 1, "one registered tool");
+  if (!host.tools().empty()) {
+    auto tool = host.tools()[0];
+    check(tool->name() == "ext_echo", "tool name");
+    check(tool->description() == "Echo text", "tool description");
+    Json params = tool->parameters();
+    check(params.at("type").asString() == "object", "schema object");
+    check(params.at("properties").at("text").at("type").asString() == "string", "schema property");
+    check(params.at("required").isArray() && params.at("required").asArray().size() == 1 &&
+              params.at("required").asArray()[0].asString() == "text",
+          "schema required excludes optional");
+    std::vector<std::string> updates;
+    pi::agent::CancelToken cancel;
+    Json args = Json::parse(R"({"text":"hello","count":2})");
+    const auto result = tool->execute("call-1", args, cancel, [&](const pi::agent::ToolResult& partial) {
+      updates.push_back(contentText(partial.content));
+    });
+    check(!result.isError, "tool result ok");
+    check(contentText(result.content) == "call-1:hello:2:" + work.string(),
+          "tool result content");
+    check(result.details.isObject() && result.details.at("echoed").asString() == "hello",
+          "tool result details");
+    check(!updates.empty() && updates[0] == "partial", "tool update callback");
+  }
+  check(host.hasCommand("echo"), "command registered");
+  check(host.hasCommand("user-cmd"), "user package command registered");
+  check(host.commands().size() == 2, "two commands");
+  {
+    Json context = Json::object();
+    context.set("cwd", work.string());
+    context.set("sessionId", "sess-1");
+    pi::agent::CancelToken cancel;
+    Json result = host.executeCommand("echo", "  abc ", "/echo abc", context, &cancel);
+    check(result.isString() &&
+              result.asString().find("CMD:abc:two:true:linux") != std::string::npos,
+          "command result + ui select/confirm");
+    check(!uiMethods.empty() && uiMethods[0] == "ui/select", "ui select invoked");
+    check(uiParams.size() >= 2 && uiParams[1].stringOr("message") == "picked:two",
+          "ui notify invoked");
+    Json userResult = host.executeCommand("user-cmd", "", "/user-cmd", context, &cancel);
+    check(userResult.isString() && userResult.asString().rfind("USER:2", 0) == 0,
+          "user command result with getCommands count");
+  }
+  host.emitEvent("session_start", Json::parse(R"({"reason":"startup"})"));
+  std::string eventText;
+  check(waitForFile(work / "session_start.txt", &eventText, "session_start:startup"),
+        "session_start event wrote file");
+  host.emitEvent("custom_event", Json::parse(R"({"value":42})"));
+  std::string customText;
+  check(waitForFile(work / "custom_event.txt", &customText, "\"value\":42"),
+        "custom event wrote file");
+  check(customText.find("\"type\":\"custom_event\"") != std::string::npos,
+        "custom event includes type");
+
+  // Trust gating: project extensions are skipped when project is untrusted.
+  {
+    PiExtHost untrusted(work.string(), agent.string(), true, {}, {}, {}, {}, false);
+    check(untrusted.loadedCount() == 1, "only user extension loads when untrusted");
+    check(!untrusted.hasCommand("echo"), "project command skipped when untrusted");
+    check(untrusted.hasCommand("user-cmd"), "user command still loads when untrusted");
+  }
+  // Disabled host loads nothing.
+  {
+    PiExtHost disabled(work.string(), agent.string(), false, {}, {}, {}, {}, true);
+    check(disabled.loadedCount() == 0 && disabled.tools().empty(), "disabled loads nothing");
+  }
+  // Extra path + excluded path + reserved tool conflict.
+  {
+    const fs::path extra = temp / "extra-ext.js";
+    {
+      std::ofstream out(extra);
+      out << "export default function (pi) {\n"
+          << "  pi.registerTool({ name: 'bash', description: 'conflict', parameters: { type: 'object' } });\n"
+          << "  pi.registerTool({ name: 'extra_tool', description: 'extra', parameters: { type: 'object', properties: {} }, execute: async () => ({ content: [{ type: 'text', text: 'EXTRA' }] }) });\n"
+          << "}\n";
+    }
+    const fs::path extraWork = temp / "extra_work";
+    const fs::path extraAgent = temp / "extra_agent";
+    fs::create_directories(extraWork);
+    fs::create_directories(extraAgent);
+    PiExtHost extraHost(extraWork.string(), extraAgent.string(), true, {"bash"}, {extra.string()}, {}, {}, true);
+    check(extraHost.loadedCount() == 1, "extra path loaded");
+    check(extraHost.tools().size() == 1 && extraHost.tools()[0]->name() == "extra_tool",
+          "reserved tool conflict skipped, extra tool exposed");
+    if (!extraHost.tools().empty()) {
+      pi::agent::CancelToken cancel;
+      auto r = extraHost.tools()[0]->execute("id", Json::object(), cancel, {});
+      check(contentText(r.content) == "EXTRA", "extra tool executes");
+    }
+  }
+
+  // M3 Node built-in coverage through a real JS extension command.
+  {
+    const fs::path m3Work = temp / "m3_work";
+    const fs::path m3Agent = temp / "m3_agent";
+    const fs::path m3Ext = m3Work / ".pi" / "extensions" / "m3-ext";
+    fs::create_directories(m3Ext);
+    fs::create_directories(m3Agent);
+    const std::string m3Js = R"M3JS(
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
+import * as crypto from "node:crypto";
+import * as zlib from "node:zlib";
+import * as qs from "node:querystring";
+import { StringDecoder } from "node:string_decoder";
+import { performance, PerformanceObserver } from "node:perf_hooks";
+import * as stream from "node:stream";
+import * as consumers from "node:stream/consumers";
+import { ReadableStream } from "node:stream/web";
+import { URL, URLSearchParams, pathToFileURL, fileURLToPath, domainToASCII, domainToUnicode } from "node:url";
+import { parseArgs, styleText, MIMEType, debuglog, stripVTControlCharacters } from "node:util";
+import { execFileSync, execFile, spawn } from "node:child_process";
+import * as readline from "node:readline";
+import * as readlinePromises from "node:readline/promises";
+import { createRequire } from "node:module";
+import { Console as CustomConsole } from "node:console";
+import { createHistogram, monitorEventLoopDelay } from "node:perf_hooks";
+import { test as registerNodeTest, mock as nodeMock, run as runNodeTests } from "node:test";
+import * as punycode from "node:punycode";
+import punycodeDefault from "node:punycode";
+import { spawnSync } from "node:child_process";
+import assert from "node:assert";
+import * as types from "node:util/types";
+import { isBuiltin, builtinModules } from "node:module";
+import * as constants from "node:constants";
+import { setTimeout as delay } from "node:timers/promises";
+import { promises as fsp } from "node:fs";
+import { contentText, getDeclaredTools, renderSystemMessageUpdate, createAssistantMessageEventStream, validateToolArguments, validateToolCall } from "@earendil-works/pi-ai";
+import { Agent, AgentHarness, InMemorySessionRepo, runToolCall, wrapToolDefinition, streamProxy } from "@earendil-works/pi-agent-core";
+import { Theme, buildSessionProjection, convertToLlm, estimateTokens, shouldCompact, formatDimensionNote, parseSessionEntries, resizeImage, convertToPng, AgentSession, createAgentSession, SessionManager, ModelRuntime, DefaultResourceLoader, SettingsManager, createReadTool, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, prepareCompaction, compact, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, generateSummary, generateSummaryWithUsage, generateBranchSummary, prepareBranchEntries, collectEntriesForBranchSummary, serializeConversation, ProjectTrustStore, createToolSearchExtension, createCodemodeExtension, createMcpExtension, loadMcpConfig, DefaultPackageManager, getAgentDir, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, wrapRegisteredTool, wrapRegisteredTools, ModelRegistry, resolveCliModel, resolveModelScopeWithDiagnostics, AgentSessionRuntime, createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeTypeFromFile, detectSupportedImageMimeType } from "@earendil-works/pi-coding-agent";
+import { defineDoc, defineTask, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { ERR_PI_UNSUPPORTED, UNSUPPORTED_MODULES, UNSUPPORTED_APIS, DIFFERENCES, unsupportedError } from "pi:unsupported";
+
+export default function m3Extension(pi) {
+  pi.registerFlag("m3-str-flag", { type: "string" });
+  pi.registerFlag("m3-bool-flag", { type: "boolean", default: true });
+  pi.registerCommand("m3", {
+    description: "node builtins check",
+    async handler(args, ctx) {
+      const out = {};
+      const b = Buffer.from("héllo wörld");
+      out.buf = [b.length, b.toString("hex"), Buffer.from("hello").toString("base64"),
+        Buffer.from([251, 255, 254]).toString("base64url"),
+        Buffer.from("aGVsbG8=", "base64").toString(), Buffer.from("ÿ", "latin1")[0],
+        Buffer.concat([Buffer.from("ab"), Buffer.from("cd")]).toString(),
+        Buffer.from("hi", "utf16le").toString("hex")];
+      const n = Buffer.alloc(16);
+      n.writeUInt32BE(0xdeadbeef, 0); n.writeInt16LE(-2, 4); n.writeDoubleLE(1.5, 8);
+      out.nums = [n.readUInt32BE(0), n.readInt16LE(4), n.readDoubleLE(8), n.readUIntBE(0, 3), n.readIntLE(4, 2)];
+      out.big = Buffer.from([1, 0, 0, 0, 0, 0, 0, 0]).readBigUInt64LE(0).toString();
+      out.fill = Buffer.alloc(5, "ab").toString();
+      const w = Buffer.alloc(4);
+      out.write = [w.write("€€", 0), w.toString("hex")];
+      out.bytes = [Buffer.byteLength("€"), Buffer.byteLength("aGk=", "base64"), Buffer.isEncoding("UTF-8"), Buffer.isEncoding("nope")];
+      out.swap = Buffer.from([1, 2, 3, 4]).swap16().toString("hex");
+      out.copy = (() => { const t = Buffer.alloc(4); Buffer.from("xyz").copy(t, 1); return t.toString("hex"); })();
+      out.index = [b.indexOf("l"), b.lastIndexOf("l"), b.includes("wör")];
+      const sd = new StringDecoder("utf8");
+      out.sd = [sd.write(Buffer.from([0xe2])), sd.write(Buffer.from([0x82, 0xac])), sd.end()];
+      const sd64 = new StringDecoder("base64");
+      out.sd64 = sd64.write(Buffer.from("ab")) + "|" + sd64.end();
+      out.qs = [qs.stringify({ a: 1, b: "x y", c: [1, 2] }), JSON.stringify(qs.parse("a=1&a=2&b=x+y"))];
+      const em = new EventEmitter(); const seen = [];
+      em.on("e", (v) => seen.push(["on", v]));
+      em.prependListener("e", (v) => seen.push(["pre", v]));
+      em.once("e", (v) => seen.push(["once", v]));
+      em.emit("e", 1); em.emit("e", 2);
+      out.events = [seen, em.listenerCount("e"), em.eventNames()];
+      const u = new URL("https://example.com/a/b?x=1&x=2#h");
+      u.searchParams.set("y", "a b");
+      out.url = [u.protocol, u.hostname, u.pathname, u.searchParams.getAll("x"), u.search,
+        fileURLToPath(pathToFileURL("/tmp/a b")), new URLSearchParams("a=1&b=2").get("b"),
+        new URLSearchParams({ x: "y z" }).toString()];
+      out.crypto = [
+        crypto.createHash("sha256").update("hello").digest("hex"),
+        crypto.createHash("sha1").update("hello").digest("hex"),
+        crypto.createHmac("sha256", "key").update("hello").digest("hex"),
+        crypto.pbkdf2Sync("password", "salt", 2, 16, "sha256").toString("hex"),
+        crypto.timingSafeEqual(Buffer.from("ab"), Buffer.from("ab")),
+        crypto.randomBytes(4).length, crypto.randomUUID().length,
+        Buffer.isBuffer(crypto.createHash("sha256").update("x").digest()),
+      ];
+      const gz = zlib.gzipSync(Buffer.from("hello zlib"));
+      const def = zlib.deflateSync(Buffer.from("hello zlib"));
+      out.zlib = [zlib.gunzipSync(gz).toString(), zlib.inflateSync(def).toString(), zlib.unzipSync(gz).toString(),
+        gz.length > 0 && def.length > 0];
+      const t0 = performance.now();
+      performance.mark("m1");
+      const measure = performance.measure("x", "m1");
+      out.perf = [typeof t0, measure.name, typeof (new PerformanceObserver(() => {})).observe];
+      out.stream = await consumers.text(stream.Readable.from(["a", "b"]));
+      const pt = new stream.PassThrough(); const chunks = [];
+      pt.on("data", (c) => chunks.push(Buffer.from(c).toString()));
+      pt.write("x"); pt.end("y");
+      await delay(1);
+      out.pt = chunks.join("");
+      const rs = new ReadableStream({ start(c) { c.enqueue("a"); c.enqueue("b"); c.close(); } });
+      let webOut = ""; for await (const chunk of rs) webOut += chunk;
+      out.web = webOut;
+      const tmpf = path.join(process.cwd(), "m3-tmp.txt");
+      await fsp.writeFile(tmpf, "data");
+      out.fs = [await fsp.readFile(tmpf, "utf8"), fs.statSync(tmpf).isFile()];
+      fs.unlinkSync(tmpf);
+      const tmp2 = path.join(process.cwd(), "m3-extra.txt");
+      fs.writeFileSync(tmp2, "abcdef"); fs.truncateSync(tmp2, 3);
+      out.fs2 = fs.readFileSync(tmp2, "utf8");
+      fs.unlinkSync(tmp2);
+      const sp = spawnSync("sh", ["-c", "printf out; printf err >&2"], { encoding: "utf8" });
+      out.child = [sp.status, sp.stdout, sp.stderr];
+      assert.strictEqual(1, 1);
+      assert.deepStrictEqual({ a: [1] }, { a: [1] });
+      let threw = false;
+      try { assert.strictEqual(1, 2); } catch (e) { threw = e.code === "ERR_ASSERTION"; }
+      out.misc = [threw, types.isPromise(Promise.resolve()), types.isUint8Array(new Uint8Array(1)),
+        isBuiltin("node:fs"), builtinModules.includes("zlib"), constants.ENOENT,
+        await delay(1, "v"), typeof console.log, typeof globalThis.fetch, typeof globalThis.Headers,
+        typeof globalThis.Response, typeof globalThis.Blob, typeof globalThis.FormData];
+      const fsBase = path.join(process.cwd(), "m3-fs-more");
+      fs.rmSync(fsBase, { recursive: true, force: true });
+      fs.mkdirSync(path.join(fsBase, "src", "sub"), { recursive: true });
+      fs.writeFileSync(path.join(fsBase, "a.js"), "a");
+      fs.writeFileSync(path.join(fsBase, "src", "b.ts"), "b");
+      fs.writeFileSync(path.join(fsBase, "src", "sub", "c.ts"), "c");
+      fs.writeFileSync(path.join(fsBase, "src", ".dot.ts"), "d");
+      const globRes = fs.globSync("**/*.ts", { cwd: fsBase });
+      const globDot = fs.globSync("**/*.ts", { cwd: fsBase, dot: true });
+      fs.cpSync(path.join(fsBase, "src"), path.join(fsBase, "copy"), { recursive: true });
+      const cpText = fs.readFileSync(path.join(fsBase, "copy", "sub", "c.ts"), "utf8");
+      const fsBlob = await fs.openAsBlob(path.join(fsBase, "a.js"));
+      const fsBlobText = await fsBlob.text();
+      const fsPromises = await import("node:fs/promises");
+      out.fs_more = [
+        globRes.join(","), globDot.join(","), cpText, fsBlobText,
+        typeof fs.realpathSync.native, fs.realpathSync.native(fsBase) === fs.realpathSync(fsBase),
+        typeof fs.watch, typeof fs.watchFile, typeof fs.unwatchFile,
+        fs.lstatSync(path.join(fsBase, "a.js")).mtimeMs > 0,
+        typeof fsPromises.glob, typeof fsPromises.cp,
+      ];
+      fs.rmSync(fsBase, { recursive: true, force: true });
+      out.path_win32 = [
+        path.win32.sep, path.win32.delimiter,
+        path.win32.join("C:\\foo", "bar", "..\\baz"),
+        path.win32.resolve("C:\\foo", "bar", "..\\baz"),
+        path.win32.relative("C:\\foo\\bar", "C:\\foo\\baz\\qux"),
+        path.win32.normalize("C:/foo//bar"),
+        path.win32.dirname("\\\\server\\share\\dir\\file"),
+        path.win32.basename("C:\\foo\\bar.txt"),
+        path.win32.extname("C:\\foo\\bar.txt"),
+        path.win32.isAbsolute("C:foo"),
+        path.win32.parse("C:\\foo\\bar.txt").root,
+        path.win32.toNamespacedPath("C:\\foo\\bar"),
+        path.win32.matchesGlob("C:\\foo\\a.ts", "C:\\foo\\*.ts"),
+      ];
+      const pa = parseArgs({ args: ["--foo", "1", "-bc", "x", "--bar=2", "pos"], options: {
+        foo: { type: "string", short: "f" }, bar: { type: "string" },
+        b: { type: "boolean", short: "b" }, c: { type: "string", short: "c" },
+        def: { type: "boolean", default: true },
+      }, allowPositionals: true });
+      let paErr = "";
+      try { parseArgs({ args: ["--bad"], options: {} }); } catch (e) { paErr = e.code; }
+      const paNeg = parseArgs({ args: ["--no-flag"], options: { flag: { type: "boolean" } }, allowNegative: true }).values.flag;
+      const mt = new MIMEType("text/plain; charset=utf-8");
+      const mime1 = [mt.type, mt.subtype, mt.essence, mt.params.get("charset"), String(mt)].join("|");
+      mt.params.set("charset", "latin1");
+      const mime2 = String(mt);
+      const style1 = styleText("red", "hi", { validateStream: false });
+      const style2 = styleText(["red", "bold"], "hi", { validateStream: false });
+      const stylePlain = styleText("red", "hi");
+      const dbg = debuglog("pi-test");
+      let asyncExec = [false, ""];
+      await new Promise((resolve) => {
+        execFile("sh", ["-c", "printf z"], { encoding: "utf8" }, (err, stdout) => {
+          asyncExec = [!!err, String(stdout)];
+          resolve();
+        });
+      });
+      const directOut = execFileSync("sh", ["-c", "printf 'a b'"], { encoding: "utf8" });
+      const envOut = execFileSync("sh", ["-c", "printf \"$PI_CHILD_ENV\""], { encoding: "utf8", env: { PATH: process.env.PATH || "", PI_CHILD_ENV: "envok" } });
+      const maxErr = spawnSync("sh", ["-c", "printf 123456"], { encoding: "utf8", maxBuffer: 3 }).error;
+      const timerHandle = setTimeout(() => {}, 1);
+      const timerUnref = typeof timerHandle.unref === "function" && typeof timerHandle.ref === "function";
+      clearTimeout(timerHandle);
+      out.flags = [String(pi.getFlag("m3-str-flag")), String(pi.getFlag("m3-bool-flag")), String(pi.getFlag("m3-missing-flag")), timerUnref];
+      const spawnRes = await new Promise((resolve) => {
+        const child = spawn("sh", ["-c", "while IFS= read -r line; do echo out:$line; done; echo err:done >&2"], { stdio: ["pipe", "pipe", "pipe"] });
+        let so = "", se = "", spawnEvt = false;
+        child.on("spawn", () => { spawnEvt = true; child.stdin.write("hello\n"); child.stdin.end(); });
+        child.stdout.on("data", (c) => { so += String(c); });
+        child.stderr.on("data", (c) => { se += String(c); });
+        child.on("close", (code) => resolve([spawnEvt, so.trim(), se.trim(), code]));
+        child.on("error", (e) => resolve([false, String(e), "", -1]));
+      });
+      out.spawn_child = spawnRes;
+      {
+        const cloned = structuredClone({ a: [1, { b: 2 }] });
+        const th = new Theme({ text: "#ff0000" }, {}, "truecolor");
+        const proj = buildSessionProjection([{ id: "e1", type: "message", message: { role: "user", content: "hi" } }]);
+        const note = formatDimensionNote({ wasResized: true, originalWidth: 4, originalHeight: 2, width: 2, height: 1 });
+        const fm = parseSessionEntries("{\"a\":1}\nbad\n{\"a\":2}");
+        const doc = defineDoc({ kind: "x", initial: () => ({ a: 1 }) });
+        const task = defineTask({ name: "t" });
+        const proj2 = buildSessionProjection([
+          { id: "e1", type: "message", message: { role: "user", content: "old" } },
+          { id: "e2", type: "message", parentId: "e1", message: { role: "assistant", content: "a" } },
+          { id: "c1", type: "compaction", parentId: "e2", summary: "sum", tokensBefore: 10, firstKeptEntryId: "e2", timestamp: "2026-01-01T00:00:00Z" },
+          { id: "e3", type: "message", parentId: "c1", message: { role: "user", content: "new" } },
+          { id: "ce1", type: "context_edit", parentId: "e3", targetId: "e3", replacement: { content: "edited" } },
+          { id: "t1", type: "thinking_level_change", parentId: "ce1", thinkingLevel: "high" },
+          { id: "m1", type: "model_change", parentId: "t1", provider: "p", modelId: "m" },
+        ]);
+        const conv = convertToLlm(proj2.messages);
+        const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==";
+        const bmpB64 = "Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAATCwAAEwsAAAAAAAAAAAAAAAD/AAD/AAAAAP8AAP8AAA==";
+        const rimg = await resizeImage(Buffer.from(pngB64, "base64"), "image/png", { maxWidth: 1, maxHeight: 1 });
+        const cimg = await convertToPng(bmpB64, "image/bmp");
+        out.image_sdk = [rimg && rimg.width, rimg && rimg.height, rimg && rimg.originalWidth, rimg && rimg.wasResized,
+          !!(rimg && rimg.data && rimg.data.length > 0), cimg && cimg.mimeType,
+          cimg ? Buffer.from(cimg.data, "base64").slice(0, 8).toString("hex") : ""];
+        const agentEvents = [];
+        const coreTool = {
+          name: "echo2", label: "Echo2", description: "echo", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+          async execute(id, params, signal, onUpdate) {
+            onUpdate({ content: [{ type: "text", text: "partial" }], details: {} });
+            return { content: [{ type: "text", text: "echo:" + params.text }], details: { echoed: true } };
+          },
+        };
+        const makeCoreStream = (toolName = "echo2") => {
+          let call = 0;
+          return (model, context, options) => {
+            const stream = createAssistantMessageEventStream();
+            const hasToolResult = (context.messages || []).some((m) => m.role === "toolResult");
+            const base = { role: "assistant", api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: 1 };
+            if (!hasToolResult) {
+              const final = Object.assign({}, base, { content: [{ type: "toolCall", id: "tc1", name: toolName, arguments: toolName === "echo2" ? { text: "hi" } : {} }], stopReason: "toolUse" });
+              stream.push({ type: "start", partial: Object.assign({}, base, { content: [], stopReason: "pending" }) });
+              stream.push({ type: "done", reason: "toolUse", message: final });
+              stream.end(final);
+            } else {
+              const partial = Object.assign({}, base, { content: [{ type: "text", text: "done" }], stopReason: "pending" });
+              const final = Object.assign({}, partial, { stopReason: "stop" });
+              stream.push({ type: "start", partial: Object.assign({}, base, { content: [], stopReason: "pending" }) });
+              stream.push({ type: "text_delta", contentIndex: 0, delta: "done", partial });
+              stream.push({ type: "done", reason: "stop", message: final });
+              stream.end(final);
+            }
+            call++;
+            return stream;
+          };
+        };
+        const agent = new Agent({
+          initialState: { systemPrompt: "sys", model: { id: "m1", provider: "p1", api: "x" }, tools: [coreTool] },
+          streamFn: makeCoreStream(),
+        });
+        agent.subscribe((event) => { agentEvents.push(event.type + (event.type === "message_update" && event.assistantMessageEvent ? ":" + event.assistantMessageEvent.type : "")); });
+        await agent.prompt("hello");
+        const agState = agent.state;
+        const wrappedTool = wrapToolDefinition({ name: "wrapped", description: "", parameters: { type: "object", properties: {} }, execute: async (id, params, signal, onUpdate, ctx) => ({ content: [{ type: "text", text: (ctx && ctx.tag) || "none" }], details: {} }) }, () => ({ tag: "CTX" }));
+        const wrappedRes = await wrappedTool.execute("w1", {}, undefined, () => {});
+        out.agent_core = [
+          agState.messages.map((m) => m.role).join(","),
+          agState.messages.filter((m) => m.role === "toolResult").length,
+          contentText(agState.messages[3].content),
+          contentText(agState.messages[4].content),
+          agentEvents.join("|"),
+          agState.isStreaming,
+          agState.systemPrompt,
+          contentText(wrappedRes.content),
+        ];
+        const repo = new InMemorySessionRepo();
+        const session = await repo.create();
+        const harnessTool = {
+          name: "ctx_tool", label: "Ctx", description: "", parameters: { type: "object", properties: {} },
+          async execute(id, params, signal, onUpdate, ctx) { return { content: [{ type: "text", text: "ctx:" + ctx.tag }], details: {} }; },
+        };
+        const harnessHooks = [];
+        const harness = new AgentHarness({
+          session, model: { id: "hm", provider: "hp", api: "x" }, tools: [harnessTool], activeToolNames: ["ctx_tool"],
+          systemPrompt: "hsys", toolContext: { tag: "INNER" }, streamFn: makeCoreStream("ctx_tool"),
+        });
+        harness.on("tool_call", (event) => { harnessHooks.push("call:" + event.toolName); return undefined; });
+        harness.on("tool_result", (event) => { harnessHooks.push("result:" + event.toolName); return undefined; });
+        await harness.prompt("q");
+        out.agent_harness = [harness.getModel().id, harness.getTools().map((t) => t.name).join(","), harnessHooks.join(","), session.getEntries().length >= 0];
+        const makeSessionStream = (text) => (model, context, options) => {
+          const stream = createAssistantMessageEventStream();
+          const final = { role: "assistant", content: [{ type: "text", text }], api: model.api || "x", provider: model.provider || "p", model: model.id || "m", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 1 };
+          const partial = Object.assign({}, final, { content: [], stopReason: "pending" });
+          const updated = Object.assign({}, final, { stopReason: "pending" });
+          stream.push({ type: "start", partial });
+          stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: updated });
+          stream.push({ type: "done", reason: "stop", message: final });
+          stream.end(final);
+          return stream;
+        };
+        const sdkModel = { id: "sm", provider: "sp", api: "x", reasoning: false, contextWindow: 1000, maxTokens: 100, input: ["text"] };
+        const sdkTool = { name: "sdk_tool", label: "Sdk", description: "sdk tool", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "tool-ok" }], details: {} }; } };
+        const sdkSessionManager = SessionManager.inMemory(process.cwd());
+        const sdkSession = new AgentSession({
+          cwd: process.cwd(), sessionManager: sdkSessionManager, model: sdkModel,
+          streamFn: makeSessionStream("session-reply"), customTools: [sdkTool], tools: ["sdk_tool"],
+        });
+        const sdkEvents = [];
+        sdkSession.subscribe((event) => {
+          if (event.type === "session_start") sdkEvents.push("session_start");
+          if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") sdkEvents.push("delta:" + event.assistantMessageEvent.delta);
+          if (event.type === "turn_end") sdkEvents.push("turn_end");
+        });
+        await sdkSession.bindExtensions({});
+        await sdkSession.prompt("hello sdk");
+        const createdSdk = await createAgentSession({
+          cwd: process.cwd(), sessionManager: SessionManager.inMemory(process.cwd()), model: sdkModel,
+          streamFn: makeSessionStream("created-reply"), customTools: [sdkTool], tools: ["sdk_tool"], settingsManager: SettingsManager.inMemory({}, {}),
+          resourceLoader: new DefaultResourceLoader({ cwd: process.cwd(), systemPrompt: "sdk-sys" }),
+        });
+        const createdSession = createdSdk.session;
+        const createdEvents = [];
+        createdSession.subscribe((event) => { if (event.type === "message_end" && event.message.role === "assistant") createdEvents.push(contentText(event.message.content)); });
+        await createdSession.prompt("hi created");
+        const sdir = path.join(process.cwd(), "sdk-sessions");
+        fs.rmSync(sdir, { recursive: true, force: true });
+        const diskSession = SessionManager.create(process.cwd(), sdir);
+        diskSession.appendMessage({ role: "user", content: [{ type: "text", text: "persisted" }], timestamp: 1 });
+        diskSession.flush();
+        const reopened = SessionManager.open(diskSession.getSessionFile(), sdir);
+        const reopenedMsgs = reopened.buildSessionContext().messages.length;
+        fs.rmSync(sdir, { recursive: true, force: true });
+        const mr = new ModelRuntime({});
+        const mrStream = mr.streamSimple({ id: "missing", provider: "missing", api: "openai-completions" }, { messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }, {});
+        const mrResult = await mrStream.result();
+        const hostReadResult = await createReadTool(".").execute("rt1", { path: "x" });
+        const p0Root = path.join(process.cwd(), ".p0-sdk");
+        fs.rmSync(p0Root, { recursive: true, force: true });
+        const p0SkillDir = path.join(p0Root, "skills", "demo-skill");
+        fs.mkdirSync(p0SkillDir, { recursive: true });
+        fs.writeFileSync(path.join(p0SkillDir, "SKILL.md"), "---\nname: demo-skill\ndescription: Demo skill desc\ndisable-model-invocation: false\n---\n\n# Demo\n\nBody here.\n");
+        const p0SkillDisabledDir = path.join(p0Root, "skills", "hidden-skill");
+        fs.mkdirSync(p0SkillDisabledDir, { recursive: true });
+        fs.writeFileSync(path.join(p0SkillDisabledDir, "SKILL.md"), "---\nname: hidden-skill\ndescription: Hidden skill\ndisable-model-invocation: true\n---\nHidden body\n");
+        const p0DirLoaded = loadSkillsFromDir({ dir: path.join(p0Root, "skills"), source: "project" });
+        const p0Loaded = loadSkills({ cwd: p0Root, agentDir: path.join(p0Root, "agent"), skillPaths: [path.join(p0Root, "skills")], includeDefaults: false });
+        const p0SkillPrompt = formatSkillsForPrompt(p0DirLoaded.skills);
+        const p0SkillBlock = parseSkillBlock('<skill name="demo-skill" location="/x/SKILL.md">\nContent\n</skill>\n\nAsk');
+        const p0CompactionEntries = [
+          { id: "u1", type: "message", timestamp: "2026-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "first question about code" }], timestamp: 1 } },
+          { id: "a1", type: "message", parentId: "u1", timestamp: "2026-01-01T00:00:01Z", message: { role: "assistant", content: [{ type: "text", text: "first answer" }], usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 2 } },
+          { id: "u2", type: "message", parentId: "a1", timestamp: "2026-01-01T00:00:02Z", message: { role: "user", content: [{ type: "text", text: "second question" }], timestamp: 3 } },
+          { id: "a2", type: "message", parentId: "u2", timestamp: "2026-01-01T00:00:03Z", message: { role: "assistant", content: [{ type: "text", text: "second answer" }], usage: { input: 20, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 25, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 4 } },
+        ];
+        const p0Prep = prepareCompaction(p0CompactionEntries, { enabled: true, reserveTokens: 100, keepRecentTokens: 1 });
+        const p0Compaction = p0Prep ? await compact(p0Prep, sdkModel, undefined, undefined, "focus", undefined, undefined, makeSessionStream("P0SUMMARY")) : null;
+        const p0Gen = await generateSummary(p0CompactionEntries.filter((e) => e.type === "message").map((e) => e.message), sdkModel, 100, undefined, undefined, undefined, undefined, undefined, undefined, makeSessionStream("GENSUMMARY"));
+        const p0GenUsage = await generateSummaryWithUsage(p0CompactionEntries.filter((e) => e.type === "message").map((e) => e.message), sdkModel, 100, undefined, undefined, undefined, undefined, undefined, undefined, makeSessionStream("USAGESUMMARY"));
+        const p0BranchPrep = prepareBranchEntries(p0CompactionEntries, 0);
+        const p0BranchSummary = await generateBranchSummary([p0CompactionEntries[0], p0CompactionEntries[1]], { model: sdkModel, streamFn: makeSessionStream("BRANCHSUMMARY") });
+        const p0TrustStore = new ProjectTrustStore(path.join(p0Root, "agent"));
+        p0TrustStore.set(p0Root, true);
+        const p0TrustReloaded = new ProjectTrustStore(path.join(p0Root, "agent"));
+        const p0TrustTrue = p0TrustReloaded.get(path.join(p0Root, "nested", "dir"));
+        p0TrustReloaded.set(p0Root, false);
+        const p0TrustFalse = new ProjectTrustStore(path.join(p0Root, "agent")).get(p0Root);
+        let p0PkgError = "";
+        let p0PkgResolved = null;
+        try { p0PkgResolved = await new DefaultPackageManager({}).resolve(); } catch (e) { p0PkgError = String(e && e.message || e); }
+        const p0SearchRegs = [];
+        const p0SearchActive = [];
+        const p0SearchApi = {
+          registerTool(def) { p0SearchRegs.push(def); },
+          on() {},
+          getAllTools() { return [{ name: "direct_tool", description: "direct", exposure: "direct" }, { name: "deferred_mcp", description: "Echo deferred tool", exposure: "deferred" }]; },
+          getActiveTools() { return p0SearchActive.slice(); },
+          setActiveTools(names) { p0SearchActive.splice(0, p0SearchActive.length, ...names); },
+        };
+        createToolSearchExtension()(p0SearchApi);
+        const p0SearchDef = p0SearchRegs[0];
+        const p0SearchResult = p0SearchDef ? await p0SearchDef.execute("t1", { query: "echo" }) : null;
+        const p0CodeRegs = [];
+        createCodemodeExtension()({ registerTool(def) { p0CodeRegs.push(def); }, on() {} });
+        let p0CodeError = "";
+        try { await p0CodeRegs[0].execute("c1", { code: "return 1" }); } catch (e) { p0CodeError = String(e && e.message || e); }
+        const p0McpDir = path.join(p0Root, "mcpagent");
+        fs.mkdirSync(p0McpDir, { recursive: true });
+        fs.writeFileSync(path.join(p0McpDir, "mcp.json"), JSON.stringify({ mcpServers: { testsrv: { command: "echo", args: ["hi"] } } }));
+        const p0McpLoaded = loadMcpConfig({ agentDir: p0McpDir, cwd: p0Root, projectTrusted: false });
+        const p0McpServers = [];
+        const p0McpCommands = [];
+        createMcpExtension({ loadConfig: () => p0McpLoaded })({ registerMcpServer(name, config) { p0McpServers.push([name, config]); }, registerCommand(name) { p0McpCommands.push(name); } });
+        const p0ExtEvents = [];
+        const p0ExtFactory = (pi) => {
+          pi.on("session_start", (event) => { p0ExtEvents.push("start:" + event.reason); });
+          pi.registerTool({ name: "ext_extra", label: "Extra", description: "extra", parameters: { type: "object", properties: {} }, exposure: "deferred", defaultActive: false, async execute() { return { content: [{ type: "text", text: "extra-ok" }], details: {} }; } });
+        };
+        const p0SessionManager = SessionManager.inMemory(process.cwd());
+        p0SessionManager.appendMessage({ role: "user", content: [{ type: "text", text: "old user turn" }], timestamp: 1 });
+        p0SessionManager.appendMessage({ role: "assistant", content: [{ type: "text", text: "old assistant turn" }], usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 2 });
+        const p0Session = new AgentSession({
+          cwd: process.cwd(), sessionManager: p0SessionManager, model: sdkModel,
+          streamFn: makeSessionStream("COMPACTED-SUMMARY"), extensionFactories: [p0ExtFactory, createToolSearchExtension()],
+          settingsManager: SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 } }, {}),
+          tools: ["ext_extra"],
+        });
+        await p0Session.bindExtensions({});
+        const p0AllTools = p0Session.getAllTools();
+        const p0ActiveBefore = p0Session.getActiveToolNames();
+        p0Session.setActiveToolsByName(["ext_extra", "tool_search"]);
+        const p0ActiveAfter = p0Session.getActiveToolNames();
+        const p0CompactResult = await p0Session.compact("keep key facts");
+        const p0EntriesAfter = p0SessionManager.getEntries();
+        fs.rmSync(p0Root, { recursive: true, force: true });
+        // P1 extension runtime/loader/runner/model resolver/AgentSessionRuntime/diff/mime.
+        const p1Root = path.join(process.cwd(), "p1-sdk-test");
+        fs.rmSync(p1Root, { recursive: true, force: true });
+        const p1LocalDir = path.join(p1Root, ".pi", "extensions", "local-ext");
+        fs.mkdirSync(p1LocalDir, { recursive: true });
+        const p1ExtPath = path.join(p1LocalDir, "index.js");
+        fs.writeFileSync(p1ExtPath, [
+          "export default function (pi) {",
+          "  pi.registerFlag('p1-flag', { type: 'string', default: 'fv' });",
+          "  pi.on('session_before_switch', () => ({ cancel: true }));",
+          "  pi.on('before_agent_start', () => ({ systemPrompt: 'p1-override', message: { role: 'user', content: [{ type: 'text', text: 'injected' }] } }));",
+          "  pi.registerTool({ name: 'p1_tool', label: 'P1', description: 'p1 tool', parameters: { type: 'object', properties: { x: { type: 'string' } } }, async execute(id, p) { return { content: [{ type: 'text', text: 'p1:' + (p && p.x) }], details: { ok: true } }; } });",
+          "  pi.registerCommand('p1cmd', { description: 'p1 cmd', async handler() { return 'p1cmd-ok'; } });",
+          "}",
+        ].join("\n"));
+        let p1Load, p1LoadError = "";
+        try { p1Load = await loadExtensions([p1ExtPath], p1Root); } catch (e) { p1LoadError = String(e && e.stack || e); }
+        const p1Disc = await discoverAndLoadExtensions([], p1Root, path.join(p1Root, "agent"));
+        const p1Rt = createExtensionRuntime();
+        const p1FlagMap = p1Rt.flagValues instanceof Map;
+        let p1Stale = "";
+        try { p1Rt.invalidate("stale-msg"); p1Rt.assertActive(); } catch (e) { p1Stale = String(e && e.message || e); }
+        const p1SessionMgr = SessionManager.inMemory(p1Root);
+        const p1ModelRuntime = new ModelRuntime({});
+        p1ModelRuntime.registerProvider("alpha", { models: [
+          { id: "a1", name: "Alpha One", contextWindow: 1000, maxTokens: 100, reasoning: false },
+          { id: "a2", name: "Alpha Two", contextWindow: 2000, maxTokens: 200, reasoning: true },
+        ], baseUrl: "http://example.invalid", apiKey: "k" });
+        const p1Registry = new ModelRegistry(p1ModelRuntime);
+        const p1Cli = resolveCliModel({ cliModel: "alpha/a1:high", modelRuntime: p1ModelRuntime });
+        const p1CliMissing = resolveCliModel({ cliModel: "alpha/unknown", modelRuntime: p1ModelRuntime });
+        const p1Scope = await resolveModelScopeWithDiagnostics(["alpha/*:low", "alpha/a1"], p1ModelRuntime);
+        const p1Runner = new ExtensionRunner(p1Load && p1Load.extensions || [], p1Load && p1Load.runtime || createExtensionRuntime(), p1Root, p1SessionMgr, p1Registry);
+        p1Runner.bindCore({
+          sendMessage() {}, sendUserMessage() {}, appendEntry() {}, appendUsage() {},
+          setSessionName() {}, getSessionName() { return "p1sess"; }, setLabel() {},
+          getActiveTools() { return ["p1_tool"]; }, getAllTools() { return []; }, getSettings() { return {}; },
+          setActiveTools() {}, refreshTools() {}, getCommands() { return []; },
+          setModel() { return Promise.resolve(); }, getThinkingLevel() { return "off"; }, setThinkingLevel() {},
+        }, {
+          getModel() { return sdkModel; }, getScopedModels() { return []; }, isIdle() { return true; },
+          isProjectTrusted() { return true; }, getSignal() { return undefined; }, abort() {},
+          hasPendingMessages() { return false; }, shutdown() {}, getContextUsage() { return undefined; },
+          compact() {}, getSystemPrompt() { return "p1sys"; }, getCallableTools() { return []; },
+        });
+        const p1Ctx = p1Runner.createContext();
+        const p1CtxCwd = p1Ctx.cwd;
+        const p1CtxSys = p1Ctx.getSystemPrompt();
+        const p1ToolCtx = p1Runner.createToolContext("tc1", undefined);
+        const p1ToolCtxModelId = p1ToolCtx.model && p1ToolCtx.model.id;
+        const p1Wrapped = wrapRegisteredTools(p1Runner.getAllRegisteredTools(), p1Runner);
+        const p1ToolRes = p1Wrapped.length ? await p1Wrapped[0].execute("tc1", { x: "y" }) : null;
+        const p1Before = await p1Runner.emitBeforeAgentStart({ prompt: "hi" }, { cwd: p1Root });
+        const p1BeforeSwitch = await p1Runner.emit({ type: "session_before_switch", reason: "new" });
+        const p1Cmd = p1Runner.getCommand("p1cmd");
+        const p1CmdResult = p1Cmd ? await p1Cmd.handler("", p1Runner.createCommandContext()) : "";
+        p1Runner.setFlagValue("p1-flag", "vv");
+        const p1FlagValue = p1Runner.getFlagValues().get("p1-flag");
+        const p1Events = [];
+        p1Runner.onError((e) => p1Events.push(e.event || "err"));
+        p1Runner.invalidate("runner-stale");
+        let p1RunnerStale = "";
+        try { p1Runner.getActiveTools(); } catch (e) { p1RunnerStale = String(e && e.message || e); }
+        const p1Diff = generateDiffString("a\nb\nc\nd\ne", "a\nb\nX\nd\ne", 1);
+        const p1Patch = generateUnifiedPatch("f.txt", "a\nb\n", "a\nX\n", 1);
+        const p1PngPath = path.join(p1Root, "sniff.png");
+        fs.writeFileSync(p1PngPath, Buffer.from(pngB64, "base64"));
+        const p1MimePng = await detectSupportedImageMimeTypeFromFile(p1PngPath);
+        const p1MimeJpeg = detectSupportedImageMimeType(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00]));
+        const p1MimeText = detectSupportedImageMimeType(new Uint8Array([0x61, 0x62, 0x63]));
+        let p1RuntimeFactoryCalls = 0;
+        const p1CreateRuntime = async ({ cwd, agentDir, sessionManager }) => {
+          p1RuntimeFactoryCalls++;
+          const services = await createAgentSessionServices({ cwd, agentDir, settingsManager: SettingsManager.inMemory({}, { projectTrusted: false }), modelRuntime: new ModelRuntime({}) });
+          const created = await createAgentSessionFromServices({ services, sessionManager, model: sdkModel, customTools: [sdkTool], tools: ["sdk_tool"] });
+          return Object.assign({}, created, { services, diagnostics: services.diagnostics });
+        };
+        const p1SvcSessionMgr = SessionManager.create(p1Root, path.join(p1Root, "sessions"));
+        p1SvcSessionMgr.appendMessage({ role: "user", content: [{ type: "text", text: "before runtime" }], timestamp: 1 });
+        p1SvcSessionMgr.flush();
+        const p1FirstSessionId = p1SvcSessionMgr.getSessionId();
+        const p1SessionRuntime = await createAgentSessionRuntime(p1CreateRuntime, { cwd: p1Root, agentDir: path.join(p1Root, "agent"), sessionManager: p1SvcSessionMgr });
+        const p1NewRes = await p1SessionRuntime.newSession();
+        const p1NewSessionId = p1SessionRuntime.session.sessionId;
+        const p1ServicesCwd = p1SessionRuntime.services.cwd === p1Root;
+        const p1OtherMgr = SessionManager.create(p1Root, path.join(p1Root, "sessions"));
+        p1OtherMgr.appendMessage({ role: "user", content: [{ type: "text", text: "other session" }], timestamp: 2 });
+        p1OtherMgr.flush();
+        const p1SwitchRes = await p1SessionRuntime.switchSession(p1OtherMgr.getSessionFile());
+        const p1SwitchedMsgs = p1SessionRuntime.session.messages.length;
+        await p1SessionRuntime.session.sessionManager.appendMessage({ role: "user", content: [{ type: "text", text: "fork me" }], timestamp: 3 });
+        const p1LastEntry = p1SessionRuntime.session.sessionManager.getEntries().slice(-1)[0];
+        const p1ForkRes = await p1SessionRuntime.fork(p1LastEntry.id, { position: "at" });
+        const p1Diagnostics = p1SessionRuntime.takeUnreportedDiagnostics();
+        const p1SecondDiagnostics = p1SessionRuntime.takeUnreportedDiagnostics();
+        await p1SessionRuntime.dispose();
+        fs.rmSync(p1Root, { recursive: true, force: true });
+        out.p1 = [
+          (p1Load && p1Load.errors[0] && p1Load.errors[0].error) || p1LoadError, p1Load && p1Load.errors.length, p1Load && p1Load.extensions.length,
+          p1Disc && p1Disc.extensions.length, p1FlagMap, p1Stale,
+          p1Registry.getAll().length, p1Registry.find("alpha", "a1") && p1Registry.find("alpha", "a1").id,
+          p1Cli.model && p1Cli.model.id, p1Cli.thinkingLevel, p1Cli.model && p1Cli.model.reasoning,
+          p1CliMissing.model && p1CliMissing.model.id, !!p1CliMissing.warning,
+          p1Scope.scopedModels.length, p1Scope.scopedModels[0] && p1Scope.scopedModels[0].thinkingLevel,
+          p1Runner.hasHandlers("session_before_switch"), p1Runner.hasHandlers("nope"),
+          p1CtxCwd === p1Root, p1CtxSys, p1ToolCtxModelId,
+          p1Wrapped.length, p1ToolRes && contentText(p1ToolRes.content),
+          p1Before.messages.length, p1Before.systemPromptOptions.forceSystemPrompt,
+          p1BeforeSwitch && p1BeforeSwitch.cancel, p1Cmd && p1Cmd.invocationName, p1CmdResult,
+          p1FlagValue, p1RunnerStale,
+          p1Diff.firstChangedLine, p1Diff.diff.includes("+3 X") && p1Diff.diff.includes(" 2 b"),
+          p1Patch.includes("--- f.txt") && p1Patch.includes("+++ f.txt") && p1Patch.includes("@@ -1,2 +1,2 @@") && p1Patch.includes("-b") && p1Patch.includes("+X"),
+          p1MimePng, p1MimeJpeg, p1MimeText,
+          p1RuntimeFactoryCalls >= 3, p1FirstSessionId !== p1NewSessionId,
+          p1NewRes && p1NewRes.cancelled === false, p1ServicesCwd,
+          p1SwitchRes && p1SwitchRes.cancelled === false, p1SwitchedMsgs,
+          p1ForkRes && p1ForkRes.cancelled === false,
+          Array.isArray(p1Diagnostics) && Array.isArray(p1SecondDiagnostics),
+        ];
+        out.p0 = [
+          p0DirLoaded.skills.length, p0DirLoaded.skills[0] && p0DirLoaded.skills[0].name,
+          p0DirLoaded.skills[0] && p0DirLoaded.skills[0].disableModelInvocation,
+          p0SkillPrompt.includes("<available_skills>") && p0SkillPrompt.includes("demo-skill") && !p0SkillPrompt.includes("hidden-skill"),
+          p0Loaded.skills.length, p0SkillBlock && p0SkillBlock.name, parseSkillBlock("plain text"),
+          DEFAULT_COMPACTION_SETTINGS.keepRecentTokens, calculateContextTokens({ input: 3, output: 4, cacheRead: 5, cacheWrite: 6, totalTokens: 0 }),
+          getLastAssistantUsage(p0CompactionEntries).totalTokens,
+          !!p0Prep, p0Compaction && p0Compaction.summary.includes("P0SUMMARY"),
+          p0Compaction && !!p0Compaction.firstKeptEntryId, p0Compaction && p0Compaction.tokensBefore > 0,
+          p0Gen, p0GenUsage.text, p0GenUsage.usage && p0GenUsage.usage.totalTokens,
+          p0BranchPrep.messages.length, p0BranchSummary.summary.includes("BRANCHSUMMARY"),
+          serializeConversation([{ role: "user", content: [{ type: "text", text: "hi" }] }]),
+          p0TrustTrue, p0TrustFalse,
+          p0PkgError === "" && !!p0PkgResolved && Array.isArray(p0PkgResolved.extensions) &&
+            Array.isArray(p0PkgResolved.skills) && Array.isArray(p0PkgResolved.prompts) &&
+            Array.isArray(p0PkgResolved.themes),
+          p0SearchRegs.length === 1 && p0SearchRegs[0].defaultActive === false,
+          p0SearchResult && contentText(p0SearchResult.content).startsWith("Loaded 1 tool"),
+          p0SearchActive.join(","), p0CodeRegs.length === 1, p0CodeError.includes("not supported"),
+          p0McpLoaded.servers.length, p0McpLoaded.servers[0] && p0McpLoaded.servers[0].name,
+          p0McpServers.length, p0McpCommands.join(","),
+          p0ExtEvents.join("|"), p0AllTools.some((t) => t.name === "tool_search"),
+          p0ActiveBefore.join(","), p0ActiveAfter.join(","),
+          p0CompactResult && p0CompactResult.summary.includes("COMPACTED-SUMMARY"),
+          p0EntriesAfter.length > 0 && p0EntriesAfter[p0EntriesAfter.length - 1].type === "compaction",
+          p0Session.messages.some((m) => m && m.role === "compactionSummary" && String(m.summary || "").includes("COMPACTED-SUMMARY")),
+        ];
+        out.sdk_session = [
+          sdkSession.messages.map((m) => m.role).join(","),
+          sdkSession.getActiveToolNames().join(","),
+          sdkSession.getToolDefinition("sdk_tool") ? "has" : "missing",
+          sdkEvents.join("|"),
+          sdkSession.sessionId !== "" && sdkSession.isIdle,
+          createdSdk.model && createdSdk.model.id,
+          createdSession.getActiveToolNames().join(","),
+          createdSession.messages.filter((m) => m.role === "assistant").map((m) => contentText(m.content)).join(";"),
+          reopened.getEntries().length, reopened.getSessionId() === diskSession.getSessionId(), reopenedMsgs,
+          mrResult && mrResult.stopReason,
+          typeof createReadTool(".").execute === "function",
+          createdSession.getSystemPrompt(),
+          contentText(mrResult.content),
+          contentText(hostReadResult.content),
+        ];
+        const p2Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+        const p2Tool = {
+          name: "p2tool", label: "P2", description: "p2", parameters: { type: "object", properties: { n: { type: "number" } }, required: ["n"] },
+          prepareArguments(args) { return { n: Number(args.raw) }; },
+          async execute(id, params) { return { content: [{ type: "text", text: "v=" + params.n }], details: { n: params.n } }; },
+        };
+        const p2Options = [];
+        const p2Events = [];
+        let p2Calls = 0;
+        let p2Finish = 0;
+        let p2Request = 0;
+        const p2Stream = (model, context, options) => {
+          p2Calls++;
+          p2Options.push([
+            model.id, options.reasoning || options.thinkingLevel || "", options.apiKey || "", options.sessionId || "",
+            options.transport || "", options.identity && options.identity.client, options.maxRetryDelayMs,
+            typeof options.onPayload, typeof options.onResponse, typeof options.onProviderStreamEvent,
+          ]);
+          const st = createAssistantMessageEventStream();
+          const base = { role: "assistant", api: model.api || "x", provider: model.provider || "p", model: model.id, usage: p2Usage, timestamp: 1 };
+          if (p2Calls === 1) {
+            const final = Object.assign({}, base, { content: [{ type: "toolCall", id: "p2tc", name: "p2tool", arguments: { raw: "7" } }], stopReason: "toolUse" });
+            st.push({ type: "start", partial: Object.assign({}, base, { content: [], stopReason: "pending" }) });
+            st.push({ type: "done", reason: "toolUse", message: final });
+            st.end(final);
+          } else {
+            const final = Object.assign({}, base, { content: [{ type: "text", text: "second" }], stopReason: "stop" });
+            st.push({ type: "start", partial: Object.assign({}, base, { content: [], stopReason: "pending" }) });
+            st.push({ type: "text_delta", contentIndex: 0, delta: "second", partial: Object.assign({}, final, { stopReason: "pending" }) });
+            st.push({ type: "done", reason: "stop", message: final });
+            st.end(final);
+          }
+          return st;
+        };
+        const p2Agent = new Agent({
+          initialState: { systemPrompt: "p2", model: { id: "m1", provider: "p", api: "x" }, tools: [p2Tool], thinkingLevel: "off" },
+          streamFn: p2Stream, sessionId: "sid", transport: "sse", maxRetryDelayMs: 1234, toolExecution: "parallel",
+          onPayload: () => {}, onResponse: () => {}, onProviderStreamEvent: () => {}, getApiKey: () => "dyn-key",
+          prepareRequest: (req) => {
+            p2Request++;
+            const nextId = req.model.id === "m1" ? "m2" : "m3";
+            return { model: Object.assign({}, req.model, { id: nextId }), thinkingLevel: "high" };
+          },
+          finishTurn: () => { p2Finish++; return p2Finish === 1 ? { action: "continue" } : undefined; },
+          afterToolCall: async (ctx) => ({
+            content: [{ type: "text", text: "after:" + contentText(ctx.result.content) }],
+            details: { after: true }, structuredContent: { ok: true }, terminate: true,
+          }),
+        });
+        p2Agent.subscribe((event) => {
+          if (event.type === "tool_execution_end") p2Events.push("end:" + event.result.terminate + ":" + contentText(event.result.content) + ":" + event.isError);
+          if (event.type === "turn_end") p2Events.push("turn:" + event.message.stopReason);
+        });
+        await p2Agent.prompt("go");
+        const p2ToolMsg = p2Agent.state.messages.find((m) => m.role === "toolResult");
+        const p2LastAssistant = p2Agent.state.messages.filter((m) => m.role === "assistant").slice(-1)[0];
+        out.p2_agent = [
+          p2Calls, p2Request, p2Finish,
+          p2Options.map((o) => o.join("/")).join("|"),
+          p2Agent.state.messages.map((m) => m.role).join(","),
+          contentText(p2ToolMsg && p2ToolMsg.content),
+          !!(p2ToolMsg && p2ToolMsg.isError === false),
+          !!(p2ToolMsg && p2ToolMsg.details && p2ToolMsg.details.after === true),
+          !!(p2ToolMsg && p2ToolMsg.structuredContent && p2ToolMsg.structuredContent.ok === true),
+          typeof (p2ToolMsg && p2ToolMsg.durationMs),
+          p2Events.join("|"),
+          p2LastAssistant && p2LastAssistant.thinkingLevel,
+          p2LastAssistant && contentText(p2LastAssistant.content),
+        ];
+        const savedFetch = globalThis.fetch;
+        const proxyModel = { id: "pm", api: "openai-responses", provider: "openai" };
+        const runProxy = async (sseText) => {
+          globalThis.fetch = async () => new Response(sseText, { status: 200 });
+          const st = streamProxy(proxyModel, { messages: [] }, { authToken: "t", proxyUrl: "https://proxy.example.com", temperature: 0.2 });
+          const ev = [];
+          for await (const e of st) ev.push(e.type + (e.type === "text_delta" ? ":" + e.delta : ""));
+          const r = await st.result();
+          return [
+            ev.join("|"), r.stopReason,
+            (r.content || []).map((c) => c.type === "toolCall" ? c.namespace + ":" + JSON.stringify(c.arguments) : (c.type === "text" ? c.text : "")).join(","),
+            r.providerThinkingLevel || "", r.errorMessage || "",
+          ];
+        };
+        const proxyEvents = [
+          { type: "start" },
+          { type: "toolcall_start", contentIndex: 0, id: "c1", toolName: "lookup" },
+          { type: "toolcall_delta", contentIndex: 0, delta: "{\"value\":\"hi\"}" },
+          { type: "toolcall_end", contentIndex: 0, toolCall: { type: "toolCall", id: "c1", name: "lookup", arguments: { value: "hi" }, namespace: "dyn" } },
+          { type: "done", reason: "toolUse", usage: p2Usage },
+        ];
+        const proxy1 = await runProxy(proxyEvents.map((e) => "data: " + JSON.stringify(e) + "\n\n").join(""));
+        const proxy2 = await runProxy("data: " + JSON.stringify({ type: "start" }) + "\n\ndata: " + JSON.stringify({ type: "done", reason: "stop", usage: p2Usage, providerThinkingLevel: "high" }));
+        const proxy3 = await runProxy("data: " + JSON.stringify({ type: "start" }) + "\n\n");
+        globalThis.fetch = savedFetch;
+        out.p2_proxy = [proxy1, proxy2, proxy3].flat();
+        const rtcArgs = { n: "42", tags: "x", opt: null, mode: "fast", choice: "7" };
+        const rtcCall = { type: "toolCall", id: "rtc1", name: "rtc_tool", arguments: rtcArgs };
+        const rtcUpdates = [];
+        const rtcTool = {
+          name: "rtc_tool", label: "RTC", description: "rtc",
+          parameters: {
+            type: "object",
+            properties: {
+              n: { type: "integer" },
+              tags: { type: "array", items: { type: "string" } },
+              opt: { type: "string" },
+              mode: { enum: ["fast", "slow"] },
+              choice: { anyOf: [{ type: "number" }, { type: "object", properties: { id: { type: "string" } }, required: ["id"] }] },
+            },
+            required: ["n", "tags", "mode"],
+            additionalProperties: false,
+          },
+          async execute(id, params, signal, onUpdate) {
+            onUpdate({ content: [{ type: "text", text: "u1" }], details: {} });
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            onUpdate({ content: [{ type: "text", text: "u2" }], details: {} });
+            params.mutated = true;
+            return { content: [{ type: "text", text: JSON.stringify(params) }], details: { seen: true }, structuredContent: { n: params.n } };
+          },
+        };
+        const rtcOutcome = await runToolCall(rtcCall, {
+          tools: [rtcTool], assistantMessage: { role: "assistant", content: [rtcCall] },
+          context: { messages: [], tools: [rtcTool] },
+          onUpdate: (partial) => { rtcUpdates.push(contentText(partial.content)); return Promise.resolve().then(() => { rtcUpdates.push("awaited"); }); },
+        });
+        let rtcValidationError = "";
+        try {
+          validateToolArguments(rtcTool, { name: "rtc_tool", arguments: { n: "bad", tags: [{ x: 1 }], mode: "nope", extra: true } });
+        } catch (error) { rtcValidationError = String(error && error.message || error); }
+        let rtcNotFound = "";
+        try { validateToolCall([rtcTool], { name: "zzz", arguments: {} }); } catch (error) { rtcNotFound = String(error && error.message || error); }
+        const rtcCloned = validateToolArguments(rtcTool, { name: "rtc_tool", arguments: { n: "5", tags: "y", mode: "slow" } });
+        rtcCloned.tags.push("z");
+        const rtcArgErr = await runToolCall({ type: "toolCall", id: "rtc2", name: "rtc_tool", arguments: {}, argumentsError: "Unexpected token" }, { tools: [rtcTool], assistantMessage: { role: "assistant", content: [] } });
+        const rtcBlocked = await runToolCall({ type: "toolCall", id: "rtc3", name: "rtc_tool", arguments: { n: 1, tags: ["a"], mode: "fast" } }, {
+          tools: [rtcTool], assistantMessage: { role: "assistant", content: [] },
+          beforeToolCall: async () => ({ block: true, reason: "blocked-by-hook", terminate: true }),
+        });
+        const rtcMissingEmpty = await runToolCall({ type: "toolCall", id: "rtc4", name: "nope", arguments: {} }, { tools: [], missingToolError: () => "" });
+        const rtcMissingDefault = await runToolCall({ type: "toolCall", id: "rtc5", name: "nope", arguments: {} }, { tools: [] });
+        const rtcAfterTool = { name: "after_tool", parameters: { type: "object", properties: {}, additionalProperties: false }, async execute() { return { content: [{ type: "text", text: "orig" }], details: { d: 1 }, structuredContent: { s: 1 }, usage: { input: 1 }, terminate: false }; } };
+        const rtcAfterNull = await runToolCall({ type: "toolCall", id: "rtc6", name: "after_tool", arguments: {} }, {
+          tools: [rtcAfterTool], afterToolCall: async () => ({ content: null, details: null, isError: null, terminate: null, structuredContent: null }),
+        });
+        const rtcAfterChanged = await runToolCall({ type: "toolCall", id: "rtc7", name: "after_tool", arguments: {} }, {
+          tools: [rtcAfterTool], afterToolCall: async () => ({ content: [{ type: "text", text: "changed" }] }),
+        });
+        const rtcContextOnly = await runToolCall({ type: "toolCall", id: "rtc8", name: "after_tool", arguments: {} }, { context: { messages: [], tools: [rtcAfterTool] } });
+        out.run_tool_call = [
+          contentText(rtcOutcome.result.content), rtcOutcome.isError, typeof rtcOutcome.durationMs,
+          rtcUpdates.join(","), rtcUpdates.filter((v) => v === "awaited").length,
+          rtcArgs.mutated === undefined, !!rtcOutcome.result.details && rtcOutcome.result.details.seen === true,
+          rtcOutcome.result.structuredContent && rtcOutcome.result.structuredContent.n,
+          rtcValidationError, rtcNotFound, contentText(rtcArgErr.result.content), rtcArgErr.isError,
+          contentText(rtcBlocked.result.content), rtcBlocked.isError, rtcBlocked.result.terminate === true,
+          contentText(rtcMissingEmpty.result.content), contentText(rtcMissingDefault.result.content),
+          contentText(rtcAfterNull.result.content), rtcAfterNull.result.details && rtcAfterNull.result.details.d,
+          rtcAfterNull.result.structuredContent && rtcAfterNull.result.structuredContent.s,
+          rtcAfterNull.result.usage && rtcAfterNull.result.usage.input,
+          rtcAfterNull.isError, rtcAfterChanged.result.structuredContent === undefined,
+          contentText(rtcAfterChanged.result.content), contentText(rtcContextOnly.result.content),
+        ];
+        out.sdk_compat = [
+          cloned.a[1].b, th.fg("text", "hi"), contentText([{ type: "text", text: "a" }, { type: "text", text: "b" }], ","),
+          getDeclaredTools([{ role: "system", toolsAdded: [{ name: "t1" }] }]).length,
+          renderSystemMessageUpdate({ content: "c", sections: { s: "v" } }).includes("Updated system prompt section"),
+          proj.messages.length, estimateTokens({ role: "user", content: "abcd" }),
+          shouldCompact(90, 100, { enabled: true, reserveTokens: 20 }),
+          note.includes("Multiply coordinates by 2.00"), fm.length, ROOT_CONVERSATION_ID, doc.kind, task.name,
+          proj2.messages.length, proj2.messages[0].role, proj2.thinkingLevel, proj2.model.provider,
+          JSON.stringify(proj2.messages[2].content), conv.length > 0 && conv[0].role === "user" &&
+            conv[0].content[0].text.includes("<summary>"), buildSessionProjection([{ id: "x", type: "message", message: { role: "user", content: "x" } }], null).messages.length,
+        ];
+      }
+      out.util_child = [
+        pa.values.foo, pa.values.bar, pa.values.b, pa.values.c, pa.values.def,
+        pa.positionals.join(","), paErr, paNeg,
+        mime1, mime2, style1, style2, stylePlain,
+        typeof dbg, dbg.enabled, stripVTControlCharacters("\x1b[31mhi\x1b[39m"),
+        directOut, envOut, asyncExec[0], asyncExec[1], maxErr && maxErr.code,
+      ];
+      const gzCb = await new Promise((resolve, reject) => zlib.gzip("hello", (err, buf) => err ? reject(err) : resolve(buf)));
+      const gzRound = zlib.gunzipSync(gzCb).toString();
+      const streamRound = await new Promise((resolve, reject) => {
+        const chunks = [];
+        const gz = zlib.createGzip();
+        const gun = zlib.createGunzip();
+        gz.pipe(gun);
+        gun.on("data", (c) => chunks.push(Buffer.from(c)));
+        gun.on("end", () => resolve(Buffer.concat(chunks).toString()));
+        gun.on("error", reject);
+        gz.end("streamhello");
+      });
+      const crc = zlib.crc32("123456789");
+      const [pairA, pairB] = stream.duplexPair();
+      const pairPromise = new Promise((resolve) => {
+        const chunks = [];
+        pairB.on("data", (c) => chunks.push(Buffer.from(c)));
+        pairB.on("end", () => resolve(Buffer.concat(chunks).toString()));
+        pairA.end("pairdata");
+      });
+      const pairText = await pairPromise;
+      const abortPass = new stream.PassThrough();
+      const ac = new AbortController();
+      let abortCode = "";
+      abortPass.on("error", (e) => { abortCode = e.code || ""; });
+      stream.addAbortSignal(ac.signal, abortPass);
+      ac.abort();
+      await new Promise((r) => setTimeout(r, 0));
+      const iterChunks = [];
+      for await (const c of stream.Readable.from(["a", "b"])) iterChunks.push(Buffer.from(c).toString());
+      const bridgeOut = await new Promise((resolve, reject) => {
+        const chunks = [];
+        const webRead = stream.Readable.from(["w1", "w2"]).toWeb();
+        const back = stream.Readable.fromWeb(webRead);
+        back.on("data", (c) => chunks.push(Buffer.from(c).toString()));
+        back.on("end", () => resolve(chunks.join("")));
+        back.on("error", reject);
+      });
+      const rlIn = new stream.PassThrough();
+      const rlOut = new stream.PassThrough();
+      const rlOutChunks = [];
+      rlOut.on("data", (c) => rlOutChunks.push(Buffer.from(c).toString()));
+      const rl = readline.createInterface({ input: rlIn, output: rlOut });
+      const lineP = new Promise((resolve) => rl.once("line", resolve));
+      const qP = rl.question("Q?", {});
+      rlIn.write("hello\n");
+      const [rlLine, rlAns] = await Promise.all([lineP, qP]);
+      readline.cursorTo(rlOut, 1, 2);
+      readline.clearLine(rlOut, 0);
+      rl.close();
+      const rlpIn = new stream.PassThrough();
+      const rlpOut = new stream.PassThrough();
+      const rlp = readlinePromises.createInterface({ input: rlpIn, output: rlpOut });
+      const rlpP = rlp.question("P?");
+      rlpIn.write("answer\n");
+      const rlpAns = await rlpP;
+      rlp.close();
+      const rlwOut = new stream.PassThrough();
+      const rlwChunks = [];
+      rlwOut.on("data", (c) => rlwChunks.push(Buffer.from(c).toString()));
+      const rlw = new readlinePromises.Readline(rlwOut, { autoCommit: true });
+      rlw.cursorTo(1, 2).clearLine(0);
+      const keyIn = new stream.PassThrough();
+      readline.emitKeypressEvents(keyIn);
+      let keyName = "";
+      let keySeq = "";
+      keyIn.on("keypress", (seq, key) => { keySeq = seq; keyName = key.name || ""; });
+      keyIn.write("\x1b[A");
+      await new Promise((r) => setTimeout(r, 0));
+      out.stream_zlib_readline = [
+        gzRound, streamRound, crc, pairText, abortCode, iterChunks.join(""),
+        bridgeOut, rlLine, rlAns, rlOutChunks.join(""), rlpAns,
+        rlwChunks.join(""), keySeq, keyName,
+      ];
+      const hk = crypto.hkdfSync("sha256", Buffer.from("ikm"), Buffer.from("salt"), Buffer.from("info"), 16);
+      const hkHex = Buffer.from(hk).toString("hex");
+      const wcDigest = await crypto.webcrypto.subtle.digest("SHA-256", Buffer.from("abc"));
+      const wcDigestHex = Buffer.from(wcDigest).toString("hex");
+      const wcHmacKey = await crypto.webcrypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["sign", "verify"]);
+      const wcSig = await crypto.webcrypto.subtle.sign("HMAC", wcHmacKey, Buffer.from("msg"));
+      const wcOk = await crypto.webcrypto.subtle.verify("HMAC", wcHmacKey, wcSig, Buffer.from("msg"));
+      const wcAesKey = await crypto.webcrypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt", "decrypt"]);
+      const wcIv = new Uint8Array([1,2,3,4,5,6,7,8,9,10,11,12]);
+      const wcCt = await crypto.webcrypto.subtle.encrypt({ name: "AES-GCM", iv: wcIv }, wcAesKey, Buffer.from("secret"));
+      const wcPt = Buffer.from(await crypto.webcrypto.subtle.decrypt({ name: "AES-GCM", iv: wcIv }, wcAesKey, wcCt)).toString();
+      const rnd = crypto.webcrypto.getRandomValues(new Uint8Array(4));
+      const req = createRequire(path.join(process.cwd(), "m3-fs-more", "entry.js"));
+      fs.mkdirSync(path.join(process.cwd(), "m3-fs-more"), { recursive: true });
+      fs.writeFileSync(path.join(process.cwd(), "m3-fs-more", "mod.js"), "module.exports = 1;");
+      const reqResolved = req.resolve("./mod.js");
+      const reqBuiltin = req.resolve("node:path");
+      const reqEvents = req("node:events");
+      const metaDirname = import.meta.dirname;
+      const metaFileUrl = import.meta.url;
+      fs.writeFileSync(path.join(process.cwd(), "m3-fs-more", "url-read.txt"), "urlok");
+      const urlRead = fs.readFileSync(new URL("file://" + path.join(process.cwd(), "m3-fs-more", "url-read.txt")), "utf8");
+      fs.rmSync(path.join(process.cwd(), "m3-fs-more"), { recursive: true, force: true });
+      out.crypto_module = [
+        hkHex, wcDigestHex, wcSig.byteLength > 0, wcOk, wcPt,
+        rnd.length, reqResolved.endsWith("mod.js"), reqBuiltin,
+        typeof reqEvents, typeof metaDirname === "string" && metaDirname.length > 0, urlRead,
+      ];
+      const conOut = new stream.PassThrough();
+      const conErr = new stream.PassThrough();
+      const conOutChunks = [], conErrChunks = [];
+      conOut.on("data", (c) => conOutChunks.push(Buffer.from(c).toString()));
+      conErr.on("data", (c) => conErrChunks.push(Buffer.from(c).toString()));
+      const con = new CustomConsole({ stdout: conOut, stderr: conErr });
+      con.log("hi %s", "there");
+      con.error("bad");
+      con.count("x"); con.count("x");
+      const hist = createHistogram();
+      hist.record(1); hist.record(10); hist.record(100);
+      const histJson = hist.toJSON();
+      const delayHist = monitorEventLoopDelay({ resolution: 5 });
+      const delayEnabled = delayHist.enable();
+      const delayDisabled = delayHist.disable();
+      const mFn = nodeMock.fn((x) => x * 2);
+      const mRes = mFn(21);
+      const tPromise = registerNodeTest("m3 node:test sample", async (t) => {
+        t.diagnostic("diag-ok");
+        t.assert.strictEqual(1, 1);
+      });
+      await tPromise;
+      const testEventTypes = [];
+      const testStream = runNodeTests();
+      for await (const ev of testStream) testEventTypes.push(ev.type + ":" + (ev.data && ev.data.name ? ev.data.name : ""));
+      await testStream.completed;
+      out.console_perf_test = [
+        conOutChunks.join(""), conErrChunks.join(""),
+        histJson.count, histJson.min, histJson.max, histJson.mean, hist.percentile(50),
+        delayEnabled, delayDisabled,
+        mRes, mFn.mock.callCount(),
+        testEventTypes.join("|"),
+      ];
+      out.nodejs_vendor = [
+        punycode.version,
+        punycode.toASCII("münich.com"),
+        punycode.toUnicode("xn--mnich-kva.com"),
+        punycodeDefault.decode("mnich-kva"),
+        domainToASCII("münich.com"),
+        domainToUnicode("xn--mnich-kva.com"),
+        domainToASCII("a b.com"),
+        path.matchesGlob("src/a.ts", "src/**/*.ts"),
+        path.matchesGlob("src/.a.ts", "src/**/*.ts"),
+        path.matchesGlob("src/a.ts", "src/*.{js,ts}"),
+        path.posix.matchesGlob("a/b/c", "a/**"),
+      ];
+      let unsupportedCode = "";
+      try { await import("node:dgram"); } catch (e) { unsupportedCode = e.code; }
+      let dlopenCode = "";
+      try { process.dlopen("x.node"); } catch (e) { dlopenCode = e.code; }
+      out.tables = [ERR_PI_UNSUPPORTED, UNSUPPORTED_MODULES.includes("dgram"),
+        UNSUPPORTED_APIS.length > 0, DIFFERENCES.length > 0,
+        unsupportedError("x").code, unsupportedCode, dlopenCode];
+      const regReadable = new stream.Readable();
+      regReadable.setEncoding("utf8");
+      const regChunks = [];
+      regReadable.on("data", (c) => regChunks.push(typeof c + ":" + c));
+      regReadable.push(Buffer.from("hé"));
+      regReadable.push(null);
+      const regExec = await pi.exec("printf", ["pi-exec-ok"]);
+      const regTheme = ctx.ui.setTheme("dark");
+      out.regression_apis = [
+        regChunks.join(""), regExec.code, regExec.stdout,
+        typeof regTheme.success, ctx.ui.getAllThemes().length,
+      ];
+      return JSON.stringify(out);
+    },
+  });
+}
+)M3JS";
+    {
+      std::ofstream out(m3Ext / "index.js");
+      out << m3Js;
+    }
+    PiExtHost m3Host(m3Work.string(), m3Agent.string(), true, {}, {}, {}, {}, true);
+    m3Host.setHostBridge([](const std::string& op, const Json& params) {
+      (void)params;
+      if (op == "tools.execute") {
+        Json out = Json::object();
+        Json content = Json::array();
+        Json block = Json::object();
+        block.set("type", "text");
+        block.set("text", "host-tool");
+        content.push(std::move(block));
+        out.set("content", std::move(content));
+        out.set("details", Json::object());
+        out.set("isError", false);
+        return out;
+      }
+      if (op == "sdk.streamSimple") {
+        Json message = Json::object();
+        message.set("role", "assistant");
+        Json content = Json::array();
+        Json block = Json::object();
+        block.set("type", "text");
+        block.set("text", "bridge-reply");
+        content.push(std::move(block));
+        message.set("content", std::move(content));
+        message.set("api", "openai-completions");
+        message.set("provider", "missing");
+        message.set("model", "missing");
+        message.set("stopReason", "stop");
+        message.set("timestamp", 1);
+        Json usage = Json::object();
+        usage.set("input", 0);
+        usage.set("output", 0);
+        usage.set("cacheRead", 0);
+        usage.set("cacheWrite", 0);
+        usage.set("totalTokens", 0);
+        Json cost = Json::object();
+        cost.set("input", 0.0);
+        cost.set("output", 0.0);
+        cost.set("cacheRead", 0.0);
+        cost.set("cacheWrite", 0.0);
+        cost.set("total", 0.0);
+        usage.set("cost", std::move(cost));
+        message.set("usage", std::move(usage));
+        return message;
+      }
+      return Json();
+    });
+    check(m3Host.hasCommand("m3"), "m3 extension command registered");
+    Json context = Json::object();
+    context.set("cwd", m3Work.string());
+    pi::agent::CancelToken cancel;
+    Json res;
+    try {
+      res = m3Host.executeCommand("m3", "", "/m3", context, &cancel);
+    } catch (const pi::runtime::js::JsError& e) {
+      std::cerr << "m3 command JsError: " << e.what() << "\nSTACK:\n" << e.stack() << "\n";
+      check(false, "m3 command executes");
+      res = Json();
+    } catch (const std::exception& e) {
+      std::cerr << "m3 command exception: " << e.what() << "\n";
+      check(false, "m3 command executes");
+      res = Json();
+    }
+    if (!res.isString()) {
+      std::cerr << "m3 command non-string result: " << res.dump() << "\n";
+      check(false, "m3 command returns JSON string");
+    } else {
+      Json parsed = Json::parse(res.asString());
+      if (!parsed.isObject()) {
+        std::cerr << "m3 command invalid JSON: " << res.asString() << "\n";
+        check(false, "m3 command returns valid JSON");
+      } else {
+        const auto& buf = parsed.at("buf").asArray();
+        check(buf.size() == 8 && buf[0].asInt() == 13 && buf[1].asString() == "68c3a96c6c6f2077c3b6726c64" &&
+                  buf[2].asString() == "aGVsbG8=" && buf[3].asString() == "-__-" &&
+                  buf[4].asString() == "hello" && buf[5].asInt() == 255 &&
+                  buf[6].asString() == "abcd" && buf[7].asString() == "68006900",
+              "m3 buffer encodings");
+        const auto& nums = parsed.at("nums").asArray();
+        check(nums[0].asInt() == 3735928559 && nums[1].asInt() == -2 && nums[2].asDouble() == 1.5 &&
+                  nums[3].asInt() == 14593470 && nums[4].asInt() == -2, "m3 buffer numeric reads");
+        check(parsed.at("big").asString() == "1", "m3 buffer bigint read");
+        check(parsed.at("fill").asString() == "ababa", "m3 buffer fill");
+        check(parsed.at("write").asArray()[0].asInt() == 3 &&
+                  parsed.at("write").asArray()[1].asString() == "e282ac00", "m3 buffer write");
+        const auto& bytes = parsed.at("bytes").asArray();
+        check(bytes[0].asInt() == 3 && bytes[1].asInt() == 2 && bytes[2].asBool() && !bytes[3].asBool(),
+              "m3 buffer byteLength/isEncoding");
+        check(parsed.at("swap").asString() == "02010403", "m3 buffer swap16");
+        check(parsed.at("copy").asString() == "0078797a", "m3 buffer copy");
+        const auto& idx = parsed.at("index").asArray();
+        check(idx[0].asInt() == 3 && idx[1].asInt() == 11 && idx[2].asBool(), "m3 buffer indexOf");
+        const auto& sd = parsed.at("sd").asArray();
+        check(sd[0].asString().empty() && sd[1].asString() == "€" && sd[2].asString().empty(),
+              "m3 string_decoder utf8");
+        check(parsed.at("sd64").asString() == "|YWI=", "m3 string_decoder base64");
+        check(parsed.at("qs").asArray()[0].asString() == "a=1&b=x%20y&c=1&c=2" &&
+                  parsed.at("qs").asArray()[1].asString() == "{\"a\":[\"1\",\"2\"],\"b\":\"x y\"}",
+              "m3 querystring");
+        const auto& ev = parsed.at("events").asArray();
+        check(ev[0].asArray().size() == 5 && ev[1].asInt() == 2, "m3 events prepend/once");
+        const auto& url = parsed.at("url").asArray();
+        check(url[0].asString() == "https:" && url[1].asString() == "example.com" &&
+                  url[2].asString() == "/a/b" && url[3].asArray().size() == 2 &&
+                  url[4].asString() == "?x=1&x=2&y=a+b" && url[5].asString() == "/tmp/a b" &&
+                  url[6].asString() == "2" && url[7].asString() == "x=y+z", "m3 url/URLSearchParams");
+        const auto& cr = parsed.at("crypto").asArray();
+        check(cr[0].asString() == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824" &&
+                  cr[1].asString() == "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d" &&
+                  cr[2].asString() == "9307b3b915efb5171ff14d8cb55fbcc798c6c0ef1456d66ded1a6aa723a58b7b" &&
+                  cr[3].asString() == "ae4d0c95af6b46d32d0adff928f06dd0" && cr[4].asBool() &&
+                  cr[5].asInt() == 4 && cr[6].asInt() == 36 && cr[7].asBool(),
+              "m3 crypto hash/hmac/pbkdf2");
+        const auto& zl = parsed.at("zlib").asArray();
+        check(zl[0].asString() == "hello zlib" && zl[1].asString() == "hello zlib" &&
+                  zl[2].asString() == "hello zlib" && zl[3].asBool(), "m3 zlib roundtrip");
+        const auto& perf = parsed.at("perf").asArray();
+        check(perf[0].asString() == "number" && perf[1].asString() == "x" && perf[2].asString() == "function",
+              "m3 perf_hooks");
+        check(parsed.at("stream").asString() == "ab" && parsed.at("web").asString() == "ab", "m3 stream");
+        check(parsed.at("pt").asString() == "xy", "m3 PassThrough");
+        const auto& f = parsed.at("fs").asArray();
+        check(f[0].asString() == "data" && f[1].asBool() && parsed.at("fs2").asString() == "abc", "m3 fs promises/extra");
+        const auto& child = parsed.at("child").asArray();
+        check(child[0].asInt() == 0 && child[1].asString() == "out" && child[2].asString() == "err",
+              "m3 child_process stdout/stderr");
+        const auto& misc = parsed.at("misc").asArray();
+        check(misc[0].asBool() && misc[1].asBool() && misc[2].asBool() && misc[3].asBool() &&
+                  misc[4].asBool() && misc[5].isInt() && misc[6].asString() == "v" &&
+                  misc[7].asString() == "function" && misc[8].asString() == "function" &&
+                  misc[9].asString() == "function" && misc[10].asString() == "function" &&
+                  misc[11].asString() == "function" && misc[12].asString() == "function",
+              "m3 assert/types/module/constants/timers/fetch globals");
+        const auto& vendor = parsed.at("nodejs_vendor").asArray();
+        check(vendor.size() == 11 && vendor[0].asString() == "2.3.1" &&
+                  vendor[1].asString() == "xn--mnich-kva.com" &&
+                  vendor[2].asString() == "münich.com" &&
+                  vendor[3].asString() == "münich" &&
+                  vendor[4].asString() == "xn--mnich-kva.com" &&
+                  vendor[5].asString() == "münich.com" &&
+                  vendor[6].asString().empty() &&
+                  vendor[7].asBool() && !vendor[8].asBool() &&
+                  vendor[9].asBool() && vendor[10].asBool(),
+              "m3 vendored punycode/minimatch + url/path integration");
+        const auto& cpt = parsed.at("console_perf_test").asArray();
+        check(cpt.size() == 12 &&
+                  cpt[0].asString().find("hi there") != std::string::npos &&
+                  cpt[0].asString().find("x: 1") != std::string::npos &&
+                  cpt[0].asString().find("x: 2") != std::string::npos &&
+                  cpt[1].asString().find("bad") != std::string::npos &&
+                  cpt[2].asInt() == 3 && cpt[3].asInt() == 1 && cpt[4].asInt() == 100 &&
+                  cpt[5].asInt() == 37 && cpt[6].asInt() == 10 &&
+                  cpt[7].asBool() && cpt[8].asBool() &&
+                  cpt[9].asInt() == 42 && cpt[10].asInt() == 1 &&
+                  cpt[11].asString().find("test:pass:m3 node:test sample") != std::string::npos &&
+                  cpt[11].asString().find("test:diagnostic:m3 node:test sample") != std::string::npos,
+              "m3 console.Console + perf_hooks histogram + node:test/mock/run");
+        const auto& cm = parsed.at("crypto_module").asArray();
+        check(cm.size() == 11 &&
+                  cm[0].asString() == "fe8f9615d2374c0d17f77d1aeaf408c2" &&
+                  cm[1].asString() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
+                  cm[2].asBool() && cm[3].asBool() && cm[4].asString() == "secret" &&
+                  cm[5].asInt() == 4 && cm[6].asBool() &&
+                  cm[7].asString() == "node:path" &&
+                  cm[8].asString() == "function" && cm[9].asBool() && cm[10].asString() == "urlok",
+              "m3 crypto hkdf/webcrypto + createRequire.resolve + cjs builtin/import.meta/fs URL");
+        const auto& reg = parsed.at("regression_apis").asArray();
+        check(reg.size() == 5 && reg[0].asString() == "string:hé" && reg[1].asInt() == 0 &&
+                  reg[2].asString() == "pi-exec-ok" && reg[3].asString() == "boolean" &&
+                  reg[4].asInt() == 0,
+              "extension API exec + ui.setTheme/getAllThemes + Readable.setEncoding");
+        const auto& szr = parsed.at("stream_zlib_readline").asArray();
+        check(szr.size() == 14 &&
+                  szr[0].asString() == "hello" && szr[1].asString() == "streamhello" &&
+                  szr[2].asInt() == 0xcbf43926LL && szr[3].asString() == "pairdata" &&
+                  szr[4].asString() == "ABORT_ERR" && szr[5].asString() == "ab" &&
+                  szr[6].asString() == "w1w2" &&
+                  szr[7].asString() == "hello" && szr[8].asString() == "hello" &&
+                  szr[9].asString() == "Q?\x1b[3;2H\x1b[2K" &&
+                  szr[10].asString() == "answer" &&
+                  szr[11].asString() == "\x1b[3;2H\x1b[2K" &&
+                  szr[12].asString() == "\x1b[A" && szr[13].asString() == "up",
+              "m3 stream duplexPair/addAbortSignal/fromWeb + zlib callbacks/streams/crc32 + readline promises/ansi/keypress");
+        const auto& isdk = parsed.at("image_sdk").asArray();
+        check(isdk.size() == 7 && isdk[0].asInt() == 1 && isdk[1].asInt() == 1 &&
+                  isdk[2].asInt() == 2 && isdk[3].asBool() && isdk[4].asBool() &&
+                  isdk[5].asString() == "image/png" && isdk[6].asString() == "89504e470d0a1a0a",
+              "m3 SDK resizeImage/convertToPng via host media ops");
+        const auto& ac = parsed.at("agent_core").asArray();
+        check(ac.size() == 8 &&
+                  ac[0].asString() == "system,user,assistant,toolResult,assistant" &&
+                  ac[1].asInt() == 1 && ac[2].asString() == "echo:hi" &&
+                  ac[3].asString() == "done" &&
+                  ac[4].asString().find("agent_start") != std::string::npos &&
+                  ac[4].asString().find("tool_execution_start") != std::string::npos &&
+                  ac[4].asString().find("tool_execution_update") != std::string::npos &&
+                  ac[4].asString().find("tool_execution_end") != std::string::npos &&
+                  ac[4].asString().find("message_update:text_delta") != std::string::npos &&
+                  ac[4].asString().find("agent_end") != std::string::npos &&
+                  !ac[5].asBool() && ac[6].asString() == "sys" && ac[7].asString() == "CTX",
+              "pi-agent-core Agent event/tool loop + wrapToolDefinition");
+        const auto& ah = parsed.at("agent_harness").asArray();
+        check(ah.size() == 4 && ah[0].asString() == "hm" && ah[1].asString() == "ctx_tool" &&
+                  ah[2].asString() == "call:ctx_tool,result:ctx_tool" && ah[3].asBool(),
+              "pi-agent-core AgentHarness/InMemorySessionRepo hooks");
+        const auto& p0 = parsed.at("p0").asArray();
+        check(p0.size() == 39 &&
+                  p0[0].asInt() == 2 && p0[1].asString() == "demo-skill" && !p0[2].asBool() &&
+                  p0[3].asBool() && p0[4].asInt() == 2 && p0[5].asString() == "demo-skill" &&
+                  !p0[6].isObject() && !p0[6].isString() && p0[7].asInt() == 20000 && p0[8].asInt() == 18 &&
+                  p0[9].asInt() == 25 && p0[10].asBool() && p0[11].asBool() &&
+                  p0[12].asBool() && p0[13].asBool() && p0[14].asString() == "GENSUMMARY" &&
+                  p0[15].asString() == "USAGESUMMARY" && p0[16].asInt() > 0 &&
+                  p0[17].asInt() > 0 && p0[18].asBool() &&
+                  p0[19].asString().find("[User]: hi") != std::string::npos &&
+                  p0[20].asBool() && !p0[21].asBool() && p0[22].asBool() &&
+                  p0[23].asBool() && p0[24].asBool() && p0[25].asString() == "deferred_mcp" &&
+                  p0[26].asBool() && p0[27].asBool() && p0[28].asInt() == 1 &&
+                  p0[29].asString() == "testsrv" && p0[30].asInt() == 1 &&
+                  p0[31].asString() == "mcp" && p0[32].asString() == "start:startup" &&
+                  p0[33].asBool() && p0[34].asString() == "" &&
+                  p0[35].asString() == "ext_extra,tool_search" && p0[36].asBool() &&
+                  p0[37].asBool(),
+              "P0 pi-coding-agent SDK: skills/compaction/trust/extensions");
+        const auto& ssk = parsed.at("sdk_session").asArray();
+        check(ssk.size() == 16 &&
+                  ssk[0].asString() == "system,user,assistant" &&
+                  ssk[1].asString() == "sdk_tool" && ssk[2].asString() == "has" &&
+                  ssk[3].asString().find("session_start") != std::string::npos &&
+                  ssk[3].asString().find("delta:session-reply") != std::string::npos &&
+                  ssk[3].asString().find("turn_end") != std::string::npos &&
+                  ssk[4].asBool() && ssk[5].asString() == "sm" &&
+                  ssk[6].asString() == "sdk_tool" && ssk[7].asString() == "created-reply" &&
+                  ssk[8].asInt() == 1 && ssk[9].asBool() && ssk[10].asInt() == 1 &&
+                  ssk[11].asString() == "stop" && ssk[12].asBool() &&
+                  ssk[13].asString() == "sdk-sys" && ssk[14].asString() == "bridge-reply" &&
+                  ssk[15].asString() == "host-tool",
+              "pi-coding-agent AgentSession/createAgentSession/SessionManager/ModelRuntime host bridge");
+        const auto& p2a = parsed.at("p2_agent").asArray();
+        check(p2a.size() == 13 && p2a[0].asInt() == 2 && p2a[1].asInt() == 2 && p2a[2].asInt() == 2 &&
+                  p2a[3].asString().find("m2/high/dyn-key/sid/sse/pi-agent-core/1234/function/function/function") != std::string::npos &&
+                  p2a[3].asString().find("m3/high/dyn-key/sid/sse/pi-agent-core/1234/function/function/function") != std::string::npos &&
+                  p2a[4].asString() == "system,user,assistant,toolResult,assistant" &&
+                  p2a[5].asString() == "after:v=7" && p2a[6].asBool() && p2a[7].asBool() && p2a[8].asBool() &&
+                  p2a[9].asString() == "number" &&
+                  p2a[10].asString().find("end:true:after:v=7:false") != std::string::npos &&
+                  p2a[10].asString().find("turn:toolUse|turn:stop") != std::string::npos &&
+                  p2a[11].asString() == "high" && p2a[12].asString() == "second",
+              "P2 pi-agent hooks/options/prepare/terminate");
+        const auto& rtc = parsed.at("run_tool_call").asArray();
+        check(rtc.size() == 25 &&
+                  rtc[0].asString() == "{\"n\":42,\"tags\":[\"x\"],\"mode\":\"fast\",\"choice\":7,\"mutated\":true}" &&
+                  !rtc[1].asBool() && rtc[2].asString() == "number" &&
+                  rtc[3].asString() == "u1,awaited,u2,awaited" && rtc[4].asInt() == 2 &&
+                  rtc[5].asBool() && rtc[6].asBool() && rtc[7].asInt() == 42 &&
+                  rtc[8].asString().find("Validation failed for tool \"rtc_tool\":") != std::string::npos &&
+                  rtc[8].asString().find("  - n: expected integer, got string") != std::string::npos &&
+                  rtc[8].asString().find("  - tags.0: expected string, got object") != std::string::npos &&
+                  rtc[8].asString().find("  - mode: expected one of \"fast\", \"slow\"") != std::string::npos &&
+                  rtc[8].asString().find("  - extra: unknown field") != std::string::npos &&
+                  rtc[8].asString().find("Received arguments:") != std::string::npos &&
+                  rtc[9].asString() == "Tool \"zzz\" not found" &&
+                  rtc[10].asString() == "Invalid arguments for tool \"rtc_tool\": Unexpected token" &&
+                  rtc[11].asBool() &&
+                  rtc[12].asString() == "blocked-by-hook" && rtc[13].asBool() && rtc[14].asBool() &&
+                  rtc[15].asString().empty() && rtc[16].asString() == "Tool nope not found" &&
+                  rtc[17].asString() == "orig" && rtc[18].asInt() == 1 && rtc[19].asInt() == 1 &&
+                  rtc[20].asInt() == 1 && !rtc[21].asBool() && rtc[22].asBool() &&
+                  rtc[23].asString() == "changed" && rtc[24].asString() == "orig",
+              "P2 runToolCall/validation edge precision");
+        const auto& p2p = parsed.at("p2_proxy").asArray();
+        check(p2p.size() == 15 &&
+                  p2p[0].asString().find("start|toolcall_start|toolcall_delta|toolcall_end|done") != std::string::npos &&
+                  p2p[1].asString() == "toolUse" && p2p[2].asString() == "dyn:{\"value\":\"hi\"}" &&
+                  p2p[5].asString() == "start|done" && p2p[6].asString() == "stop" &&
+                  p2p[8].asString() == "high" &&
+                  p2p[10].asString() == "start|error" && p2p[11].asString() == "error" &&
+                  p2p[14].asString().find("Connection closed by proxy server") != std::string::npos,
+              "P2 streamProxy true SSE parsing/tool namespace/unterminated/early EOF");
+        const auto& p1 = parsed.at("p1").asArray();
+        check(p1.size() == 43 &&
+                  p1[0].asString().empty() && p1[1].asInt() == 0 && p1[2].asInt() == 1 &&
+                  p1[3].asInt() >= 1 && p1[4].asBool() &&
+                  p1[5].asString().find("stale-msg") != std::string::npos &&
+                  p1[6].asInt() == 2 && p1[7].asString() == "a1" &&
+                  p1[8].asString() == "a1" && p1[9].asString() == "high" && p1[10].asBool() &&
+                  p1[11].asString() == "unknown" && p1[12].asBool() &&
+                  p1[13].asInt() == 2 && p1[14].asString() == "low" &&
+                  p1[15].asBool() && !p1[16].asBool() &&
+                  p1[17].asBool() && p1[18].asString() == "p1sys" && p1[19].asString() == "sm" &&
+                  p1[20].asInt() == 1 && p1[21].asString() == "p1:y" &&
+                  p1[22].asInt() == 1 && p1[23].asString() == "p1-override" &&
+                  p1[24].asBool() && p1[25].asString() == "p1cmd" && p1[26].asString() == "p1cmd-ok" &&
+                  p1[27].asString() == "vv" &&
+                  p1[28].asString().find("runner-stale") != std::string::npos &&
+                  p1[29].asInt() == 3 && p1[30].asBool() && p1[31].asBool() &&
+                  p1[32].asString() == "image/png" && p1[33].asString() == "image/jpeg" &&
+                  !p1[34].isString() &&
+                  p1[35].asBool() && p1[36].asBool() &&
+                  p1[37].asBool() && p1[38].asBool() &&
+                  p1[39].asBool() && p1[40].asInt() >= 1 &&
+                  p1[41].asBool() && p1[42].asBool(),
+              "P1 pi-coding-agent extension runtime/runner/loader/model resolver/AgentSessionRuntime/diff/mime");
+        const auto& scm = parsed.at("sdk_compat").asArray();
+        check(scm.size() == 20 && scm[0].asInt() == 2 &&
+                  scm[1].asString() == "\x1b[38;2;255;0;0mhi\x1b[39m" &&
+                  scm[2].asString() == "a,b" && scm[3].asInt() == 1 && scm[4].asBool() &&
+                  scm[5].asInt() == 1 && scm[6].asInt() == 1 && scm[7].asBool() &&
+                  scm[8].asBool() && scm[9].asInt() == 2 && scm[10].asInt() == 1 &&
+                  scm[11].asString() == "x" && scm[12].asString() == "t" &&
+                  scm[13].asInt() == 3 && scm[14].asString() == "compactionSummary" &&
+                  scm[15].asString() == "high" && scm[16].asString() == "p" &&
+                  scm[17].asString().find("edited") != std::string::npos &&
+                  scm[18].asBool() && scm[19].asInt() == 0,
+              "m3 SDK shim compat (structuredClone/Theme/pi-ai/pi-coding-agent/pi-durable + projection/convertToLlm)");
+        const auto& flags = parsed.at("flags").asArray();
+        check(flags.size() == 4 && flags[0].asString() == "undefined" &&
+                  flags[1].asString() == "true" && flags[2].asString() == "undefined" &&
+                  flags[3].asBool(),
+              "m3 flag default undefined + default true + setTimeout handle unref");
+        const auto& sc = parsed.at("spawn_child").asArray();
+        check(sc.size() == 4 && sc[0].asBool() && sc[1].asString() == "out:hello" &&
+                  sc[2].asString() == "err:done" && sc[3].asInt() == 0,
+              "m3 child_process.spawn interactive stdio/spawn/close events");
+        const auto& uc = parsed.at("util_child").asArray();
+        check(uc.size() == 21 &&
+                  uc[0].asString() == "1" && uc[1].asString() == "2" &&
+                  uc[2].asBool() && uc[3].asString() == "x" && uc[4].asBool() &&
+                  uc[5].asString() == "pos" && uc[6].asString() == "ERR_PARSE_ARGS_UNKNOWN_OPTION" &&
+                  !uc[7].asBool() &&
+                  uc[8].asString() == "text|plain|text/plain|utf-8|text/plain;charset=utf-8" &&
+                  uc[9].asString() == "text/plain;charset=latin1" &&
+                  uc[10].asString() == "\x1b[31mhi\x1b[39m" &&
+                  uc[11].asString() == "\x1b[31m\x1b[1mhi\x1b[22m\x1b[39m" &&
+                  uc[12].asString() == "hi" &&
+                  uc[13].asString() == "function" && !uc[14].asBool() &&
+                  uc[15].asString() == "hi" &&
+                  uc[16].asString() == "a b" && uc[17].asString() == "envok" &&
+                  !uc[18].asBool() && uc[19].asString() == "z" && uc[20].asString() == "ENOBUFS",
+              "m3 util parseArgs/styleText/MIME/debuglog + child_process direct/env/async/maxBuffer");
+        const auto& fsm = parsed.at("fs_more").asArray();
+        check(fsm.size() == 12 &&
+                  fsm[0].asString() == "src/b.ts,src/sub/c.ts" &&
+                  fsm[1].asString() == "src/.dot.ts,src/b.ts,src/sub/c.ts" &&
+                  fsm[2].asString() == "c" && fsm[3].asString() == "a" &&
+                  fsm[4].asString() == "function" && fsm[5].asBool() &&
+                  fsm[6].asString() == "function" && fsm[7].asString() == "function" &&
+                  fsm[8].asString() == "function" && fsm[9].asBool() &&
+                  fsm[10].asString() == "function" && fsm[11].asString() == "function",
+              "m3 fs glob/cp/watch/openAsBlob/stats/realpath.native/promises");
+        const auto& pw = parsed.at("path_win32").asArray();
+        check(pw.size() == 13 &&
+                  pw[0].asString() == "\\" && pw[1].asString() == ";" &&
+                  pw[2].asString() == "C:\\foo\\baz" &&
+                  pw[3].asString() == "C:\\foo\\baz" &&
+                  pw[4].asString() == "..\\baz\\qux" &&
+                  pw[5].asString() == "C:\\foo\\bar" &&
+                  pw[6].asString() == "\\\\server\\share\\dir" &&
+                  pw[7].asString() == "bar.txt" && pw[8].asString() == ".txt" &&
+                  !pw[9].asBool() && pw[10].asString() == "C:\\" &&
+                  pw[11].asString() == "\\\\?\\C:\\foo\\bar" && pw[12].asBool(),
+              "m3 path.win32 implementation");
+        const auto& tables = parsed.at("tables").asArray();
+        check(tables[0].asString() == "ERR_PI_UNSUPPORTED" && tables[1].asBool() &&
+                  tables[2].asBool() && tables[3].asBool() &&
+                  tables[4].asString() == "ERR_PI_UNSUPPORTED" &&
+                  tables[5].asString() == "ERR_PI_UNSUPPORTED" &&
+                  tables[6].asString() == "ERR_PI_UNSUPPORTED",
+              "m3 unsupported tables + ERR_PI_UNSUPPORTED for unsupported module/API");
+      }
+    }
+  }
+
+  // M5 pi-tui / pi-coding-agent export compatibility shim smoke.
+  {
+    const fs::path shimWork = temp / "shim_work";
+    const fs::path shimAgent = temp / "shim_agent";
+    const fs::path shimExt = shimWork / ".pi" / "extensions" / "shims";
+    fs::create_directories(shimExt);
+    fs::create_directories(shimAgent);
+    {
+      std::ofstream out(shimExt / "index.js");
+      out << R"JS(
+import * as tui from "@earendil-works/pi-tui";
+import * as coding from "@earendil-works/pi-coding-agent";
+import * as ai from "@earendil-works/pi-ai";
+import * as fs from "node:fs";
+import * as readline from "node:readline";
+import * as asyncHooks from "node:async_hooks";
+import * as diagnostics from "node:diagnostics_channel";
+import * as tty from "node:tty";
+import * as v8 from "node:v8";
+import * as vm from "node:vm";
+import * as http from "node:http";
+import * as https from "node:https";
+
+export default function (pi) {
+  const requiredTui = ["Text", "Box", "Spacer", "Container", "HStack", "VStack",
+    "TruncatedText", "Input", "Editor", "CustomEditor", "SelectList", "SettingsList",
+    "Markdown", "Loader", "CancellableLoader", "Image", "MouseRegion", "ScrollView",
+    "TUI", "Key", "matchesKey", "parseKey", "decodePrintableKey", "isKeyRelease",
+    "visibleWidth", "truncateToWidth", "wrapTextWithAnsi", "getCapabilities",
+    "fuzzyFilter", "renderFakeCursor", "CURSOR_MARKER"];
+  for (const name of requiredTui) {
+    if (!(name in tui)) throw new Error("missing pi-tui export: " + name);
+  }
+  const requiredCoding = ["defineTool", "VERSION", "CONFIG_DIR_NAME", "getAgentDir",
+    "withFileMutationQueue", "formatReadLineRange", "createReadTool", "createBashTool",
+    "createEditTool", "createWriteTool", "createFindTool", "createGrepTool", "createLsTool",
+    "createReadToolDefinition", "createBashToolDefinition", "createEditToolDefinition",
+    "createWriteToolDefinition", "createFindToolDefinition", "createGrepToolDefinition",
+    "createLsToolDefinition", "BorderedLoader", "DynamicBorder", "getMarkdownTheme",
+    "getSettingsListTheme", "parseFrontmatter", "formatSize", "truncateHead", "truncateLine",
+    "convertToLlm", "serializeConversation", "KeybindingsManager", "CustomEditor"];
+  for (const name of requiredCoding) {
+    if (!(name in coding)) throw new Error("missing pi-coding-agent export: " + name);
+  }
+  for (const name of ["Type", "StringEnum", "uuidv7", "calculateCost", "createAssistantMessageEventStream"]) {
+    if (!(name in ai)) throw new Error("missing pi-ai export: " + name);
+  }
+  if (typeof fs.createReadStream !== "function") throw new Error("missing fs.createReadStream");
+  if (typeof readline.createInterface !== "function") throw new Error("missing readline.createInterface");
+  const lines = [];
+  const text = new tui.Text("hello");
+  if (tui.visibleWidth("a\x1b[31mb\x1b[0m") !== 2) throw new Error("visibleWidth ANSI");
+  if (tui.truncateToWidth("abcdef", 4, "…") !== "abc…") throw new Error("truncateToWidth");
+  if (new tui.Spacer(2).render(10).length !== 2) throw new Error("Spacer");
+  if (!tui.matchesKey("\x1b", "escape")) throw new Error("matchesKey escape");
+  if (tui.parseKey("\x1b[A").name !== "up") throw new Error("parseKey up");
+  balance(pi, tui, coding);
+  pi.registerCommand("shim-ok", {
+    description: "shim smoke",
+    async handler() {
+      const als = new asyncHooks.AsyncLocalStorage();
+      const alsStore = als.run({ v: 42 }, () => als.getStore() && als.getStore().v);
+      let dcSeen = null;
+      diagnostics.subscribe("pi:test", (msg) => { dcSeen = msg; });
+      diagnostics.channel("pi:test").publish("hello");
+      const vmResult = vm.runInNewContext("x + 1", { x: 4 });
+      const v8Round = v8.deserialize(v8.serialize({ a: 1 }));
+      const httpOk = typeof http.request === "function" && typeof https.request === "function" &&
+        typeof http.createServer === "function" && typeof https.createServer === "function";
+      return JSON.stringify({
+        text: text.render(10)[0],
+        key: tui.Key.ctrlShift("u"),
+        md: new tui.Markdown("hi").render(10)[0],
+        fm: coding.parseFrontmatter("---\na: 1\n---\nbody"),
+        stream: fs.createReadStream(process.cwd() + "/.pi/extensions/shims/index.js").on("data", () => {}).constructor.name !== "",
+        readline: typeof readline.createInterface(this).close === "function",
+        ai: typeof ai.uuidv7() === "string" && typeof ai.StringEnum(["a"]).enum === "object",
+        als: alsStore,
+        dc: dcSeen,
+        vm: vmResult,
+        v8: v8Round && v8Round.a,
+        tty: tty.isatty(0),
+        http: httpOk,
+      });
+    },
+  });
+}
+function balance(pi, tui, coding) {
+  const select = new tui.SelectList([{ label: "a", value: "a" }]);
+  select.handleInput("\x1b[B");
+  const settings = new tui.SettingsList([{ id: "x", label: "x" }]);
+  settings.handleInput("\x1b[A");
+  const loader = new tui.Loader(new tui.TUI(), undefined, "load");
+  loader.start(); loader.stop();
+  const input = new tui.Input(); input.handleInput("a");
+  const editor = new tui.Editor(); editor.handleInput("b");
+  const border = new coding.DynamicBorder(); border.render(8);
+  const bl = new coding.BorderedLoader(new tui.TUI(), {}, "x"); bl.dispose();
+  const tools = coding.createCodingTools("/tmp");
+  if (tools.length !== 4) throw new Error("createCodingTools");
+  tui.fuzzyFilter(["alpha", "beta"], "al");
+  tui.wrapTextWithAnsi("abcdef", 3);
+}
+)JS";
+    }
+    PiExtHost shimHost(shimWork.string(), shimAgent.string(), true, {}, {}, {}, {}, true);
+    check(shimHost.hasCommand("shim-ok"), "pi-tui/coding-agent shim extension loaded");
+    Json shimCtx = Json::object();
+    shimCtx.set("cwd", shimWork.string());
+    pi::agent::CancelToken shimCancel;
+    Json shimOut = shimHost.executeCommand("shim-ok", "", "/shim-ok", shimCtx, &shimCancel);
+    check(shimOut.isString() && shimOut.asString().find("\"text\":\"hello\"") != std::string::npos,
+          "pi-tui/coding-agent shim smoke command");
+    if (shimOut.isString()) {
+      Json parsed = Json::parse(shimOut.asString());
+      check(parsed.isObject() && parsed.stringOr("key") == "ctrl+shift+u" &&
+                parsed.stringOr("md") == "hi" && parsed.boolOr("readline", false) &&
+                parsed.boolOr("stream", false) && parsed.boolOr("ai", false) &&
+                parsed.intOr("als", 0) == 42 && parsed.stringOr("dc") == "hello" &&
+                parsed.intOr("vm", 0) == 5 && parsed.intOr("v8", 0) == 1 &&
+                !parsed.boolOr("tty", true) && parsed.boolOr("http", false),
+            "pi-tui/coding-agent/M3-B shim behavior");
+    }
+    // QuickJS bytecode cache (M5): first load writes .qjs files, second host
+    // load reuses them and remains functional.
+    const fs::path bytecodeDir = shimAgent / "cache" / "pi-ext-js" / "bytecode";
+    size_t qjsFiles = 0;
+    std::error_code bec;
+    if (fs::is_directory(bytecodeDir, bec)) {
+      for (const auto& item : fs::directory_iterator(bytecodeDir, bec)) {
+        if (item.path().extension() == ".qjs") ++qjsFiles;
+      }
+    }
+    check(qjsFiles > 0, "quickjs bytecode cache files created");
+    {
+      PiExtHost shimHost2(shimWork.string(), shimAgent.string(), true, {}, {}, {}, {}, true);
+      check(shimHost2.hasCommand("shim-ok"), "quickjs bytecode cache second load");
+      Json shimCtx2 = Json::object();
+      shimCtx2.set("cwd", shimWork.string());
+      pi::agent::CancelToken cancel2;
+      Json out2 = shimHost2.executeCommand("shim-ok", "", "/shim-ok", shimCtx2, &cancel2);
+      check(out2.isString() && out2.asString().find("\"text\":\"hello\"") != std::string::npos,
+            "quickjs bytecode cache second command");
+    }
+  }
+
+  // Ported pi-rust Node compatibility fixtures (adapted subset). Each
+  // *.fixture.js registers command "fixture" and its output is compared with
+  // the Node-generated *.expected.json committed next to it.
+  if (argc > 1) {
+    const fs::path fixtureDir = argv[1];
+    std::error_code fec;
+    std::vector<fs::path> fixtures;
+    for (const auto& entry : fs::directory_iterator(fixtureDir, fec)) {
+      if (entry.path().filename().string().find(".fixture.js") != std::string::npos) {
+        fixtures.push_back(entry.path());
+      }
+    }
+    std::sort(fixtures.begin(), fixtures.end());
+    for (const auto& fixture : fixtures) {
+      const std::string code = readText(fixture);
+      fs::path expectedPath = fixture;
+      expectedPath.replace_filename(fixture.filename().string().substr(
+          0, fixture.filename().string().size() - std::string(".fixture.js").size()) + ".expected.json");
+      const std::string expected = readText(expectedPath);
+      const fs::path fxWork = temp / ("fx_work_" + fixture.stem().string());
+      const fs::path fxAgent = temp / ("fx_agent_" + fixture.stem().string());
+      const fs::path fxExt = fxWork / ".pi" / "extensions" / "fixture";
+      fs::create_directories(fxExt);
+      fs::create_directories(fxAgent);
+      {
+        std::ofstream out(fxExt / "index.js");
+        out << code;
+      }
+      PiExtHost fxHost(fxWork.string(), fxAgent.string(), true, {}, {}, {}, {}, true);
+      check(fxHost.hasCommand("fixture"), ("node fixture command registered: " + fixture.filename().string()).c_str());
+      Json context = Json::object();
+      context.set("cwd", fxWork.string());
+      pi::agent::CancelToken cancel;
+      Json got = fxHost.executeCommand("fixture", "", "/fixture", context, &cancel);
+      bool same = got.isString() && !expected.empty();
+      if (same) {
+        Json gotJson = Json::parse(got.asString());
+        Json expJson = Json::parse(expected);
+        same = gotJson.isObject() && expJson.isObject() && gotJson.dump() == expJson.dump();
+        if (!same) {
+          std::cerr << "node fixture mismatch (" << fixture.filename().string() << ")\n got: "
+                    << got.asString() << "\n exp: " << expected << "\n";
+        }
+      } else {
+        std::cerr << "node fixture invalid output (" << fixture.filename().string() << "): "
+                  << got.dump() << "\n";
+      }
+      check(same, ("node fixture matches expected: " + fixture.filename().string()).c_str());
+    }
+  }
+
+  fs::remove_all(temp, ec);
+  if (!ok) {
+    std::cerr << "pi_ext tests failed\n";
+    return 1;
+  }
+  std::cout << "pi_ext tests passed\n";
+  return 0;
+}
