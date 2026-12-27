@@ -2683,3 +2683,25 @@
   - 删除 `third_party/quickjs` 后现有 `build/` 重新配置并构建成功，0 warning。
   - `ctest --test-dir build --output-on-failure`：**12/12 通过**（rpc 109.53s）。
   - `-DFETCHCONTENT_FULLY_DISCONNECTED=ON` 复用 `_deps` 缓存离线配置通过。
+
+## 2026-12-27 — GitHub Actions 跨平台修复、Debian 12 deb/rpm 打包与发布流水线
+
+- **完成项**：
+  - 修复 `src/runtime/src/pi_ext/pi_ext_host.cpp` macOS 编译问题（补 `<vector>`、拆分
+    Linux/Darwin 内存统计分支、修 `host_statistics64` 返回值比较、避免 `clearenv`）；
+    `.github/workflows/ci.yml` Windows job 去掉硬编码 Visual Studio 2022 生成器，改用
+    CMake 默认生成器 + `-A x64`（commit `cccff44`）。
+  - `CMakeLists.txt` 接入 CPack DEB/RPM/TGZ 与 `PI_CPP_PACKAGE_VERSION`（默认 `0.1.0`），
+    安装 `share/doc/pi-cpp/licenses/` 下唯一命名的全部第三方许可文件。
+  - `.github/workflows/ci.yml` 增加 FetchContent 缓存、测试日志 artifact、`package-debian12`
+    job（完整 ctest + deb/rpm 打包 + DEB 安装冒烟 + RPM 元数据检查）以及 tag `vX.Y.Z`
+    触发的 `release` job（`gh release` 发布到 GitHub Release）。
+  - 新增 `.github/workflows/real-provider.yml` 手动真实厂商 E2E workflow（`workflow_dispatch`）。
+  - 文档更新：`docs/ci.md`、`docs/install.md`、`ToDo.md`。
+- **验证**：
+  - 本地重新配置构建 0 warning；`cpack -G DEB` 生成 `pi-cpp_0.1.0_amd64.deb`（约 23MB），
+    `dpkg-deb -c` 确认 16 个第三方许可文件无覆盖；两份 workflow YAML 解析通过。
+  - GitHub Actions 远端运行结果见仓库 Actions（修复 run `cccff44` 与后续打包 run）。
+- **遗留风险**：
+  - RPM 在 Debian 12 容器生成，其他 RPM 发行版的 glibc/依赖兼容性需实机确认；
+  - 真实厂商 E2E 需要用户在仓库 Secrets 中配置对应 API key 后才能手动运行，未配置厂商自动 skip。

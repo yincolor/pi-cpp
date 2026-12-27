@@ -3,7 +3,24 @@
 > Goal 见 `Goal.md`（保持不变）；完成历史见 `Done.md`（追加-only）。
 > 基线：构建无告警；`ctest --test-dir build --output-on-failure` 12/12（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc）；`compare_rpc.py` 0 diff。
 
-## 最新状态（2026-12-27 quickjs 迁移 FetchContent + 上游原版）
+## 最新状态（2026-12-27 CI 跨平台修复 + Debian 12 deb/rpm 打包与发布流水线）
+
+- 修复 macOS 可移植性：`src/runtime/src/pi_ext/pi_ext_host.cpp` 补 `<vector>`、Linux/Darwin
+  分支声明；macOS 内存统计改用 `mach/sysctl`；修正 `host_statistics64` 返回值比较类型；
+  以逐个 unsetenv 替代 `clearenv`。
+- 修复 Windows CI：`.github/workflows/ci.yml` 去掉硬编码 `-G "Visual Studio 17 2022"`，
+  使用 CMake 默认生成器 + `-A x64`；三项失败修复已提交 `cccff44`。
+- `CMakeLists.txt` 增加 `PI_CPP_PACKAGE_VERSION`（默认 `0.1.0`）与 CPack（DEB/RPM/TGZ）配置，
+  第三方许可文件统一装入 `share/doc/pi-cpp/licenses/`（避免同名 LICENSE 覆盖）。
+- `.github/workflows/ci.yml` 重写：缓存 `build/_deps`、上传测试日志；新增 `package-debian12`
+  job（Debian 12 容器全量 ctest + cpack DEB/RPM + DEB 安装冒烟 + RPM 元数据检查）；
+  `vX.Y.Z` tag 触发 `release` job 上传 GitHub Release。
+- 新增 `.github/workflows/real-provider.yml`：手动触发真实厂商 key 冒烟（缺 secret 自动 skip）。
+- 文档同步：`docs/ci.md`、`docs/install.md`（Debian12 打包/安装与许可文件说明）。
+- 验证：本地重构构建 0 warning；`cpack -G DEB` 生成 `pi-cpp_0.1.0_amd64.deb`（23MB），
+  含完整无重名第三方许可；GitHub Actions `cccff44` 跨平台结果及新 workflow 待远端确认。
+
+## 历史状态（2026-12-27 quickjs 迁移 FetchContent + 上游原版）
 
 - 新增 `cmake/quickjs.cmake`：FetchContent 拉取上游 quickjs-ng v0.16.2（codeload URL + SHA256 锁定），
   `CMakeLists.txt` 改为 include 该脚本；删除 `third_party/quickjs`（`third_party/` 约 2.3MB）。

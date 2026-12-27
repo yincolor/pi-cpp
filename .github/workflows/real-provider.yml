@@ -1,0 +1,80 @@
+name: Real Provider E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: Comma-separated provider ids from scripts/real_provider_e2e.py (e.g. deepseek)
+        required: true
+        default: deepseek
+      model:
+        description: Optional model override (only with a single provider)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: Real provider smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PI_E2E_PROVIDERS: ${{ inputs.provider }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+      CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+      COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/*.cmake', 'CMakeLists.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-fetchcontent-
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config python3 \
+            libcurl4-openssl-dev libssl-dev zlib1g-dev libzstd-dev \
+            libpng-dev libjpeg-dev libwebp-dev \
+            libpcre2-dev liblzma-dev liburing-dev libjemalloc-dev
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPI_CPP_BUILD_TESTS=OFF
+      - name: Build
+        run: cmake --build build --parallel 4 --target pi-cpp
+      - name: Resolve model override
+        env:
+          E2E_PROVIDER_INPUT: ${{ inputs.provider }}
+          E2E_MODEL_INPUT: ${{ inputs.model }}
+        run: |
+          if [ -n "$E2E_MODEL_INPUT" ] && [ -n "$E2E_PROVIDER_INPUT" ]; then
+            case "$E2E_PROVIDER_INPUT" in
+              *,*) echo "model override requires a single provider" >&2; exit 1 ;;
+            esac
+            PROVIDER_UPPER=$(printf '%s' "$E2E_PROVIDER_INPUT" | tr '[:lower:]-' '[:upper:]_')
+            echo "PI_E2E_MODEL_${PROVIDER_UPPER}=$E2E_MODEL_INPUT" >> "$GITHUB_ENV"
+          fi
+      - name: Run real provider smoke test
+        run: |
+          python3 scripts/real_provider_e2e.py \
+            --binary ./build/pi-cpp \
+            --json-out build/real-provider-e2e.json
+      - name: Upload E2E report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-provider-e2e-report
+          path: build/real-provider-e2e.json
+          if-no-files-found: ignore

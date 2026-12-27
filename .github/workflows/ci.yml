@@ -9,12 +9,23 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   linux:
     name: Linux (GCC, full ctest)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/*.cmake', 'CMakeLists.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-fetchcontent-
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -32,12 +43,27 @@ jobs:
         run: cmake --build build --parallel 4
       - name: Test (all)
         run: ctest --test-dir build --output-on-failure
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-linux
+          path: build/Testing/Temporary
+          if-no-files-found: ignore
 
   macos:
     name: macOS (Clang, full ctest)
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/*.cmake', 'CMakeLists.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-fetchcontent-
       - name: Install build dependencies
         run: brew install ninja curl openssl@3 zstd
       - uses: actions/setup-python@v5
@@ -53,12 +79,27 @@ jobs:
         run: cmake --build build --parallel 4
       - name: Test (all)
         run: ctest --test-dir build --output-on-failure
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-macos
+          path: build/Testing/Temporary
+          if-no-files-found: ignore
 
   windows:
     name: Windows (MSVC, portable ctest)
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/*.cmake', 'CMakeLists.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-fetchcontent-
       - name: Install vcpkg dependencies
         shell: pwsh
         run: |
@@ -90,3 +131,110 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pi-cpp --version failed" }
           & $exe --help | Select-Object -First 5
           if ($LASTEXITCODE -ne 0) { throw "pi-cpp --help failed" }
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-windows
+          path: build/Testing/Temporary
+          if-no-files-found: ignore
+
+  package-debian12:
+    name: Debian 12 (test + deb/rpm)
+    runs-on: ubuntu-latest
+    container: debian:12
+    timeout-minutes: 60
+    steps:
+      - name: Install git and certificates
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+      - uses: actions/checkout@v4
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: ${{ runner.os }}-fetchcontent-debian12-${{ hashFiles('cmake/*.cmake', 'CMakeLists.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-fetchcontent-debian12-
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config \
+            libcurl4-openssl-dev libssl-dev zlib1g-dev libzstd-dev \
+            libpng-dev libjpeg-dev libwebp-dev \
+            libpcre2-dev liblzma-dev liburing-dev libjemalloc-dev \
+            python3 dpkg-dev rpm file
+      - name: Resolve package version
+        id: version
+        run: |
+          VERSION="0.1.0"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ -n "${GITHUB_REF_NAME:-}" ]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if echo "$TAG_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              VERSION="$TAG_VERSION"
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPI_CPP_PACKAGE_VERSION=${{ steps.version.outputs.version }}
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test (all)
+        run: ctest --test-dir build --output-on-failure
+      - name: Build deb and rpm packages
+        run: |
+          cd build
+          cpack -G DEB
+          cpack -G RPM
+          ls -lh pi-cpp_*.deb pi-cpp-*.rpm
+      - name: Install DEB and smoke test
+        run: |
+          apt-get install -y ./build/pi-cpp_*.deb
+          pi-cpp --version
+          pi-cpp --help >/dev/null
+          echo "installed: $(command -v pi-cpp)"
+      - name: Verify RPM metadata
+        run: |
+          rpm -qip build/pi-cpp-*.rpm
+          rpm -qlp build/pi-cpp-*.rpm
+      - name: Upload package artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-cpp-debian12-packages
+          path: |
+            build/*.deb
+            build/*.rpm
+          if-no-files-found: ignore
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-debian12
+          path: build/Testing/Temporary
+          if-no-files-found: ignore
+
+  release:
+    name: GitHub Release (tag)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package-debian12
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pi-cpp-debian12-packages
+          path: dist
+      - name: Publish packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh dist
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
+          fi
