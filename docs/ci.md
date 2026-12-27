@@ -6,9 +6,9 @@ pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.gith
 
 | Job | 运行环境 | 配置 | 测试范围 |
 | --- | --- | --- | --- |
-| `linux` | `ubuntu-latest` | GCC + Ninja + Release，安装 curl/OpenSSL/zlib/zstd/PNG/JPEG/WebP/原生搜索依赖 | 完整 `ctest`（13 项） |
-| `windows` | `windows-latest` | MSVC（CMake 默认 Visual Studio 生成器 x64）+ vcpkg `curl:x64-windows` + Release | `ctest -L portable`（9 项）与 `--version`/`--help` 冒烟 |
-| `package-debian12` | `debian:12` 容器 | GCC + Ninja + Release，DPKG/RPM 打包工具 | 完整 `ctest`（13 项）+ CPack 生成 deb/rpm + DEB 安装冒烟 + RPM 元数据检查 |
+| `linux` | `ubuntu-latest` | GCC + Ninja + Release，安装 curl/OpenSSL/zlib/zstd/PNG/JPEG/WebP/原生搜索依赖 | 完整 `ctest`（14 项） |
+| `windows` | `windows-latest` | MSVC（CMake 默认 Visual Studio 生成器 x64）+ vcpkg `curl:x64-windows` + Release | `ctest -L portable`（10 项）与 `--version`/`--help` 冒烟 |
+| `package-debian12` | `debian:12` 容器 | GCC + Ninja + Release，DPKG/RPM 打包工具 | 完整 `ctest`（14 项）+ CPack 生成 deb/rpm + DEB 安装冒烟 + RPM 元数据检查 |
 | `release` | `ubuntu-latest` | 仅 `v*` tag 触发 | 发布 `package-debian12` 产物到 GitHub Release |
 
 此外 `.github/workflows/real-provider.yml` 为手动触发的真实厂商 key 冒烟测试

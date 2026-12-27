@@ -1256,6 +1256,9 @@ class URL {
           prop === "inverse" || prop === "strikethrough") return (text) => String(text === undefined ? "" : text);
       return (...args) => String(args.length ? args[args.length - 1] : "");
     },
+    set() { throw new Error("Theme runtime is not supported in pi-cpp"); },
+    defineProperty() { throw new Error("Theme runtime is not supported in pi-cpp"); },
+    deleteProperty() { throw new Error("Theme runtime is not supported in pi-cpp"); },
   });
   const noopKeybindings = {
     getKeys: () => [],
@@ -1746,7 +1749,7 @@ class URL {
         getToolsExpanded: () => false,
         getAllThemes: () => [],
         getTheme: () => undefined,
-        setTheme: () => ({ success: false, error: "Theme switching not supported in RPC mode" }),
+        setTheme: () => { throw new Error("Theme runtime is not supported in pi-cpp"); },
       },
     };
     return ctx;
@@ -2333,7 +2336,7 @@ class URL {
             const result = await handler(event, ctx);
             if (result && Array.isArray(result.skillPaths)) for (const p of result.skillPaths) skillPaths.push({ path: String(p), extensionPath: ext.path });
             if (result && Array.isArray(result.promptPaths)) for (const p of result.promptPaths) promptPaths.push({ path: String(p), extensionPath: ext.path });
-            if (result && Array.isArray(result.themePaths)) for (const p of result.themePaths) themePaths.push({ path: String(p), extensionPath: ext.path });
+            if (result && Array.isArray(result.themePaths) && result.themePaths.length > 0) throw new Error("Theme runtime is not supported in pi-cpp");
           } catch (error) {
             try { piHost.call("ext.sync", "log.error", { message: "[" + ext.name + "] resources_discover handler error: " + (error && error.stack ? error.stack : String(error)) }); } catch (_) {}
           }
@@ -3784,10 +3787,64 @@ export function withClientIdentity(models, identity) {
   }
   return wrapped;
 }
-export default { Type, StringEnum, uuidv7, uuidv4, randomUUID, CACHE_WARMING_MAX_IDLE_AGE_MS, clampThinkingLevel, getSupportedThinkingLevels, createProvider, envApiKeyAuth, isContextOverflow, contentText, calculateCost, collapseSystemMessages, getCurrentSystemPrompt, getCurrentSystemMessage, getSystemMessageText, renderSystemMessageUpdate, ToolCallArgumentsStream, getCurrentTools, getDeclaredTools, hasToolRedefinitions, toToolDeclaration, declarationsEqual, isRetryableAssistantError, registerSessionResourceCleanup, cleanupSessionResources, createAssistantMessageEventStream, registerApiProvider, stream, streamSimple, complete, completeSimple, PI_AI_VERSION, PI_ATTRIBUTION, mergeClientIdentity, getClientVersion, formatUserAgent, getAttributionHeaders, getIdentityHeaders, getOpenCodeSessionHeaders, withClientIdentity, validateToolArguments, validateToolCall };
+
+export const CACHE_WARMING_MAX_AGE_MS = 3600000;
+export const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.1;
+export class EventStream {
+  constructor() { this._queue = []; this._waiters = []; this._ended = false; }
+  push(value) { if (this._ended) return; if (this._waiters.length) this._waiters.shift()({ value, done: false }); else this._queue.push(value); }
+  end(value) { if (this._ended) return; this._ended = true; if (value !== undefined) this.push(value); while (this._waiters.length) this._waiters.shift()({ value: undefined, done: true }); }
+  [Symbol.asyncIterator]() {
+    return { next: () => {
+      if (this._queue.length) return Promise.resolve({ value: this._queue.shift(), done: false });
+      if (this._ended) return Promise.resolve({ value: undefined, done: true });
+      return new Promise((resolve) => this._waiters.push(resolve));
+    } };
+  }
+}
+export class InMemoryCredentialStore {
+  constructor(entries) { this._map = new Map(Object.entries(entries || {})); }
+  async get(id) { return this._map.get(id); }
+  async set(id, value) { this._map.set(id, value); }
+  async delete(id) { return this._map.delete(id); }
+  async list() { return Array.from(this._map.keys()); }
+  async clear() { this._map.clear(); }
+}
+export class InMemoryModelsStore {
+  constructor(entries) { this._map = new Map(Object.entries(entries || {})); }
+  async get(id) { return this._map.get(id); }
+  async set(id, value) { this._map.set(id, value); }
+  async delete(id) { return this._map.delete(id); }
+  async list() { return Array.from(this._map.values()); }
+  async clear() { this._map.clear(); }
+}
+export class ModelsError extends Error { constructor(message, code, cause) { super(String(message)); this.name = "ModelsError"; if (code !== undefined) this.code = code; if (cause !== undefined) this.cause = cause; } }
+export function createInitialSystemMessage(prompt) { return { role: "system", content: [{ type: "text", text: String(prompt || "") }], timestamp: Date.now() }; }
+export function createModels(options) { const providers = new Map(); const models = []; const api = { providers, models, getProviders() { return Array.from(providers.values()); }, getProvider(id) { return providers.get(id); }, getModels() { return models.slice(); }, getModel(provider, id) { return models.find((m) => m.provider === provider && m.id === id); }, registerProvider(p) { providers.set(p.id, p); }, registerModel(m) { models.push(m); }, stream() { throw new Error("Model runtime is not attached to this registry"); }, streamSimple() { throw new Error("Model runtime is not attached to this registry"); }, complete() { throw new Error("Model runtime is not attached to this registry"); }, completeSimple() { throw new Error("Model runtime is not attached to this registry"); } }; if (options && options.providers) for (const p of options.providers) api.registerProvider(p); if (options && options.models) for (const m of options.models) api.registerModel(m); return api; }
+export function evaluateCacheWarming() { return { shouldWarm: false }; }
+export function getCacheWarmingDelayMs() { return 0; }
+export function getCacheWarmingRequestOptions() { return {}; }
+export function getPromptCacheTtlMs() { return 300000; }
+export function getToolStateChanges() { return []; }
+export function isCacheWarmingReplayable() { return false; }
+export function getModelType(model) { if (!model || typeof model !== "object") return "chat"; if (model.type) return model.type; return model.output ? "image" : "chat"; }
+export function isModelType(model, type) { return getModelType(model) === type; }
+export function fauxText(text) { return { type: "text", text: String(text || "") }; }
+export function fauxThinking(thinking) { return { type: "thinking", thinking: String(thinking || "") }; }
+export function fauxToolCall(name, args) { return { type: "toolCall", name: String(name || ""), arguments: args || {} }; }
+export function fauxAssistantMessage(content) { return { role: "assistant", content: Array.isArray(content) ? content : (content === undefined ? [] : [content]), stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } }; }
+export function fauxProvider(models) { return createProvider({ models: models || [] }); }
+export function lazyStream(factory) { return (...args) => factory(...args); }
+export function modelsAreEqual(a, b) { if (a === b) return true; if (!a || !b) return false; return a.id === b.id && a.provider === b.provider; }
+export function normalizeContext(context) { return context || { messages: [] }; }
+export function retryAssistantCall(call) { return typeof call === "function" ? call() : call; }
+export function isRecoverableLength(message, desiredMaxOutput) { return !!message && (message.stopReason === "length" || message.stopReason === "max_tokens") && Number(desiredMaxOutput) > 0; }
+export function retryDelayMs(policy, attempt) { const p = policy || {}; const base = Number(p.baseDelayMs) || 1000; const max = Number(p.maxAgentDelayMs) || Number(p.maxDelayMs) || 60000; return Math.min(max, base * Math.pow(2, Math.max(0, (Number(attempt) || 1) - 1))); }
+export default { Type, StringEnum, uuidv7, uuidv4, randomUUID, CACHE_WARMING_MAX_IDLE_AGE_MS, CACHE_WARMING_MAX_AGE_MS, CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS, EventStream, InMemoryCredentialStore, InMemoryModelsStore, ModelsError, createInitialSystemMessage, createModels, evaluateCacheWarming, fauxText, fauxThinking, fauxToolCall, fauxAssistantMessage, fauxProvider, getCacheWarmingDelayMs, getCacheWarmingRequestOptions, getModelType, getPromptCacheTtlMs, getToolStateChanges, isCacheWarmingReplayable, isModelType, lazyStream, modelsAreEqual, normalizeContext, retryAssistantCall, retryDelayMs, isRecoverableLength, clampThinkingLevel, getSupportedThinkingLevels, createProvider, envApiKeyAuth, isContextOverflow, contentText, calculateCost, collapseSystemMessages, getCurrentSystemPrompt, getCurrentSystemMessage, getSystemMessageText, renderSystemMessageUpdate, ToolCallArgumentsStream, getCurrentTools, getDeclaredTools, hasToolRedefinitions, toToolDeclaration, declarationsEqual, isRetryableAssistantError, registerSessionResourceCleanup, cleanupSessionResources, createAssistantMessageEventStream, registerApiProvider, stream, streamSimple, complete, completeSimple, PI_AI_VERSION, PI_ATTRIBUTION, mergeClientIdentity, getClientVersion, formatUserAgent, getAttributionHeaders, getIdentityHeaders, getOpenCodeSessionHeaders, withClientIdentity, validateToolArguments, validateToolCall };
+
 )PIJS";
 
-const char* kPiAiCompat = R"PIJS(import { stream as aiStream, streamSimple as aiStreamSimple, complete as aiComplete, completeSimple as aiCompleteSimple, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, getDeclaredTools, contentText } from "@earendil-works/pi-ai";
+const char* kPiAiCompat = R"PIJS(import { stream as aiStream, streamSimple as aiStreamSimple, complete as aiComplete, completeSimple as aiCompleteSimple, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, getDeclaredTools, contentText, fauxText, fauxThinking, fauxToolCall, fauxAssistantMessage, fauxProvider, clampThinkingLevel, getSupportedThinkingLevels, createAssistantMessageEventStream, isContextOverflow, modelsAreEqual, isRecoverableLength } from "@earendil-works/pi-ai";
 const anthropicModels = [
   "claude-fable-5-2", "claude-fable-5-1", "claude-mythos-5-2", "claude-mythos-5-1",
   "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
@@ -3815,7 +3872,25 @@ export function anthropicMessagesApi() {
     stream() { throw new Error("pi-cpp: anthropicMessagesApi stream is not available in extensions"); },
   };
 }
-export default { getModels, getModel, getProviders, registerApiProvider, stream, streamSimple, complete, completeSimple, normalizeContext, retryAssistantCall, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, getDeclaredTools, contentText, setBedrockProviderModule, anthropicMessagesApi };
+
+export { clampThinkingLevel, getSupportedThinkingLevels, createAssistantMessageEventStream, isContextOverflow, modelsAreEqual, isRecoverableLength };
+export function isRetryableAssistantError(error) { const status = error && (error.status || error.statusCode); if (typeof status === "number") return status === 408 || status === 409 || status === 429 || status >= 500; const msg = String(error && error.message || error || "").toLowerCase(); return msg.includes("timeout") || msg.includes("overloaded") || msg.includes("rate limit") || msg.includes("econnreset"); }
+export function cleanupSessionResources() {}
+export function getApiProvider(api) { return api; }
+export function getClassifierApiProvider(api) { return api; }
+export function getImagesApiProvider(api) { return api; }
+export function registerFauxProvider(provider) { return provider; }
+export function resetApiProviders() {}
+export function toToolDeclaration(tool) { return tool && (tool.declaration || tool); }
+export function fauxTextCompat(text) { return { type: "text", text: String(text || "") }; }
+export function fauxThinkingCompat(thinking) { return { type: "thinking", thinking: String(thinking || "") }; }
+export function fauxToolCallCompat(name, args) { return { type: "toolCall", name: String(name || ""), arguments: args || {} }; }
+export function fauxAssistantMessageCompat(content) { return { role: "assistant", content: Array.isArray(content) ? content : (content === undefined ? [] : [content]), stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } }; }
+export function fauxProviderCompat(models) { return { models: models || [] }; }
+export function openAIResponsesApi() { return { streamSimple() { throw new Error("pi-cpp: openAIResponsesApi streamSimple is not available in extensions"); }, stream() { throw new Error("pi-cpp: openAIResponsesApi stream is not available in extensions"); } }; }
+export { fauxText, fauxThinking, fauxToolCall, fauxAssistantMessage, fauxProvider };
+export default { getModels, getModel, getProviders, registerApiProvider, stream, streamSimple, complete, completeSimple, normalizeContext, retryAssistantCall, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, getDeclaredTools, contentText, setBedrockProviderModule, anthropicMessagesApi, clampThinkingLevel, getSupportedThinkingLevels, createAssistantMessageEventStream, isContextOverflow, modelsAreEqual, isRecoverableLength, isRetryableAssistantError, cleanupSessionResources, getApiProvider, getClassifierApiProvider, getImagesApiProvider, registerFauxProvider, resetApiProviders, toToolDeclaration, fauxTextCompat, fauxThinkingCompat, fauxToolCallCompat, fauxAssistantMessageCompat, fauxProviderCompat, fauxText, fauxThinking, fauxToolCall, fauxAssistantMessage, fauxProvider, openAIResponsesApi };
+
 )PIJS";
 
 const char* kPiAiConstrainedSampling = "export function createGrammarToolInputProperties() { return {}; }\n";
@@ -3928,7 +4003,8 @@ export function getBuiltinModels(provider) {
   return Array.isArray(list) ? list.slice() : [];
 }
 export function getBuiltinProviders() { return Object.keys(builtinModels); }
-export default { builtinModels, getBuiltinModel, getBuiltinModels, getBuiltinProviders };
+export function builtinProviders() { return []; }
+export default { builtinModels, getBuiltinModel, getBuiltinModels, getBuiltinProviders, builtinProviders };
 )PIJS";
 const char* kPiAgentCore = R"PIJS(
 import { validateToolArguments as aiValidateToolArguments, validateToolCall as aiValidateToolCall } from "@earendil-works/pi-ai";
@@ -9510,7 +9586,7 @@ export class ExtensionRunner {
           const result = await handler({ type: "resources_discover", cwd, reason }, ctx);
           if (result && Array.isArray(result.skillPaths)) skillPaths.push(...result.skillPaths.map((p) => ({ path: p, extensionPath: ext.path })));
           if (result && Array.isArray(result.promptPaths)) promptPaths.push(...result.promptPaths.map((p) => ({ path: p, extensionPath: ext.path })));
-          if (result && Array.isArray(result.themePaths)) themePaths.push(...result.themePaths.map((p) => ({ path: p, extensionPath: ext.path })));
+          if (result && Array.isArray(result.themePaths) && result.themePaths.length > 0) throw new Error("Theme runtime is not supported in pi-cpp");
         } catch (error) { this.emitError({ extensionPath: ext.path, event: "resources_discover", error: error && error.message ? error.message : String(error), stack: error && error.stack }); }
       }
     }
@@ -12059,13 +12135,17 @@ export class AgentSession {
     this._listeners.clear();
   }
 }
+export class InteractiveMode { constructor() { throw new Error("InteractiveMode is not supported in pi-cpp extension runtime"); } }
+export const physicalDependency = true;
 export { Text, Box, Editor, CustomEditor, RpcClient };
-export default { VERSION, CURRENT_SESSION_VERSION, VIRTUAL_MODEL_STATE_ENTRY, RpcClient, migrateSessionEntries, getLatestCompactionEntry, buildContextEntries, createSyntheticSourceInfo, readStoredCredential, hasTrustRequiringProjectResources, createLocalBashOperations, Theme, buildSessionProjection, estimateTokens, shouldCompact, convertToLlm, defineTool, getAgentDir, getPackageDir, withFileMutationQueue, formatReadLineRange, formatDimensionNote, convertToPng, resizeImage, parseFrontmatter, stripFrontmatter, parseSessionEntries, parseArgs, DefaultResourceLoader, DefaultPackageManager, ProjectTrustStore, ModelRuntime, ModelRegistry, clearApiKeyCache, CredentialSynchronizationError, resolveModelReference, resolveModelScopeFromModels, resolveModelScopeWithDiagnostics, resolveCliModel, findExactModelReferenceMatch, ModelSelectorComponent, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, sessionEntryToContextMessages, truncateToVisualLines, createAgentSession, createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime, AgentSessionRuntime, SessionImportFileNotFoundError, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, loadExtensionsCached, loadExtensionFromFactory, wrapRegisteredTool, wrapRegisteredTools, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeType, detectSupportedImageMimeTypeFromFile, createMcpExtension, loadMcpConfig, createCodemodeExtension, createToolSearchExtension, getSelectListTheme, UserMessageComponent, AssistantMessageComponent, CustomMessageComponent, ToolExecutionComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, SkillInvocationMessageComponent, CONFIG_DIR_NAME, SHELL_COMMAND_ENV_VAR, POWERSHELL_ARGS, getShellConfig, getPowerShellConfig, cacheShellConfig, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, estimateContextTokens, estimateProjectedContextTokens, findTurnStartIndex, findCutPoint, prepareCompaction, compact, generateSummary, generateSummaryWithUsage, generateBranchSummary, collectEntriesForBranchSummary, prepareBranchEntries, serializeConversation, SUMMARIZATION_SYSTEM_PROMPT, createFileOps, extractFileOpsFromMessage, computeFileLists, formatFileOperations };
+export default { VERSION, CURRENT_SESSION_VERSION, VIRTUAL_MODEL_STATE_ENTRY, RpcClient, InteractiveMode, physicalDependency, migrateSessionEntries, getLatestCompactionEntry, buildContextEntries, createSyntheticSourceInfo, readStoredCredential, hasTrustRequiringProjectResources, createLocalBashOperations, Theme, buildSessionProjection, estimateTokens, shouldCompact, convertToLlm, defineTool, getAgentDir, getPackageDir, withFileMutationQueue, formatReadLineRange, formatDimensionNote, convertToPng, resizeImage, parseFrontmatter, stripFrontmatter, parseSessionEntries, parseArgs, DefaultResourceLoader, DefaultPackageManager, ProjectTrustStore, ModelRuntime, ModelRegistry, clearApiKeyCache, CredentialSynchronizationError, resolveModelReference, resolveModelScopeFromModels, resolveModelScopeWithDiagnostics, resolveCliModel, findExactModelReferenceMatch, ModelSelectorComponent, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, sessionEntryToContextMessages, truncateToVisualLines, createAgentSession, createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime, AgentSessionRuntime, SessionImportFileNotFoundError, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, loadExtensionsCached, loadExtensionFromFactory, wrapRegisteredTool, wrapRegisteredTools, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeType, detectSupportedImageMimeTypeFromFile, createMcpExtension, loadMcpConfig, createCodemodeExtension, createToolSearchExtension, getSelectListTheme, UserMessageComponent, AssistantMessageComponent, CustomMessageComponent, ToolExecutionComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, SkillInvocationMessageComponent, CONFIG_DIR_NAME, SHELL_COMMAND_ENV_VAR, POWERSHELL_ARGS, getShellConfig, getPowerShellConfig, cacheShellConfig, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, estimateContextTokens, estimateProjectedContextTokens, findTurnStartIndex, findCutPoint, prepareCompaction, compact, generateSummary, generateSummaryWithUsage, generateBranchSummary, collectEntriesForBranchSummary, prepareBranchEntries, serializeConversation, SUMMARIZATION_SYSTEM_PROMPT, createFileOps, extractFileOpsFromMessage, computeFileLists, formatFileOperations };
 )PIJS";
 
 const char* kPiDurable = R"PIJS(
 import * as nodeFs from "node:fs";
 import * as nodePath from "node:path";
+import { MemoryStorage, createMemoryStorage } from "@earendil-works/pi-durable/storage/memory";
+export { MemoryStorage, createMemoryStorage };
 function unsupported(what) {
   const err = new Error(what + " is not supported by pi-cpp's @earendil-works/pi-durable shim");
   err.code = "ERR_PI_UNSUPPORTED";
@@ -13270,7 +13350,74 @@ export const DEFAULT_MAX_LINES = 2000;
 export const DEFAULT_MAX_BYTES = 50 * 1024;
 export function formatSize(bytes) { return String(bytes) + "B"; }
 export function formatLimit(bytes) { return String(bytes) + "B"; }
-export default { UserEntry, AssistantEntry, SystemEntry, ToolResultEntry, ResetEntry, CompactionEntry, defineEntry, ROOT_CONVERSATION_ID, defineDoc, defineDocFamily, defineTask, defineSignal, SubmissionSettled, defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool, CompactionTask, GenerationTask, ToolTask, InboxDoc, LiveDoc, AgentDoc, ProviderDoc, NestedCallDoc, Harness, configure, createFileStorage, createRegistry, registryReader, ConversationTranscript, ReadAfterWrite, StorageRequestError, SessionFailed, ReadOnlySession, ConversationBusy, ConversationIdle, deliverSignal, readSignal };
+
+export const UsageDoc = defineDoc({
+  kind: "pi.usage",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({ models: {}, tools: {} }),
+  checkpointWhen: () => true,
+});
+function usageEmpty() { return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }; }
+export function addUsage(total, usage) {
+  if (!total || typeof total !== "object") total = usageEmpty();
+  for (const k of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"]) total[k] = (Number(total[k]) || 0) + (Number(usage && usage[k]) || 0);
+  for (const k of ["cacheWrite1h", "reasoning", "imageOutput"]) if (usage && usage[k] !== undefined) total[k] = (Number(total[k]) || 0) + (Number(usage[k]) || 0);
+  total.cost = total.cost || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+  for (const k of ["input", "output", "cacheRead", "cacheWrite", "total"]) total.cost[k] = (Number(total.cost[k]) || 0) + (Number(usage && usage.cost && usage.cost[k]) || 0);
+  return total;
+}
+export function addUsageState(sum, state) {
+  if (!sum || typeof sum !== "object") sum = { models: {}, tools: {} };
+  sum.models = sum.models || {};
+  sum.tools = sum.tools || {};
+  for (const bucket of ["models", "tools"]) {
+    const src = state && state[bucket] && typeof state[bucket] === "object" ? state[bucket] : {};
+    for (const key of Object.keys(src)) {
+      const existing = Object.prototype.hasOwnProperty.call(sum[bucket], key) ? sum[bucket][key] : undefined;
+      if (existing !== undefined) addUsage(existing, src[key]);
+      else Object.defineProperty(sum[bucket], key, { value: durableClone(src[key]), enumerable: true, writable: true, configurable: true });
+    }
+  }
+  return sum;
+}
+function usageDocFromTx(tx, conversationId) {
+  if (tx && typeof tx.doc === "function") return tx.doc(UsageDoc, conversationId);
+  const state = tx && tx.state ? tx.state : tx;
+  if (!state || typeof state !== "object") throw new TypeError("recordUsage requires a durable transaction or draft");
+  state.docs = state.docs && typeof state.docs === "object" ? state.docs : {};
+  const key = UsageDoc.name || "pi.usage";
+  if (!state.docs[key] || typeof state.docs[key] !== "object") state.docs[key] = { models: {}, tools: {} };
+  if (!state.docs[key].models) state.docs[key].models = {};
+  if (!state.docs[key].tools) state.docs[key].tools = {};
+  return state.docs[key];
+}
+export async function recordUsage(tx, conversationId, bucket, key, usage) {
+  if (bucket !== "models" && bucket !== "tools") throw new TypeError("recordUsage bucket must be models or tools");
+  const doc = await usageDocFromTx(tx, conversationId);
+  if (!doc[bucket] || typeof doc[bucket] !== "object") doc[bucket] = {};
+  const existing = Object.prototype.hasOwnProperty.call(doc[bucket], key) ? doc[bucket][key] : undefined;
+  if (existing === undefined) {
+    Object.defineProperty(doc[bucket], key, { value: durableClone(usage || {}), enumerable: true, writable: true, configurable: true });
+  } else addUsage(existing, usage || {});
+}
+export function createSession(storage, options) {
+  const opts = options || {};
+  let closed = false;
+  const session = {
+    storage,
+    options: opts,
+    get closed() { return closed; },
+    async close() { if (closed) return; closed = true; if (storage && typeof storage.close === "function") await storage.close(); },
+    snapshot() { return { closed, conversationId: opts.conversationId !== undefined ? opts.conversationId : ROOT_CONVERSATION_ID }; },
+    async commit() { if (closed) throw new SessionFailed("Session is closed"); return { accepted: true }; },
+  };
+  return session;
+}
+export default { UserEntry, AssistantEntry, SystemEntry, ToolResultEntry, ResetEntry, CompactionEntry, defineEntry, ROOT_CONVERSATION_ID, defineDoc, defineDocFamily, defineTask, defineSignal, SubmissionSettled, defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool, CompactionTask, GenerationTask, ToolTask, InboxDoc, LiveDoc, AgentDoc, ProviderDoc, NestedCallDoc, Harness, configure, createFileStorage, createRegistry, registryReader, ConversationTranscript, ReadAfterWrite, StorageRequestError, SessionFailed, ReadOnlySession, ConversationBusy, ConversationIdle, deliverSignal, readSignal, MemoryStorage, createMemoryStorage, UsageDoc, addUsage, addUsageState, recordUsage, createSession };
+
 )PIJS";
 const char* kPiDurableInternal = R"PIJS(
 export class StorageRequestError extends Error {
@@ -19998,8 +20145,108 @@ const char* kPiAiSessionResources = R"PIJS(export { registerSessionResourceClean
 const char* kPiAiApiAlias = R"PIJS(export * from "@earendil-works/pi-ai";
 )PIJS";
 
-const char* kPiAiProvidersFaux = R"PIJS(export function createFauxProvider() { return { id: "faux", stream() { throw new Error("Faux provider is not available in pi-cpp"); }, streamSimple() { throw new Error("Faux provider is not available in pi-cpp"); } }; }
-export default { createFauxProvider };
+const char* kPiAiProvidersFaux = R"PIJS(import { fauxText as aiFauxText, fauxThinking as aiFauxThinking, fauxToolCall as aiFauxToolCall, fauxAssistantMessage as aiFauxAssistantMessage, fauxProvider as aiFauxProvider } from "@earendil-works/pi-ai";
+export function createFauxProvider() { return { id: "faux", name: "Faux", models: [], stream() { throw new Error("Faux provider is not available in pi-cpp"); }, streamSimple() { throw new Error("Faux provider is not available in pi-cpp"); } }; }
+export function fauxText(text) { return aiFauxText(text); }
+export function fauxThinking(thinking) { return aiFauxThinking(thinking); }
+export function fauxToolCall(name, args) { return aiFauxToolCall(name, args); }
+export function fauxAssistantMessage(content) { return aiFauxAssistantMessage(content); }
+export function fauxProvider(models) { return aiFauxProvider(models); }
+export default { createFauxProvider, fauxText, fauxThinking, fauxToolCall, fauxAssistantMessage, fauxProvider };
+)PIJS";
+
+const char* kPiAiApiLlamaCppClassifyLazy = R"PIJS(export function llamaCppClassifyApi() { return { stream() { throw new Error("llama-cpp classify API is not supported in pi-cpp"); }, streamSimple() { throw new Error("llama-cpp classify API is not supported in pi-cpp"); } }; }
+export default { llamaCppClassifyApi };
+)PIJS";
+
+const char* kPiAiApiTypesafeSystemOneLazy = R"PIJS(export function typesafeSystemOneApi() { return { stream() { throw new Error("TypeSafe System One API is not supported in pi-cpp"); }, streamSimple() { throw new Error("TypeSafe System One API is not supported in pi-cpp"); } }; }
+export default { typesafeSystemOneApi };
+)PIJS";
+
+const char* kPiAiBedrockProvider = R"PIJS(export function bedrockProviderModule() { return { stream() { throw new Error("Bedrock provider is not supported in pi-cpp"); }, streamSimple() { throw new Error("Bedrock provider is not supported in pi-cpp"); } }; }
+export function stream() { throw new Error("Bedrock provider is not supported in pi-cpp"); }
+export function streamSimple() { throw new Error("Bedrock provider is not supported in pi-cpp"); }
+export default { bedrockProviderModule, stream, streamSimple };
+)PIJS";
+
+const char* kPiAiBunOAuth = R"PIJS(export function registerBunOAuthFlows() {}
+export default { registerBunOAuthFlows };
+)PIJS";
+
+const char* kPiAiProvidersAnthropic = R"PIJS(export function anthropicProvider() { return { id: "anthropic", name: "Anthropic", baseUrl: "https://api.anthropic.com", models: [], api: {}, auth: {} }; }
+export default { anthropicProvider };
+)PIJS";
+
+const char* kPiAiProvidersOpenAI = R"PIJS(export function openaiProvider() { return { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", models: [], api: {}, auth: {}, classifiers: {} }; }
+export default { openaiProvider };
+)PIJS";
+
+const char* kPiAiProvidersOpenRouter = R"PIJS(export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+export function personalizeOpenRouterCatalog(catalog) { return catalog; }
+export function openrouterProvider() { return { id: "openrouter", name: "OpenRouter", baseUrl: OPENROUTER_BASE_URL, models: [], api: {}, images: {}, classifiers: {}, auth: {} }; }
+export default { OPENROUTER_BASE_URL, personalizeOpenRouterCatalog, openrouterProvider };
+)PIJS";
+
+const char* kPiAiProvidersRadiusConfig = R"PIJS(export const DEFAULT_RADIUS_GATEWAY = "https://radius.pi.dev";
+export function normalizeRadiusGatewayUrl(value) { return String(value || DEFAULT_RADIUS_GATEWAY).trim().replace(/\/+$/, ""); }
+export function assertRadiusCredentialGateway(credential, gateway) { const stored = credential && credential.gateway; if (stored && normalizeRadiusGatewayUrl(stored) !== normalizeRadiusGatewayUrl(gateway)) throw new Error("Radius credential belongs to a different gateway"); }
+export function getRadiusCredentialConfig(credential) { return credential && credential.gatewayConfig ? credential.gatewayConfig : undefined; }
+export function getRadiusModelsFromConfig(providerId, config) { return (config && Array.isArray(config.models) ? config.models : []).map((m) => Object.assign({}, m, { provider: providerId, api: "pi-messages" })); }
+export function getRadiusClassifierModelsFromConfig(providerId, config) { return (config && Array.isArray(config.decision) ? config.decision : []).map((m) => Object.assign({}, m, { provider: providerId, api: "pi-decision" })); }
+export function getRadiusImageModelsFromConfig(providerId, config) { return (config && Array.isArray(config.images) ? config.images : []).map((m) => Object.assign({}, m, { provider: providerId, api: "pi-image" })); }
+export function getRadiusAllModelsFromConfig(providerId, config) { return [].concat(getRadiusModelsFromConfig(providerId, config), getRadiusClassifierModelsFromConfig(providerId, config), getRadiusImageModelsFromConfig(providerId, config)); }
+export function getRadiusModels(providerId, credential) { return getRadiusModelsFromConfig(providerId, getRadiusCredentialConfig(credential)); }
+export async function loadRadiusGatewayConfig() { return undefined; }
+export default { DEFAULT_RADIUS_GATEWAY, normalizeRadiusGatewayUrl, assertRadiusCredentialGateway, getRadiusCredentialConfig, getRadiusModelsFromConfig, getRadiusClassifierModelsFromConfig, getRadiusImageModelsFromConfig, getRadiusAllModelsFromConfig, getRadiusModels, loadRadiusGatewayConfig };
+)PIJS";
+
+const char* kPiAiProvidersCompatSchema = R"PIJS(const openSchema = { type: "object", additionalProperties: true };
+export const SessionAffinityFormatSchema = { type: "string" };
+export const ThinkingTokenBudgetFieldSchema = openSchema;
+export const ChatTemplateKwargValueSchema = { anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }] };
+export const OpenRouterRoutingSchema = openSchema;
+export const VercelGatewayRoutingSchema = openSchema;
+export const AnthropicAllowedFallbackModelSchema = openSchema;
+export const OpenAICompletionsCompatSchema = openSchema;
+export const OpenAIResponsesCompatSchema = openSchema;
+export const AnthropicMessagesCompatSchema = openSchema;
+export const BedrockCompatSchema = openSchema;
+export const MistralConversationsCompatSchema = openSchema;
+export const GoogleCompatSchema = openSchema;
+export const SystemOneCompatSchema = openSchema;
+export const CompatSchemasByApi = { "openai-completions": OpenAICompletionsCompatSchema, "openai-responses": OpenAIResponsesCompatSchema, "azure-openai-responses": OpenAIResponsesCompatSchema, "openai-codex-responses": OpenAIResponsesCompatSchema, "anthropic-messages": AnthropicMessagesCompatSchema, "bedrock-converse-stream": BedrockCompatSchema, "mistral-conversations": MistralConversationsCompatSchema, "google-generative-ai": GoogleCompatSchema, "google-vertex": GoogleCompatSchema, "typesafe-system-one": SystemOneCompatSchema, "cloudflare-workers-ai-system-one": SystemOneCompatSchema };
+export const ProviderCompatSchema = openSchema;
+export default { SessionAffinityFormatSchema, ThinkingTokenBudgetFieldSchema, ChatTemplateKwargValueSchema, OpenRouterRoutingSchema, VercelGatewayRoutingSchema, AnthropicAllowedFallbackModelSchema, OpenAICompletionsCompatSchema, OpenAIResponsesCompatSchema, AnthropicMessagesCompatSchema, BedrockCompatSchema, MistralConversationsCompatSchema, GoogleCompatSchema, SystemOneCompatSchema, CompatSchemasByApi, ProviderCompatSchema };
+)PIJS";
+
+const char* kPiAiProvidersModelSchema = R"PIJS(export const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"];
+export const MODEL_THINKING_LEVELS = ["off"].concat(THINKING_LEVELS);
+export const MODEL_INPUT_MODALITIES = ["text", "image"];
+export const CACHE_RETENTIONS = ["none", "short", "long"];
+export const MODEL_PROMPT_CACHE_RETENTIONS = ["short", "long"];
+const schema = { type: "object", additionalProperties: true };
+export const ThinkingLevelSchema = { type: "string", enum: THINKING_LEVELS };
+export const ModelThinkingLevelSchema = { type: "string", enum: MODEL_THINKING_LEVELS };
+export const ModelInputModalitySchema = { type: "string", enum: MODEL_INPUT_MODALITIES };
+export const CacheRetentionSchema = { type: "string", enum: CACHE_RETENTIONS };
+export const ThinkingLevelMapSchema = schema;
+export const ModelPromptCacheSchema = schema;
+export const ModelCostRatesSchema = schema;
+export const ModelCostTierSchema = schema;
+export const ModelCostSchema = schema;
+export const ModelImageResizeOptionsSchema = schema;
+export const ModelImageInputLimitsSchema = schema;
+export const ModelInputLimitsSchema = schema;
+export default { THINKING_LEVELS, MODEL_THINKING_LEVELS, MODEL_INPUT_MODALITIES, CACHE_RETENTIONS, MODEL_PROMPT_CACHE_RETENTIONS, ThinkingLevelSchema, ModelThinkingLevelSchema, ModelInputModalitySchema, CacheRetentionSchema, ThinkingLevelMapSchema, ModelPromptCacheSchema, ModelCostRatesSchema, ModelCostTierSchema, ModelCostSchema, ModelImageResizeOptionsSchema, ModelImageInputLimitsSchema, ModelInputLimitsSchema };
+)PIJS";
+
+const char* kPiImages = R"PIJS(export async function compileImages(bytes) { if (!bytes || !bytes.length) throw new Error("pi-images WebAssembly module is not available in pi-cpp"); throw new Error("pi-images is not supported in pi-cpp"); }
+export function openImageJob() { throw new Error("pi-images is not supported in pi-cpp"); }
+export function createPiImages() { return { fitImage: async () => { throw new Error("pi-images is not supported in pi-cpp"); } }; }
+export default { compileImages, openImageJob, createPiImages };
+)PIJS";
+
+const char* kPiImagesWasm = R"PIJS(export default new Uint8Array(0);
 )PIJS";
 
 const char* kPiDurableEnv = R"PIJS(export function ok(value) { return { ok: true, value }; }
@@ -20422,6 +20669,14 @@ export function createStorageConformance(options) {
         const first = await storage.commit([[write]], () => {}, {}); assertions.strictEqual(first.kind, "stored");
         const second = await storage.commit([[write]], () => {}, {}); assertions.strictEqual(second.kind, "refused");
       });
+    } },
+    { name: "storage: reads, writes, and deletes KV values", async run() {
+      await withStorage(async (storage) => {
+        await storage.write("conformance-kv", { value: 42 });
+        const read = await storage.read("conformance-kv"); assertions.strictEqual(read && read.value, 42);
+        await storage.delete("conformance-kv");
+        const afterDelete = await storage.read("conformance-kv"); assertions.strictEqual(afterDelete, undefined);
+      });
     } }
   ];
 }
@@ -20437,8 +20692,15 @@ export function createEnvConformance(options) {
     } },
     { name: "env: lists files", async run() {
       await withEnv(async (env) => {
-        await env.writeFile("b.txt", "b", {}); await env.createDir("sub", {}, {}); const listed = await env.listDir(" ", {});
+        await env.writeFile("b.txt", "b", {}); await env.createDir("sub", {}, {}); const listed = await env.listDir(".", {});
         assertions.strictEqual(listed.ok, true); assertions.ok(Array.isArray(listed.value), "expected entries");
+      });
+    } },
+    { name: "env: appends and reads lines", async run() {
+      await withEnv(async (env) => {
+        await env.writeFile("lines.txt", "one\n", {});
+        const appended = await env.appendFile("lines.txt", "two\n", {}); assertions.strictEqual(appended.ok, true);
+        const lines = await env.readTextLines("lines.txt", {}, {}); assertions.strictEqual(lines.ok, true); assertions.strictEqual(lines.value.length, 2);
       });
     } }
   ];
@@ -20466,16 +20728,264 @@ const char* kPiPackageJsonDurable = R"PIJS(export const name = "@earendil-works/
 const char* kPiCodemodePackage = R"PIJS(export const CODEMODE_MODULE_VERSION = "1.0.0";
 export const CODEMODE_TOOL_NAME = "codemode";
 export const DEFAULT_CODEMODE_INLINE_BUDGET = 8192;
-export function comparableName(name) { return String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "_"); }
-export function pendingNamespaceOf(name) { const s = String(name || ""); const i = s.indexOf("__"); return i > 0 ? s.slice(0, i) : undefined; }
-export function toCodemodeIdentifier(name) { return String(name || "").replace(/[^A-Za-z0-9_$]/g, "_"); }
-export function findToolNamed(tools, name) { return (tools || []).find((t) => t && (t.name === name || (t.namespace ? t.namespace + "__" + t.name : "") === name)); }
-export class CodemodeSandboxBase { constructor(options) { this.options = options || {}; } async execute() { throw new Error("Codemode sandbox runtime is not available in this module"); } }
+export const DEFAULT_INPUT_SCHEMA_MAX_CHARS = 16000;
+export const DEFAULT_INTERRUPT_BUDGET = 100000;
+export const MAX_OUTPUT_CHARS = 100000;
+export const MAX_OUTPUT_ITEMS = 1000;
+export const MAX_STORE_TOTAL_CHARS = 200000;
+export const MAX_STORE_VALUE_CHARS = 50000;
+export const DEFAULT_REMOTE_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
+export const CODEMODE_OPTIONS_PREFIX = "// @options:";
+export const CODEMODE_SOURCE_GRAMMAR = "start: options_source | plain_source\noptions_source: OPTIONS_LINE NEWLINE SOURCE\nplain_source: SOURCE";
+export const DISCOVERY_GLOBALS = ["api", "searchTools", "describeTool", "describeNamespace"];
+export const CODEMODE_DESCRIPTION = "Run JavaScript in a sandbox: the input is the raw body of an async function. Tools are await tools.<name>(args); return await api(...) shows available APIs.";
+export function toCodemodeIdentifier(name) {
+  let out = "";
+  for (const ch of String(name || "")) {
+    const valid = out === "" ? /^[A-Za-z_$]$/.test(ch) : /^[A-Za-z0-9_$]$/.test(ch);
+    out += valid ? ch : "_";
+  }
+  return out === "" ? "_" : out;
+}
+export function comparableName(name) { return String(name || "").toLowerCase().replace(/[^a-z0-9]/g, ""); }
+export function pendingNamespaceOf(name, namespaces) {
+  const s = String(name || "");
+  if (Array.isArray(namespaces)) {
+    let found;
+    for (const ns of namespaces) {
+      if (s.startsWith(String(ns) + "__") && (!found || String(ns).length > found.length)) found = String(ns);
+    }
+    return found;
+  }
+  const i = s.indexOf("__");
+  return i > 0 ? s.slice(0, i) : undefined;
+}
+export function findToolNamed(tools, name) {
+  const list = Array.isArray(tools) ? tools : [];
+  const exact = list.find((t) => t && t.name === name);
+  if (exact) return exact;
+  const wanted = comparableName(name);
+  const close = list.filter((t) => t && comparableName(t.name) === wanted);
+  return close.length === 1 ? close[0] : undefined;
+}
+export const CodemodeSandboxBase = class CodemodeSandboxBase {
+  constructor(options) { this.options = options || {}; }
+  async execute() { throw new Error("Codemode sandbox runtime is not available in this module"); }
+};
 export class CodemodeSandbox extends CodemodeSandboxBase {}
+export class InlineCodemodeSandbox extends CodemodeSandboxBase {}
+export class RemoteCodemodeSandbox extends CodemodeSandboxBase {}
+export class CodemodeSandboxDurableObject { constructor(state, env) { this.state = state; this.env = env; } async execute() { throw new Error("Cloudflare Durable Object runtime is not available in pi-cpp"); } }
+export function serveCodemodeRemote() { throw new Error("Remote codemode sandbox is not available in pi-cpp"); }
+export function createInlineCodemodeSandbox(options) { return new InlineCodemodeSandbox(options); }
+export const cloudflareQuickJSWasm = {};
 export function loadQuickJSWasm() { throw new Error("QuickJS WASM runtime is not available in pi-cpp"); }
+export class CodemodeSourceError extends Error { constructor(message) { super(message); this.name = "CodemodeSourceError"; } }
+function isSafeInt(v) { return typeof v === "number" && Number.isSafeInteger(v) && v >= 0; }
+function parseOptions(directive) {
+  if (directive === "") throw new CodemodeSourceError("@options must be a JSON object with supported fields max_output_tokens and timeout_ms");
+  let value;
+  try { value = JSON.parse(directive); } catch (e) { throw new CodemodeSourceError("@options must be valid JSON: " + (e && e.message ? e.message : String(e))); }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new CodemodeSourceError("@options must be a JSON object with supported fields max_output_tokens and timeout_ms");
+  for (const key of Object.keys(value)) {
+    if (key !== "max_output_tokens" && key !== "timeout_ms") throw new CodemodeSourceError("@options only supports max_output_tokens and timeout_ms; got " + key);
+  }
+  const options = {};
+  if (value.max_output_tokens !== undefined) {
+    if (!isSafeInt(value.max_output_tokens)) throw new CodemodeSourceError("@options field max_output_tokens must be a non-negative safe integer");
+    options.maxOutputTokens = value.max_output_tokens;
+  }
+  if (value.timeout_ms !== undefined) {
+    if (!isSafeInt(value.timeout_ms) || value.timeout_ms === 0 || value.timeout_ms > 2147483647) throw new CodemodeSourceError("@options field timeout_ms must be a positive integer up to 2147483647");
+    options.timeoutMs = value.timeout_ms;
+  }
+  return options;
+}
+export function parseCodemodeSource(input) {
+  const text = String(input === undefined || input === null ? "" : input);
+  if (text.trim() === "") throw new CodemodeSourceError("Expected JavaScript source text (non-empty).");
+  const lines = text.split("\n");
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].trimStart().startsWith(CODEMODE_OPTIONS_PREFIX)) throw new CodemodeSourceError("The " + CODEMODE_OPTIONS_PREFIX + " line must be the first line of the input; found one on line " + (i + 1));
+  }
+  const newline = text.indexOf("\n");
+  const firstLine = lines[0].replace(/\r$/, "");
+  const trimmed = firstLine.trimStart();
+  if (!trimmed.startsWith(CODEMODE_OPTIONS_PREFIX)) return { code: text, options: {} };
+  const code = newline === -1 ? "" : text.slice(newline);
+  if (code.trim() === "") throw new CodemodeSourceError("The @options line must be followed by JavaScript source on subsequent lines");
+  return { code, options: parseOptions(trimmed.slice(CODEMODE_OPTIONS_PREFIX.length).trim()) };
+}
+function decodePointer(part) { return String(part).replace(/~1/g, "/").replace(/~0/g, "~"); }
+export function resolveSchemaRef(ref, root) {
+  if (typeof ref !== "string" || ref === "#") return root;
+  if (!ref.startsWith("#/")) return undefined;
+  let cur = root;
+  for (const raw of ref.slice(2).split("/")) {
+    const key = decodePointer(raw);
+    if (cur === null || typeof cur !== "object" || !(key in cur)) return undefined;
+    cur = cur[key];
+  }
+  return cur;
+}
+function followRef(schema, root, seen) {
+  let cur = schema;
+  const used = seen || new Set();
+  while (cur && typeof cur === "object" && typeof cur.$ref === "string") {
+    if (used.has(cur)) return undefined;
+    used.add(cur);
+    const next = resolveSchemaRef(cur.$ref, root);
+    if (next === undefined) return undefined;
+    cur = next;
+  }
+  return cur;
+}
+function tsType(schema, root, depth, maxChars) {
+  if (schema === undefined || schema === null || typeof schema !== "object") return "unknown";
+  if (depth > 8) return "unknown";
+  if (typeof schema.$ref === "string") {
+    const target = followRef(schema, root);
+    return target === undefined ? "unknown" : tsType(target, root, depth + 1, maxChars);
+  }
+  if (schema.enum && Array.isArray(schema.enum)) return schema.enum.map((v) => JSON.stringify(v)).join(" | ");
+  if (schema.const !== undefined) return JSON.stringify(schema.const);
+  if (Array.isArray(schema.anyOf) || Array.isArray(schema.oneOf)) {
+    const variants = schema.anyOf || schema.oneOf;
+    const rendered = variants.map((v) => tsType(v, root, depth + 1, maxChars));
+    return [...new Set(rendered)].join(" | ") || "never";
+  }
+  if (Array.isArray(schema.allOf)) {
+    return schema.allOf.map((v) => tsType(v, root, depth + 1, maxChars)).join(" & ");
+  }
+  const t = schema.type || (schema.properties ? "object" : (schema.items ? "array" : undefined));
+  if (Array.isArray(t)) return t.map((x) => tsType({ ...schema, type: x }, root, depth + 1, maxChars)).join(" | ");
+  if (t === "string") return "string";
+  if (t === "number" || t === "integer") return "number";
+  if (t === "boolean") return "boolean";
+  if (t === "null") return "null";
+  if (t === "array") return "Array<" + tsType(schema.items || {}, root, depth + 1, maxChars) + ">";
+  if (t === "object") {
+    const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const fields = Object.keys(props).sort().map((key) => {
+      const k = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
+      return k + (required.has(key) ? "" : "?") + ": " + tsType(props[key], root, depth + 1, maxChars);
+    });
+    if (fields.length === 0) {
+      if (schema.additionalProperties === true || schema.additionalProperties === undefined) return "Record<string, unknown>";
+      return "{}";
+    }
+    const out = "{ " + fields.join("; ") + "; }";
+    return maxChars !== undefined && out.length > maxChars ? "unknown" : out;
+  }
+  return "unknown";
+}
+export function schemaToType(schema, options) {
+  const max = options && options.maxChars;
+  return tsType(schema, schema, 0, max);
+}
+export function renderToolSignature(tool, options) {
+  const max = (options && options.inputMaxChars) || DEFAULT_INPUT_SCHEMA_MAX_CHARS;
+  const input = tool.inputSchema === undefined ? "unknown" : schemaToType(tool.inputSchema, { maxChars: max });
+  const output = tool.outputSchema === undefined ? "unknown" : schemaToType(tool.outputSchema);
+  return toCodemodeIdentifier(tool.name) + "(args: " + input + "): Promise<" + output + ">;";
+}
+export function renderToolOutputType(schema) { return schema === undefined ? "unknown" : schemaToType(schema); }
+export function describeToolOutput(name, schema) {
+  const type = renderToolOutputType(schema);
+  if (type === "string") return undefined;
+  if (!type.includes("\n")) return "`" + type + "`";
+  return "a value; `await api(" + JSON.stringify(name) + ")` shows its type";
+}
+function docComment(desc, indent) {
+  const text = desc && String(desc).trim();
+  if (!text) return "";
+  return indent + "/** " + text.replace(/\*\//g, "*\\/").replace(/[\r\n]+/g, " ") + " */\n";
+}
+export function renderDeclarations(options) {
+  const tools = (options && options.tools) || [];
+  const globals = (options && options.globals) || [];
+  const sections = [];
+  if (tools.length) sections.push("declare const tools: {\n" + tools.map((t) => docComment(t.description, "  ") + "  " + renderToolSignature(t)).join("\n") + "\n};");
+  for (const g of globals) {
+    if (g.signature !== undefined) sections.push("declare function " + g.name + g.signature + ";");
+    else sections.push("declare function " + g.name + "(args: " + (g.inputSchema === undefined ? "unknown" : schemaToType(g.inputSchema)) + "): Promise<" + (g.outputSchema === undefined ? "unknown" : schemaToType(g.outputSchema)) + ">;");
+  }
+  return sections.join("\n\n");
+}
+export function renderToolSample(tool, options) {
+  const declaration = "declare const tools: { " + renderToolSignature(tool, options) + " };";
+  return (tool.description ? String(tool.description).trim() : "") + "\n\ncodemode tool declaration:\n```ts\n" + declaration + "\n```";
+}
 export function discoveryCatalog(tools) { return Array.isArray(tools) ? tools.slice() : []; }
-export function namespacesOf(tools) { return []; }
-export default { CODEMODE_MODULE_VERSION, CODEMODE_TOOL_NAME, DEFAULT_CODEMODE_INLINE_BUDGET, comparableName, pendingNamespaceOf, toCodemodeIdentifier, findToolNamed, CodemodeSandboxBase, CodemodeSandbox, loadQuickJSWasm, discoveryCatalog, namespacesOf };
+export function namespacesOf(tools) { const out = []; for (const tool of tools || []) { if (tool && tool.namespace && !out.includes(tool.namespace)) out.push(tool.namespace); } return out; }
+function normalizeCatalog(catalog) {
+  if (Array.isArray(catalog)) return { tools: catalog, namespaces: namespacesOf(catalog).map((name) => ({ name })) };
+  const tools = (catalog && catalog.tools) || [];
+  const nss = (catalog && catalog.namespaces) || namespacesOf(tools).map((name) => ({ name }));
+  return { tools, namespaces: nss };
+}
+function searchCatalog(catalog, query, limit, within) {
+  const c = normalizeCatalog(catalog);
+  const q = String(query || "").toLowerCase();
+  const lim = limit === undefined ? 8 : Number(limit);
+  return c.tools.filter((t) => {
+    if (within && t.namespace !== within) return false;
+    if (!q) return true;
+    return (String(t.name) + " " + String(t.description || "")).toLowerCase().includes(q);
+  }).slice(0, lim).map((t) => t.name);
+}
+export { searchCatalog };
+export function discover(catalog, global, args) {
+  const c = normalizeCatalog(catalog);
+  const a = Array.isArray(args) ? args : [];
+  if (global === "searchTools") return searchCatalog(c, a[0], a[1] && a[1].limit, a[1] && a[1].namespace);
+  if (global === "describeTool") { const t = findToolNamed(c.tools, a[0]); return t ? renderToolSample(t) : undefined; }
+  if (global === "describeNamespace") {
+    const ns = a[0];
+    const tools = c.tools.filter((t) => t.namespace === ns);
+    return { name: ns, tools: tools.map((t) => t.name) };
+  }
+  if (global === "api") {
+    const arg = a[0];
+    if (typeof arg === "string") {
+      const ns = c.namespaces.find((n) => n.name === arg || (n.aliases || []).includes(arg));
+      if (ns) return "namespace " + ns.name + ": " + c.tools.filter((t) => t.namespace === ns.name).map((t) => toCodemodeIdentifier(t.name)).join(", ");
+      const t = findToolNamed(c.tools, arg);
+      return t ? renderToolSample(t) : undefined;
+    }
+    if (arg && typeof arg === "object" && arg.query) return searchCatalog(c, arg.query, undefined, arg.namespace);
+    return renderDeclarations({ tools: c.tools });
+  }
+  return undefined;
+}
+export function codemodeSection(catalog, budget, inline) {
+  const c = normalizeCatalog(catalog);
+  if (c.tools.length === 0 && c.namespaces.length === 0) return undefined;
+  const lines = [];
+  for (const ns of c.namespaces) lines.push("- " + ns.name + (ns.description ? ": " + ns.description : ""));
+  const listed = inline && typeof inline.has === "function" ? inline : new Set(inline || []);
+  for (const tool of c.tools) {
+    if (!listed.has(tool.name)) lines.push("### `" + toCodemodeIdentifier(tool.name) + "`");
+    if (listed.has(tool.name)) lines.push(renderToolSample(tool));
+  }
+  return lines.join("\n");
+}
+export function offeredToolsLine(tools) { return (tools || []).map((t) => toCodemodeIdentifier(t && t.name ? t.name : t)).join(", "); }
+export function namedNamespaces(catalog, global, args) {
+  const c = normalizeCatalog(catalog);
+  const names = new Set();
+  const a = Array.isArray(args) ? args : [];
+  const add = (value) => {
+    if (typeof value !== "string") return;
+    for (const ns of c.namespaces) {
+      if (value === ns.name || value.startsWith(ns.name + "__") || (ns.aliases || []).some((al) => value === al || value.startsWith(al + "__"))) names.add(ns);
+    }
+  };
+  for (const arg of a) { if (arg && typeof arg === "object") add(arg.namespace); else add(arg); }
+  return [...names];
+}
+export default { CODEMODE_MODULE_VERSION, CODEMODE_TOOL_NAME, DEFAULT_CODEMODE_INLINE_BUDGET, DEFAULT_INPUT_SCHEMA_MAX_CHARS, DEFAULT_INTERRUPT_BUDGET, MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS, MAX_STORE_TOTAL_CHARS, MAX_STORE_VALUE_CHARS, DEFAULT_REMOTE_MEMORY_LIMIT_BYTES, CODEMODE_OPTIONS_PREFIX, CODEMODE_SOURCE_GRAMMAR, DISCOVERY_GLOBALS, CODEMODE_DESCRIPTION, comparableName, pendingNamespaceOf, toCodemodeIdentifier, findToolNamed, CodemodeSandboxBase, CodemodeSandbox, InlineCodemodeSandbox, RemoteCodemodeSandbox, CodemodeSandboxDurableObject, serveCodemodeRemote, createInlineCodemodeSandbox, cloudflareQuickJSWasm, loadQuickJSWasm, CodemodeSourceError, parseCodemodeSource, resolveSchemaRef, schemaToType, renderToolSignature, renderToolOutputType, describeToolOutput, renderDeclarations, renderToolSample, discoveryCatalog, namespacesOf, searchCatalog, discover, codemodeSection, offeredToolsLine, namedNamespaces };
 )PIJS";
 const char* kPiCodemodeSubpath = R"PIJS(export * from "@earendil-works/pi-codemode";
 )PIJS";
@@ -20789,6 +21299,12 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-ai/oauth", kPiOAuth);
   modules.addSource("@earendil-works/pi-ai/providers/all", kPiAiProvidersAll);
   modules.addSource("@earendil-works/pi-ai/providers/faux", kPiAiProvidersFaux);
+  modules.addSource("@earendil-works/pi-ai/providers/anthropic", kPiAiProvidersAnthropic);
+  modules.addSource("@earendil-works/pi-ai/providers/openai", kPiAiProvidersOpenAI);
+  modules.addSource("@earendil-works/pi-ai/providers/openrouter", kPiAiProvidersOpenRouter);
+  modules.addSource("@earendil-works/pi-ai/providers/radius-config", kPiAiProvidersRadiusConfig);
+  modules.addSource("@earendil-works/pi-ai/providers/compat-schema", kPiAiProvidersCompatSchema);
+  modules.addSource("@earendil-works/pi-ai/providers/model-schema", kPiAiProvidersModelSchema);
   modules.addSource("@earendil-works/pi-ai/api/constrained-sampling", kPiAiConstrainedSampling);
   modules.addSource("@earendil-works/pi-ai/api/openai-prompt-cache", kPiAiOpenAIPromptCache);
   modules.addSource("@earendil-works/pi-ai/api/openai-responses-shared", kPiAiOpenAIResponsesShared);
@@ -20802,6 +21318,8 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-ai/api/openai-completions", kPiAiApiAlias);
   modules.addSource("@earendil-works/pi-ai/api/openai-responses", kPiAiApiAlias);
   modules.addSource("@earendil-works/pi-ai/api/lazy", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/llama-cpp-classify.lazy", kPiAiApiLlamaCppClassifyLazy);
+  modules.addSource("@earendil-works/pi-ai/api/typesafe-system-one.lazy", kPiAiApiTypesafeSystemOneLazy);
   modules.addSource("@earendil-works/pi-ai/utils/abort", kPiAiUtilsAbort);
   modules.addSource("@earendil-works/pi-ai/utils/abort-signals", kPiAiUtilsAbortSignals);
   modules.addSource("@earendil-works/pi-ai/utils/diagnostics", kPiAiUtilsDiagnostics);
@@ -20832,8 +21350,8 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-ai/utils/uuid", kPiAiUtilsUuid);
   modules.addSource("@earendil-works/pi-ai/utils/validation", kPiAiUtilsValidation);
   modules.addSource("@earendil-works/pi-ai/utils/version", kPiAiUtilsVersion);
-  modules.addSource("@earendil-works/pi-ai/bedrock-provider", kEmptyModule);
-  modules.addSource("@earendil-works/pi-ai/bun-oauth", kEmptyModule);
+  modules.addSource("@earendil-works/pi-ai/bedrock-provider", kPiAiBedrockProvider);
+  modules.addSource("@earendil-works/pi-ai/bun-oauth", kPiAiBunOAuth);
   modules.addSource("@earendil-works/pi-ai/lazy-bedrock-provider", kEmptyModule);
   modules.addSource("@earendil-works/pi-ai/lazy-oauth", kEmptyModule);
   modules.addSource("@earendil-works/pi-ai/package.json", kPiPackageJsonAi);
@@ -20876,6 +21394,8 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-codemode/portable", kPiCodemodeSubpath);
   modules.addSource("@earendil-works/pi-codemode/cloudflare", kPiCodemodeSubpath);
   modules.addSource("@earendil-works/pi-codemode/worker", kPiCodemodeSubpath);
+  modules.addSource("@earendil-works/pi-images", kPiImages);
+  modules.addSource("@earendil-works/pi-images/pi-images.wasm", kPiImagesWasm);
   modules.addSource("@earendil-works/pi-mcp", kPiMcpPackage);
   modules.addSource("@earendil-works/pi-schema", kPiSchema);
   modules.addSource("@earendil-works/pi-schema/formats", kPiSchemaFormats);
@@ -20897,6 +21417,12 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("@mariozechner/pi-ai/oauth", "@earendil-works/pi-ai/oauth");
   modules.addAlias("@mariozechner/pi-ai/providers/all", "@earendil-works/pi-ai/providers/all");
   modules.addAlias("@mariozechner/pi-ai/providers/faux", "@earendil-works/pi-ai/providers/faux");
+  modules.addAlias("@mariozechner/pi-ai/providers/anthropic", "@earendil-works/pi-ai/providers/anthropic");
+  modules.addAlias("@mariozechner/pi-ai/providers/openai", "@earendil-works/pi-ai/providers/openai");
+  modules.addAlias("@mariozechner/pi-ai/providers/openrouter", "@earendil-works/pi-ai/providers/openrouter");
+  modules.addAlias("@mariozechner/pi-ai/providers/radius-config", "@earendil-works/pi-ai/providers/radius-config");
+  modules.addAlias("@mariozechner/pi-ai/providers/compat-schema", "@earendil-works/pi-ai/providers/compat-schema");
+  modules.addAlias("@mariozechner/pi-ai/providers/model-schema", "@earendil-works/pi-ai/providers/model-schema");
   modules.addAlias("@mariozechner/pi-ai/api/constrained-sampling", "@earendil-works/pi-ai/api/constrained-sampling");
   modules.addAlias("@mariozechner/pi-ai/api/openai-prompt-cache", "@earendil-works/pi-ai/api/openai-prompt-cache");
   modules.addAlias("@mariozechner/pi-ai/api/openai-responses-shared", "@earendil-works/pi-ai/api/openai-responses-shared");
@@ -20910,6 +21436,8 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("@mariozechner/pi-ai/api/openai-completions", "@earendil-works/pi-ai/api/openai-completions");
   modules.addAlias("@mariozechner/pi-ai/api/openai-responses", "@earendil-works/pi-ai/api/openai-responses");
   modules.addAlias("@mariozechner/pi-ai/api/lazy", "@earendil-works/pi-ai/api/lazy");
+  modules.addAlias("@mariozechner/pi-ai/api/llama-cpp-classify.lazy", "@earendil-works/pi-ai/api/llama-cpp-classify.lazy");
+  modules.addAlias("@mariozechner/pi-ai/api/typesafe-system-one.lazy", "@earendil-works/pi-ai/api/typesafe-system-one.lazy");
   modules.addAlias("@mariozechner/pi-ai/utils/abort", "@earendil-works/pi-ai/utils/abort");
   modules.addAlias("@mariozechner/pi-ai/utils/abort-signals", "@earendil-works/pi-ai/utils/abort-signals");
   modules.addAlias("@mariozechner/pi-ai/utils/diagnostics", "@earendil-works/pi-ai/utils/diagnostics");
@@ -20984,6 +21512,8 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("@mariozechner/pi-codemode/portable", "@earendil-works/pi-codemode/portable");
   modules.addAlias("@mariozechner/pi-codemode/cloudflare", "@earendil-works/pi-codemode/cloudflare");
   modules.addAlias("@mariozechner/pi-codemode/worker", "@earendil-works/pi-codemode/worker");
+  modules.addAlias("@mariozechner/pi-images", "@earendil-works/pi-images");
+  modules.addAlias("@mariozechner/pi-images/pi-images.wasm", "@earendil-works/pi-images/pi-images.wasm");
   modules.addAlias("@mariozechner/pi-mcp", "@earendil-works/pi-mcp");
   modules.addAlias("@mariozechner/pi-mcp/config-schema", "@earendil-works/pi-mcp/config-schema");
   modules.addAlias("@mariozechner/pi-mcp/oauth", "@earendil-works/pi-mcp/oauth");

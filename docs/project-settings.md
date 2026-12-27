@@ -92,7 +92,7 @@
   - `--approve` 后：项目 `SYSTEM.md` 生效，`defaultTools: ["+edit"]` 在用户 `["read","bash"]`
     基础上添加 `edit`，项目 `steeringMode` 覆盖用户值；
   - 嵌套 linked worktree：加载 worktree 自己的 `AGENTS.md`，跳过主仓库同名 `AGENTS.md`。
-- 全套：`ctest --test-dir build --output-on-failure` 12/12 通过；
+- 全套：`ctest --test-dir build --output-on-failure` 14/14 通过；
   `scripts/compare_rpc.py` 6 records 0 diff。
 
 ### settings 键行为细节

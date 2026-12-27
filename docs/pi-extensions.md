@@ -200,8 +200,9 @@ export default function (pi: ExtensionAPI) {
   `getMcpServers` / `getFlag` / `getFlags` / `exec`（经宿主 `node.child_process.execSync`，返回
   `{code,stdout,stderr,killed}`）/ `registerPendingNamespace` / `getPendingNamespaces`：接入宿主快照/桥接；
   `setLabel(entryId, label)` 通过 `session.setLabel` 写入 session label 条目并刷新 tree；
-  `ctx.ui` 补 `theme`/`getAllThemes`/`getTheme`/`setTheme`（主题未实现时
-  返回 `{success:false,error}`，不抛错）。
+  `ctx.ui` 补 `theme`/`getAllThemes`/`getTheme`/`setTheme`：主题运行时子系统明确不做，
+  `setTheme`、插件对 `noopTheme` 的修改与资源 `themePaths` 都直接抛出
+  `Theme runtime is not supported in pi-cpp`（扩展修改主题将失败/崩溃）；`getAllThemes` 返回 `[]`。
 - `setModel(model)` / `setThinkingLevel(level)` / `getThinkingLevel()`：经宿主桥接修改当前会话
   模型/思考级别并更新快照。
 - Registry 包装：`@earendil-works/pi-agent-core` 与 `@earendil-works/pi-coding-agent` 导出
@@ -440,6 +441,10 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   `node:sqlite` shim）、`createMcpExtension` 资源/管理器、codemode 独立 worker 执行与
   工具元数据/`tools.execute` 校验与 hooks；`pi-coding-agent` 宿主桥已补 `sdk.streamContinue`（onPayload/onResponse）、
   Codex WebSocket transport 与 identity UA。
+- Keybindings 运行时：`src/runtime/src/keybindings.{hpp,cpp}` 提供平台默认、legacy 迁移、用户覆盖/禁用、
+  冲突诊断与 resolved 映射；`keybindings.json` 经 RPC `get_ui_settings`/settings 摘要与 `/reload` 热更新，
+  TUI 主输入与模态面板按 action 分发（支持 thinking 显隐、模型前进/后退、tools expand、session 操作等）。
+  主题运行时子系统明确不做，插件/扩展尝试修改主题会直接抛错/崩溃。
 - M2-C 剩余：自定义组件/渲染器为**行式**（80 列；mock theme 不含颜色/样式；`overlayOptions`
   仅记录，TUI 以面板模态展示，不是真悬浮叠加；`handle.getBounds()` 返回 undefined；
   `registerToolResultExpander` 未接入渲染；自定义编辑器以行式显示，不接管完整 TUI 键位/光标；
@@ -456,7 +461,7 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   compaction 工具写回 session，`bindExtensions` 应用 `extensionFactories`；技能加载/compaction/
   trust 持久化/`tool_search` 扩展可用；`codemode` 扩展工具可执行并注入工具/模型/搜索 API；
   `DefaultPackageManager.resolve` 支持解析与 `onMissing`；`createMcpExtension` 提供资源 3 工具与
-  `/mcp` 状态/重连/启停/exposure/配置回写管理；`AgentSession` reload/extension bindings 已补齐（`session_shutdown`/`session_start`、settings/resource reload 与事件处理重挂载）；宿主内建工具 cwd 已支持按会话/上下文传递；`pi-durable` `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 适配与 `pi-schema`/`pi-telemetry`/`pi-mcp` 扩展导出、`CombinedAutocompleteProvider` 已补齐；SDK 子路径模块与 `@mariozechner` 别名及 `isModelType`/pi-ai utils/durable 全子路径/pi-codemode/pi-mcp 值导出已补齐；type-only 导出仍由 ts-strip 剥离；pi-agent provider
+  `/mcp` 状态/重连/启停/exposure/配置回写管理；`AgentSession` reload/extension bindings 已补齐（`session_shutdown`/`session_start`、settings/resource reload 与事件处理重挂载）；宿主内建工具 cwd 已支持按会话/上下文传递；`pi-durable` `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 适配与 `pi-schema`/`pi-telemetry`/`pi-mcp` 扩展导出、`CombinedAutocompleteProvider` 已补齐；SDK 子路径模块与 `@mariozechner` 别名及 `isModelType`/pi-ai utils/durable 全子路径/pi-codemode/pi-mcp 值导出已补齐；阶段1 又补 pi-codemode 全导出、`MemoryStorage`/`UsageDoc`/`addUsage`/`recordUsage`/`createSession`、pi-ai `EventStream`/`InMemory*Store`/`ModelsError`/`providers/*`/`compat`/utils、pi-images wasm 与 `InteractiveMode`/`physicalDependency`；type-only 导出仍由 ts-strip 剥离；pi-agent provider
   选项已转发到 streamFn 且 `onProviderStreamEvent` 在宿主流事件读取时回调，`onPayload` 改写真实
   HTTP 请求体与 `onResponse` 真实 HTTP 状态/头经 `sdk.streamContinue` 双向等待桥接透传到 C++ 适配器，
   `samplingParams`/`cacheRetention`/`metadata`/`timeoutMs` 已被宿主消费；`openai-codex-responses` 的

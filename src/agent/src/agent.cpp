@@ -74,6 +74,7 @@ Agent::Agent(AgentOptions options) {
   streamFn_ = options.streamFn ? std::move(options.streamFn) : StreamFn(defaultStreamFn);
   beforeToolCall_ = std::move(options.beforeToolCall);
   afterToolCall_ = std::move(options.afterToolCall);
+  externalSchemaResolver_ = std::move(options.externalSchemaResolver);
   messageEndHook_ = std::move(options.messageEndHook);
   toolExecutionMode_ = options.toolExecutionMode;
   steeringMode_ = options.steeringMode;
@@ -562,7 +563,8 @@ Agent::PreparedToolCall Agent::prepareToolCall(const pi::ai::AssistantMessage& a
     std::string validationError;
     try {
       if (!pi::ai::validateToolArguments(call.toolName, prepared.tool->parameters(), call.arguments,
-                                         &validatedArgs, &validationError)) {
+                                         &validatedArgs, &validationError, nullptr,
+                                         externalSchemaResolver_)) {
         prepared.immediate = true;
         prepared.result = ToolResult::error(validationError);
         prepared.isError = true;

@@ -1,9 +1,29 @@
 # pi-cpp ToDo（会话交接快照）
 
 > Goal 见 `Goal.md`（保持不变）；完成历史见 `Done.md`（追加-only）。
-> 基线：构建无告警；`ctest --test-dir build --output-on-failure` 13/13（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc/rpc_conformance）；`compare_rpc.py` 0 diff。
+> 基线：构建无告警；`ctest --test-dir build --output-on-failure` 14/14（sse/js_module/js_loop/ts_strip/keybindings/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc/rpc_conformance）；`compare_rpc.py` 0 diff。
 
-## 最新状态（2026-12-27 扩展 SDK：flags / shortcuts / activeTools / tree label）
+## 最新状态（2026-12-31 阶段1-3：SDK 导出、HTTP Schema resolver、keybindings 运行时）
+
+- **阶段1 SDK 导出补齐**：`pi_ext_virtual_modules.cpp` 补 pi-codemode 全导出、pi-durable `MemoryStorage`/
+  `UsageDoc`/`addUsage`/`recordUsage`/`createSession`、pi-ai `EventStream`/`InMemory*Store`/`ModelsError`/
+  `providers/*`/`compat`/utils、pi-images wasm 与 `InteractiveMode`/`physicalDependency` 等；`tests/test_pi_ext_host.cpp`
+  增加导出/行为断言。
+- **阶段2 HTTP Schema 解析与协议边界**：`src/ai/src/schema_resolver.cpp` 实现 HTTP(S) `ExternalSchemaResolver`
+  （3s 连接/5s 总超时、1MiB 响应上限、成功/失败缓存、拒绝 file/data/相对路径），接入 Agent 工具校验与 RPC
+  `tools.execute`/`outputSchema` 校验路径；补充 provider 重试/错误分类边缘测试与 RPC conformance
+  `06_async_queue_cancel_recovery.json`（runner 支持 `delayed`/`await_settle`）。
+- **阶段3 keybindings 运行时**：新增 `src/runtime/src/keybindings.{hpp,cpp}`（动作表/平台默认、legacy 迁移、
+  用户覆盖/禁用、冲突诊断、resolved 映射）；`keybindings.json` 归一化经 `config.cpp` 加载；RPC `get_ui_settings`/
+  settings 摘要输出 resolved/conflicts；TUI 主输入、模态选择器/登录/标签编辑及 `/settings`、`/reload` 全量
+  按 keybinding 分发，支持 thinking 显示开关、模型前进/后退、tools expand、session 操作等。
+- **主题运行时不实现（用户 m08786）**：不做 theme 子系统；插件对 `noopTheme` 的修改、`ctx.ui.setTheme`、
+  资源 `themePaths` 直接抛 `Theme runtime is not supported in pi-cpp`（失败/崩溃），`getAllThemes()` 空列表。
+- **测试**：新增 `tests/test_keybindings.cpp` 与 `tests/fixtures/rpc/06_async_queue_cancel_recovery.json`；
+  `ctest --test-dir build --output-on-failure` 14/14 通过（含 keybindings、rpc、rpc_conformance），
+  `git diff --check` 通过。
+
+## 历史状态（2026-12-27 扩展 SDK：flags / shortcuts / activeTools / tree label）
 
 - 扩展 CLI flags：`CliOptions` 收集未知参数 `--name=value`/`--name value`/`--name`，
   扩展加载后由 `PiExtHost::applyFlagValues` 按 registeredFlags 校验并覆盖 `Core::flagValues`；
@@ -590,7 +610,7 @@
   Result 等约 60+ type-only）：ts-strip 剥离，非实质差距。
 - ✅ RPC 模式 SDK 兼容（2026-12-31）：`@earendil-works/pi-coding-agent/rpc-entry` 与 `RpcClient`
   已补齐（全部命令方法、事件监听、请求超时、退出错误、JSONL 行读取与 U+2028 安全）；
-  `scripts/rpc_conformance.py` + 5 组 fixtures 覆盖全部 33 命令、错误路径与扩展 UI 取消/全量并纳入 ctest；
+  `scripts/rpc_conformance.py` + 6 组 fixtures 覆盖全部 33 命令、错误路径、扩展 UI 取消/全量与异步队列取消恢复并纳入 ctest；
   扩展 UI 细节（pre-abort、input timeout、notify/status/widget 可选字段省略、pasteToEditor）已对齐。
 - B4 明确不做：modes（`InteractiveMode`/`runPrintMode`/`runRpcMode`/`main`/
   `JsonAgentSessionEvent`）、TUI 深度组件库与主题（`LoginDialogComponent`/`FooterComponent`/

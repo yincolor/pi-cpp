@@ -3007,3 +3007,25 @@
   `@earendil-works/pi-mcp/config-schema`/`oauth`/`testing` 与 `LATEST_PROTOCOL_VERSION`；p0_extra 扩至 90 项。
 - **验证**：`cmake --build build -j2` 成功；`ctest --test-dir build --output-on-failure` 13/13 通过
   （rpc 127.44s，rpc_conformance 1.97s）；`git diff --check` 通过；已还原 tracked pyc。
+
+## 2026-12-31 — 阶段1-3：SDK 导出补齐、HTTP Schema resolver、keybindings 运行时
+
+- **阶段1 SDK 导出**：`pi_ext_virtual_modules.cpp` 补齐 pi-codemode 全导出、pi-durable
+  `MemoryStorage`/`UsageDoc`/`addUsage`/`recordUsage`/`createSession`、pi-ai `EventStream`/`InMemory*Store`/
+  `ModelsError`/`providers/*`/`compat`/utils、pi-images wasm 与 `InteractiveMode`/`physicalDependency` 等；
+  `tests/test_pi_ext_host.cpp` 新增导出/行为断言（含主题拒绝）。
+- **阶段2 HTTP Schema resolver**：新增 `src/ai/include/pi/ai/schema_resolver.hpp` 与 `src/ai/src/schema_resolver.cpp`，
+  支持仅 http/https 的远程 schema 抓取（3s 连接/5s 总超时、1MiB 上限、成功/失败缓存、拒绝 file/data/相对路径），
+  通过 Agent `externalSchemaResolver` 与 RPC `tools.execute`/`outputSchema` 校验路径接入；`tests/mock_http_test.py`
+  与 `tests/test_agent_http.cpp` 增加解析/超时/缓存/上限/错误边界与 provider 重试边缘测试；
+  `scripts/rpc_conformance.py` 支持 `delayed`/`await_settle` 并新增 `06_async_queue_cancel_recovery.json`，6 组 fixtures 全覆盖 33 命令。
+- **阶段3 keybindings 运行时**：新增 `src/runtime/src/keybindings.{hpp,cpp}`（动作定义、平台默认、legacy 迁移、
+  用户覆盖/禁用、冲突检测、resolved 映射），`config.cpp` 归一化 `keybindings.json`，RPC `get_ui_settings`/
+  settings 摘要同步 resolved/conflicts；TUI 主输入、选择器/确认/登录/标签编辑、`/settings` 与 `/reload` 热更新
+  全部走 keybindings，支持 thinking 显隐、模型前进/后退、tools expand、copy、session new/tree/fork、followUp、
+  interrupt/clear/exit 等动作；`handleCycleModel` 支持 backward。
+- **主题运行时明确不做**：按用户 m08786 要求，插件对 `noopTheme` 的修改、`ctx.ui.setTheme`、资源 `themePaths`
+  直接抛出 `Theme runtime is not supported in pi-cpp`（扩展失败/崩溃）；`getAllThemes()` 返回 `[]`；同步
+  `docs/pi-extensions.md`、`docs/rpc-conformance.md` 与相关测试夹具。
+- **测试与验证**：新增 `tests/test_keybindings.cpp`（平台默认/迁移/覆盖/禁用/冲突/resolved）；构建无告警，
+  `ctest --test-dir build --output-on-failure` 14/14 通过；`git diff --check` 通过；已还原 tracked pyc。

@@ -19,11 +19,16 @@ export default function (pi) {
       const confirmed = await ctx.ui.confirm("Confirm", "Proceed?", { timeout: 100 });
       const timedOut = await ctx.ui.input("Timeout input", "wait", { timeout: 30 });
       const edited = await ctx.ui.editor("Edit", "prefill");
-      const theme = ctx.ui.setTheme("dark");
+      let themeRejected = false;
+      try {
+        ctx.ui.setTheme("dark");
+      } catch (error) {
+        themeRejected = String(error && error.message || error).includes("Theme runtime is not supported");
+      }
       return {
         prompt: "UIFIX|" + String(preSelect) + "|" + String(preConfirm) + "|" +
           String(preInput) + "|" + String(selected) + "|" + String(confirmed) + "|" +
-          String(timedOut) + "|" + String(edited) + "|" + String(theme && theme.success),
+          String(timedOut) + "|" + String(edited) + "|" + String(themeRejected),
       };
     },
   });

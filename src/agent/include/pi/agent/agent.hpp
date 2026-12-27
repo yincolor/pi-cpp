@@ -183,6 +183,7 @@ class Agent {
   std::optional<int64_t> maxTurns_;
   std::optional<double> maxCost_;
   BeforeToolCallHook beforeToolCall_;
+  pi::ai::ExternalSchemaResolver externalSchemaResolver_;
   MessageEndHook messageEndHook_;
   AfterToolCallHook afterToolCall_;
   std::string sessionId_;

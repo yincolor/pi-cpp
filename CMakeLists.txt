@@ -174,6 +174,7 @@ add_library(pi-cpp-ai STATIC
   src/ai/src/json.cpp
   src/ai/src/sse.cpp
   src/ai/src/http.cpp
+  src/ai/src/schema_resolver.cpp
   src/ai/src/types.cpp
   src/ai/src/adapter.cpp
   src/ai/src/constrained_sampling.cpp
@@ -345,6 +346,7 @@ add_library(pi-cpp-runtime STATIC
   src/runtime/src/media_tools.cpp
   src/runtime/src/file_args.cpp
   src/runtime/src/session_resolve.cpp
+  src/runtime/src/keybindings.cpp
   src/runtime/src/tool_search.cpp
   src/runtime/src/trust.cpp
   src/runtime/src/stdio_json.cpp
@@ -430,6 +432,11 @@ if(PI_CPP_BUILD_TESTS)
   target_link_libraries(pi-cpp-test-ts-strip PRIVATE pi-ts-strip)
   add_test(NAME ts_strip COMMAND pi-cpp-test-ts-strip ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ts-strip)
 
+  add_executable(pi-cpp-test-keybindings tests/test_keybindings.cpp)
+  target_include_directories(pi-cpp-test-keybindings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
+  target_link_libraries(pi-cpp-test-keybindings PRIVATE pi-cpp-runtime)
+  add_test(NAME keybindings COMMAND pi-cpp-test-keybindings)
+
   add_executable(pi-cpp-test-pi-ext tests/test_pi_ext_host.cpp)
   target_include_directories(pi-cpp-test-pi-ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
   target_link_libraries(pi-cpp-test-pi-ext PRIVATE pi-cpp-runtime)
@@ -464,7 +471,7 @@ if(PI_CPP_BUILD_TESTS)
   target_link_libraries(pi-cpp-test-session PRIVATE pi-cpp-session)
   add_test(NAME session COMMAND pi-cpp-test-session)
 
-  set_tests_properties(sse js_module js_loop ts_strip js_runtime agent session core
+  set_tests_properties(sse js_module js_loop ts_strip keybindings js_runtime agent session core
     PROPERTIES LABELS "portable")
 
   find_package(Python3 COMPONENTS Interpreter)

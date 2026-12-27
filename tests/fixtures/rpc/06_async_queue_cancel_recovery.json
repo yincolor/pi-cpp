@@ -1,0 +1,318 @@
+{
+  "name": "async-queue-cancel-recovery",
+  "commands": [
+    {
+      "id": "aq01",
+      "type": "prompt",
+      "message": "SLOW async queue fixture",
+      "await_settle": false
+    },
+    {
+      "id": "aq02",
+      "type": "steer",
+      "message": "queued steer during stream",
+      "await_settle": false
+    },
+    {
+      "id": "aq03",
+      "type": "follow_up",
+      "message": "queued follow up during stream",
+      "await_settle": false
+    },
+    {
+      "id": "aq04",
+      "type": "clear_queue",
+      "await_settle": false
+    },
+    {
+      "id": "aq05",
+      "type": "abort",
+      "await_settle": true,
+      "delay_before_ms": 150
+    },
+    {
+      "id": "aq06",
+      "type": "get_state",
+      "await_settle": false
+    },
+    {
+      "id": "aq07",
+      "type": "get_messages",
+      "await_settle": false
+    },
+    {
+      "id": "aq08",
+      "type": "set_session_name",
+      "name": "",
+      "await_settle": false
+    },
+    {
+      "id": "aq09",
+      "type": "bash",
+      "command": "printf recovered",
+      "await_settle": false
+    },
+    {
+      "id": "aq10",
+      "type": "get_state",
+      "await_settle": false
+    }
+  ],
+  "expected": {
+    "responses": [
+      {
+        "command": "prompt",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "disposition": "started"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "steer",
+        "success": true,
+        "shape": {
+          "command": "steer",
+          "data": {
+            "disposition": "queued"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "follow_up",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "disposition": "queued"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "clear_queue",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "followUp": [
+              "string"
+            ],
+            "steering": [
+              "string"
+            ]
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "abort",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_state",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "autoCompactionEnabled": "bool",
+            "followUpMode": "one-at-a-time",
+            "isCompacting": "bool",
+            "isStreaming": "bool",
+            "messageCount": "number",
+            "model": {
+              "api": "string",
+              "baseUrl": "string",
+              "contextWindow": "number",
+              "cost": {
+                "cacheRead": "number",
+                "cacheWrite": "number",
+                "input": "number",
+                "output": "number"
+              },
+              "id": "<str>",
+              "input": [
+                "string"
+              ],
+              "maxTokens": "number",
+              "name": "string",
+              "provider": "string",
+              "reasoning": "bool",
+              "type": "string"
+            },
+            "pendingMessageCount": "number",
+            "sessionId": "<str>",
+            "steeringMode": "one-at-a-time",
+            "thinkingLevel": "off"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_messages",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "messages": [
+              {
+                "content": "string",
+                "role": "string",
+                "sections": {
+                  "cwd": "<str>",
+                  "docs": "string",
+                  "model": "string",
+                  "preamble": "string",
+                  "rules": "string",
+                  "tools": "string"
+                },
+                "timestamp": "<int>",
+                "toolsAdded": [
+                  {
+                    "constrainedSampling": {
+                      "strict": "string",
+                      "type": "string"
+                    },
+                    "description": "string",
+                    "name": "string",
+                    "parameters": {
+                      "properties": {
+                        "limit": {
+                          "description": "string",
+                          "type": "string"
+                        },
+                        "offset": {
+                          "description": "string",
+                          "type": "string"
+                        },
+                        "path": {
+                          "description": "string",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "string"
+                      ],
+                      "type": "string"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "set_session_name",
+        "success": false,
+        "shape": {
+          "command": "string",
+          "error": "string",
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "bash",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "cancelled": "bool",
+            "exitCode": "number",
+            "output": "string",
+            "truncated": "bool"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      },
+      {
+        "command": "get_state",
+        "success": true,
+        "shape": {
+          "command": "string",
+          "data": {
+            "autoCompactionEnabled": "bool",
+            "followUpMode": "one-at-a-time",
+            "isCompacting": "bool",
+            "isStreaming": "bool",
+            "messageCount": "number",
+            "model": {
+              "api": "string",
+              "baseUrl": "string",
+              "contextWindow": "number",
+              "cost": {
+                "cacheRead": "number",
+                "cacheWrite": "number",
+                "input": "number",
+                "output": "number"
+              },
+              "id": "<str>",
+              "input": [
+                "string"
+              ],
+              "maxTokens": "number",
+              "name": "string",
+              "provider": "string",
+              "reasoning": "bool",
+              "type": "string"
+            },
+            "pendingMessageCount": "number",
+            "sessionId": "<str>",
+            "steeringMode": "one-at-a-time",
+            "thinkingLevel": "off"
+          },
+          "id": "<str>",
+          "success": "bool",
+          "type": "string"
+        }
+      }
+    ],
+    "events": [
+      "queue_update",
+      "queue_update",
+      "queue_update",
+      "agent_start",
+      "turn_start",
+      "message_start",
+      "message_end",
+      "message_start",
+      "message_end",
+      "message_start",
+      "message_update",
+      "message_update",
+      "message_end",
+      "turn_end",
+      "agent_end",
+      "agent_settled",
+      "bash_execution_update"
+    ],
+    "ui": []
+  }
+}

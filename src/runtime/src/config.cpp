@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "keybindings.hpp"
 #include "builtin_catalog.hpp"
 #include "packages.hpp"
 #include "session_resolve.hpp"
@@ -1931,7 +1932,7 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
           config.keybindingDiagnostics.push_back(
               "Invalid keybindings file " + keybindingsPath.string() + ": expected a JSON object");
         } else {
-          config.keybindings = std::move(parsed);
+          config.keybindings = detail::normalizeKeybindingsConfig(parsed);
         }
       }
     }

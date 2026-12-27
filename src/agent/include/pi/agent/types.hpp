@@ -13,6 +13,7 @@
 #include "pi/agent/cancel.hpp"
 #include "pi/ai/adapter.hpp"
 #include "pi/ai/types.hpp"
+#include "pi/ai/tool_schema.hpp"
 
 namespace pi::agent {
 
@@ -237,6 +238,8 @@ struct AgentOptions {
   StreamFn streamFn;  // empty => default pi::ai::StreamClient wrapper
   BeforeToolCallHook beforeToolCall;
   AfterToolCallHook afterToolCall;
+  // Optional lazy loader for external JSON Schema $ref documents.
+  pi::ai::ExternalSchemaResolver externalSchemaResolver;
   MessageEndHook messageEndHook;
   ToolExecutionMode toolExecutionMode = ToolExecutionMode::Parallel;
   QueueMode steeringMode = QueueMode::OneAtATime;

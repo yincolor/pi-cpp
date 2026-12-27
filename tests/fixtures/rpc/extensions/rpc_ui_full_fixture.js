@@ -22,11 +22,16 @@ export default function (pi) {
       ctx.ui.pasteToEditor("full pasted");
       const timedOut = await ctx.ui.select("Timeout select", ["x"], { timeout: 20 });
       ctx.ui.notify("timeout=" + String(timedOut));
-      const theme = ctx.ui.setTheme("dark");
-      ctx.ui.notify("theme=" + String(theme && theme.success));
+      let themeRejected = false;
+      try {
+        ctx.ui.setTheme("dark");
+      } catch (error) {
+        themeRejected = String(error && error.message || error).includes("Theme runtime is not supported");
+      }
+      ctx.ui.notify("themeRejected=" + String(themeRejected));
       return { prompt: "UIFULL|" + String(selected) + "|" + String(confirmed) + "|" +
         String(input) + "|" + String(edited) + "|" + String(timedOut) + "|" +
-        String(theme && theme.success) };
+        String(themeRejected) };
     },
   });
 }

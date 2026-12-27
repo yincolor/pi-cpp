@@ -165,7 +165,7 @@ HttpResult HttpClient::requestStream(const std::string& method, const PreparedRe
   std::transform(upper.begin(), upper.end(), upper.begin(),
                  [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
   if (upper.empty()) upper = "GET";
-  return postInternal(request, &onData, options, upper, &onHeaders);
+  return postInternal(request, &onData, options, upper, onHeaders ? &onHeaders : nullptr);
 }
 
 HttpResult HttpClient::postInternal(const PreparedRequest& request, const HttpDataCallback* onData,

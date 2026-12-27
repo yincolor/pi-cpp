@@ -1,8 +1,10 @@
+#include <chrono>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "pi/agent/agent.hpp"
+#include "pi/ai/schema_resolver.hpp"
 
 using namespace pi::agent;
 using pi::ai::ContentBlock;
@@ -34,10 +36,11 @@ int failures = 0;
 
 class FileReadTool : public Tool {
  public:
+  explicit FileReadTool(std::string schemaUrl) : schemaUrl_(std::move(schemaUrl)) {}
   std::string name() const override { return "read"; }
   std::string description() const override { return "Read a file"; }
   Json parameters() const override {
-    return Json::parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}");
+    return Json::parse("{\"$ref\":\"" + schemaUrl_ + "\"}");
   }
   ToolResult execute(const std::string&, const Json& args, CancelToken&,
                      const ToolUpdateCallback& onUpdate) override {
@@ -45,6 +48,9 @@ class FileReadTool : public Tool {
     if (onUpdate) onUpdate(ToolResult::text("partial"));
     return ToolResult::text("file contents");
   }
+
+ private:
+  std::string schemaUrl_;
 };
 
 }  // namespace
@@ -65,7 +71,44 @@ int main(int argc, char** argv) {
   options.model.id = "gpt-mock";
   options.model.provider = "mock-openai";
   options.model.api = "openai-completions";
-  options.tools = {std::make_shared<FileReadTool>()};
+  options.tools = {std::make_shared<FileReadTool>(baseUrl + "/schema-resolver/tool.json")};
+  options.externalSchemaResolver = pi::ai::createHttpSchemaResolver();
+
+  {
+    auto resolver = pi::ai::createHttpSchemaResolver();
+    const std::string pointUrl = baseUrl + "/schema-resolver/point.json";
+    const Json first = resolver(pointUrl);
+    const Json second = resolver(pointUrl);
+    CHECK(first.isObject() && first.find("properties") != nullptr);
+    CHECK(second.isObject() && second.find("properties") != nullptr);
+    CHECK(resolver("file:///etc/passwd").isNull());
+    CHECK(resolver("ftp://example.com/schema.json").isNull());
+    CHECK(resolver("relative.json").isNull());
+    const Json pointSchema = Json::parse("{\"$ref\":\"" + pointUrl + "\"}");
+    Json validated;
+    std::string error;
+    CHECK(pi::ai::validateJsonSchema(pointSchema, Json::parse("{\"x\":1,\"y\":2}"),
+                                     &validated, &error, nullptr, resolver));
+    CHECK(!pi::ai::validateJsonSchema(pointSchema, Json::parse("{\"x\":1}"), nullptr, &error,
+                                      nullptr, resolver));
+    const std::string missingUrl = baseUrl + "/schema-resolver/missing.json";
+    CHECK(resolver(missingUrl).isNull());
+    CHECK(resolver(missingUrl).isNull());
+    CHECK(resolver(baseUrl + "/schema-resolver/invalid.json").isNull());
+    pi::ai::HttpSchemaResolverOptions smallOptions;
+    smallOptions.maxBytes = 64;
+    CHECK(pi::ai::createHttpSchemaResolver(smallOptions)(baseUrl + "/schema-resolver/big.json").isNull());
+    pi::ai::HttpSchemaResolverOptions timeoutOptions;
+    timeoutOptions.connectTimeoutMs = 150;
+    timeoutOptions.timeoutMs = 150;
+    auto slowResolver = pi::ai::createHttpSchemaResolver(timeoutOptions);
+    auto started = std::chrono::steady_clock::now();
+    CHECK(slowResolver(baseUrl + "/schema-resolver/slow.json").isNull());
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - started)
+                       .count();
+    CHECK(elapsed < 800);
+  }
 
   Agent agent(options);
   std::vector<AgentEvent> events;

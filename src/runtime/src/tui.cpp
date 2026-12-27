@@ -21,6 +21,7 @@
 
 #include "auth_cli.hpp"
 #include "ecosystem_cli.hpp"
+#include "keybindings.hpp"
 #include "pi/ai/image.hpp"
 #include "pi/ai/json.hpp"
 #include "pi/session/prompt_history.hpp"
@@ -306,8 +307,53 @@ std::string extensionShortcutKey(const std::string& data) {
 }
 
 
-bool isNewlineEvent(const Event& event) {
-  return event == Event::Return || event == Event::Special("\x1b\r");
+std::string keyIdFromEvent(const Event& event) {
+  if (event == Event::Escape) return "escape";
+  if (event == Event::ArrowUp) return "up";
+  if (event == Event::ArrowDown) return "down";
+  if (event == Event::ArrowRight) return "right";
+  if (event == Event::ArrowLeft) return "left";
+  if (event == Event::CtrlM) return "enter";
+  if (event == Event::Return || event == Event::Special("\x1b\r")) return "shift+enter";
+  if (event == Event::Tab) return "tab";
+  if (event == Event::Backspace) return "backspace";
+  if (event == Event::PageUp) return "pageUp";
+  if (event == Event::PageDown) return "pageDown";
+  if (event == Event::Home) return "home";
+  if (event == Event::End) return "end";
+  const std::string input = event.input();
+  if (input.empty()) return "";
+  if (input.size() > 1) {
+    if (input == "\x1b[A") return "up";
+    if (input == "\x1b[B") return "down";
+    if (input == "\x1b[C") return "right";
+    if (input == "\x1b[D") return "left";
+    if (input == "\x1b[5~") return "pageUp";
+    if (input == "\x1b[6~") return "pageDown";
+    if (input == "\x1b[H" || input == "\x1b[1~") return "home";
+    if (input == "\x1b[F" || input == "\x1b[4~") return "end";
+    if (input == "\x1b[3~") return "delete";
+    if (input == "\x1b[Z") return "shift+tab";
+    return "";
+  }
+  const unsigned char c = static_cast<unsigned char>(input[0]);
+  if (c == '\r') return "enter";
+  if (c == '\n') return "ctrl+j";
+  if (c == '\t') return "tab";
+  if (c == 0x1b) return "escape";
+  if (c == 0x7f || c == 8) return "backspace";
+  if (c >= 1 && c <= 26) {
+    return "ctrl+" + std::string(1, static_cast<char>('a' + c - 1));
+  }
+  if (c >= 'A' && c <= 'Z') {
+    return "shift+" + std::string(1, static_cast<char>(std::tolower(c)));
+  }
+  if (c >= 32 && c < 127) {
+    char ch = static_cast<char>(c);
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return std::string(1, ch);
+  }
+  return "";
 }
 
 Element inlineMarkdown(const std::string& line) {
@@ -646,6 +692,7 @@ struct TuiState {
   bool editorDirty = false;
   std::vector<std::string> editorLines;
   bool toolsExpanded = false;
+  bool showThinking = true;
   bool showImages = true;
   int64_t imageWidthCells = 60;
   bool workingVisible = true;
@@ -656,6 +703,8 @@ struct TuiState {
   std::string title;
   std::map<std::string, size_t> activeTools;
   std::map<std::string, std::string> shortcuts;
+  KeybindingsManager keybindings;
+  std::vector<std::string> keybindingDiagnostics;
   std::vector<SlashEntry> commands;
   PendingUi pendingUi;
   Selector selector;
@@ -1086,6 +1135,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     sendSimpleRequest("sync_messages", "get_messages");
     sendSimpleRequest("sync_commands", "get_commands");
     sendSimpleRequest("sync_shortcuts", "get_shortcuts");
+    sendSimpleRequest("sync_ui_settings", "get_ui_settings");
   };
 
   auto settingText = [](const Json* value) -> std::string {
@@ -1239,6 +1289,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     addReadOnly("themeExcludePatterns", data.find("themeExcludePatterns"));
     addReadOnly("keybindings", data.find("keybindingCount"));
     addReadOnly("keybindingDiagnostics", data.find("keybindingDiagnostics"));
+    addReadOnly("keybindingConflicts", data.find("keybindingConflicts"));
     addReadOnly("mcpServers", data.find("mcpServerCount"));
     addReadOnly("mcpTools", data.find("mcpToolCount"));
     addReadOnly("trustDiagnostics", data.find("trustDiagnostics"));
@@ -1316,6 +1367,31 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     state.notice = summary;
     state.noticeError = startup ? state.noticeError : false;
   };
+
+  auto applyUiSettingsLocked = [&](const Json& data) {
+    state.showImages = data.boolOr("showImages", state.showImages);
+    state.imageWidthCells = data.intOr("imageWidthCells", state.imageWidthCells);
+    if (state.imageWidthCells < 1) state.imageWidthCells = 1;
+    state.showThinking = data.boolOr("showThinking", state.showThinking);
+    if (const Json* keybindings = data.find("keybindings");
+        keybindings && keybindings->isObject()) {
+      state.keybindings.setUserBindings(*keybindings);
+    }
+    if (const Json* diagnostics = data.find("keybindingDiagnostics");
+        diagnostics && diagnostics->isArray()) {
+      state.keybindingDiagnostics.clear();
+      for (const auto& item : diagnostics->asArray()) {
+        if (item.isString()) state.keybindingDiagnostics.push_back(item.asString());
+      }
+    } else if (const Json* diagnostics = data.find("keybindingDiagnostics");
+               diagnostics && diagnostics->isString()) {
+      state.keybindingDiagnostics = {diagnostics->asString()};
+    }
+  };
+
+  // Keybindings loaded from the RPC settings response should be active even if
+  // the initial get_ui_settings response precedes the first render.
+  state.keybindings.setUserBindings(Json::object());
 
   std::function<void(const Json&)> handleRecord = nullptr;
   handleRecord = [&](const Json& record) {
@@ -1400,9 +1476,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       } else if ((id.rfind("init_ui_settings", 0) == 0 ||
                   id.rfind("sync_ui_settings", 0) == 0) &&
                  data && data->isObject()) {
-        state.showImages = data->boolOr("showImages", state.showImages);
-        state.imageWidthCells = data->intOr("imageWidthCells", state.imageWidthCells);
-        if (state.imageWidthCells < 1) state.imageWidthCells = 1;
+        applyUiSettingsLocked(*data);
       } else if ((id.rfind("init_commands", 0) == 0 ||
                   id.rfind("sync_commands", 0) == 0) &&
                  data && data->isObject()) {
@@ -1665,6 +1739,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         applyTrustStatusLocked(*data, id == "init_trust_status");
       } else if (id == "sel_setting_update" && data && data->isObject()) {
         state.settingsData = *data;
+        applyUiSettingsLocked(*data);
         state.selector = buildSettingsSelector(*data);
         addNoticeLocked("Settings updated.", false);
       } else if (id == "sel_set_trust" && data && data->isObject()) {
@@ -1727,6 +1802,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
                             false);
           } else if (data->has("cwd") && data->has("autoCompaction")) {
             state.settingsData = *data;
+            applyUiSettingsLocked(*data);
             state.settingsSelectedIndex = 0;
             state.selector = buildSettingsSelector(*data);
             state.notice = "Enter edits; changes are saved to settings.json.";
@@ -2787,6 +2863,28 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     sendPrompt(text);
   };
 
+  auto matchesKey = [&](const Event& event, const std::string& action) -> bool {
+    const std::string key = keyIdFromEvent(event);
+    if (key.empty()) return false;
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    return state.keybindings.matches(key, action);
+  };
+
+  auto toggleThinkingVisibility = [&]() {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    state.showThinking = !state.showThinking;
+  };
+  auto toggleToolsExpanded = [&]() {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    state.toolsExpanded = !state.toolsExpanded;
+  };
+  auto sendSyntheticRequest = [&](const std::string& id, const std::string& type) {
+    Json request = Json::object();
+    request.set("id", id);
+    request.set("type", type);
+    sendRaw(request);
+  };
+
   std::function<bool(const Event&)> onEvent = nullptr;
   onEvent = [&](const Event& event) -> bool {
     if (event.is_mouse()) {
@@ -2918,7 +3016,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           state.pendingUi = PendingUi{};
           return true;
         }
-        if (event == Event::Escape) {
+        if (matchesKey(event, "tui.select.cancel")) {
           Json response = Json::object();
           response.set("confirmed", false);
           response.set("cancelled", true);
@@ -2930,7 +3028,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         return true;
       }
       if (pendingCopy.method == "select") {
-        if (event == Event::ArrowUp) {
+        if (matchesKey(event, "tui.select.up")) {
           std::lock_guard<std::recursive_mutex> lock(stateMutex);
           if (state.pendingUi.active && state.pendingUi.selected > 0) {
             --state.pendingUi.selected;
@@ -2938,7 +3036,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           }
           return true;
         }
-        if (event == Event::ArrowDown) {
+        if (matchesKey(event, "tui.select.down")) {
           std::lock_guard<std::recursive_mutex> lock(stateMutex);
           if (state.pendingUi.active &&
               state.pendingUi.selected + 1 < static_cast<int>(state.pendingUi.options.size())) {
@@ -2947,7 +3045,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           }
           return true;
         }
-        if (isEnterEvent(event) || event == Event::Return) {
+        if (matchesKey(event, "tui.select.confirm")) {
           int selected = pendingCopy.selected;
           std::string value = selected >= 0 &&
                                       selected < static_cast<int>(pendingCopy.options.size())
@@ -2961,7 +3059,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           state.pendingUi = PendingUi{};
           return true;
         }
-        if (event == Event::Escape) {
+        if (matchesKey(event, "tui.select.cancel")) {
           Json response = Json::object();
           response.set("value", nullptr);
           response.set("cancelled", true);
@@ -2973,7 +3071,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         return true;
       }
       if (pendingCopy.method == "input" || pendingCopy.method == "editor") {
-        if (event == Event::Escape) {
+        if (matchesKey(event, "tui.select.cancel")) {
           Json response = Json::object();
           response.set("value", nullptr);
           response.set("cancelled", true);
@@ -2986,11 +3084,11 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           inputModal = false;
           return true;
         }
-        if (isEnterEvent(event)) {
+        if (matchesKey(event, "tui.input.submit")) {
           submitInput();
           return true;
         }
-        if (isNewlineEvent(event)) {
+        if (matchesKey(event, "tui.input.newLine")) {
           insertNewline();
           return true;
         }
@@ -3043,7 +3141,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       selectorCopy = state.selector;
     }
     if (selectorCopy.active) {
-      if (event == Event::Escape) {
+      if (matchesKey(event, "tui.select.cancel")) {
         bool reopenTree = false;
         {
           std::lock_guard<std::recursive_mutex> lock(stateMutex);
@@ -3056,7 +3154,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         if (reopenTree) sendSimpleRequest("sel_tree", "get_tree");
         return true;
       }
-      if (event == Event::ArrowUp) {
+      if (matchesKey(event, "tui.select.up")) {
         std::lock_guard<std::recursive_mutex> lock(stateMutex);
         if (state.selector.active && state.selector.selected > 0) {
           --state.selector.selected;
@@ -3064,7 +3162,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         }
         return true;
       }
-      if (event == Event::ArrowDown) {
+      if (matchesKey(event, "tui.select.down")) {
         std::lock_guard<std::recursive_mutex> lock(stateMutex);
         if (state.selector.active &&
             state.selector.selected + 1 < static_cast<int>(state.selector.items.size())) {
@@ -3073,7 +3171,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         }
         return true;
       }
-      if (event == Event::PageUp || event == Event::Home) {
+      if (matchesKey(event, "tui.select.pageUp")) {
         std::lock_guard<std::recursive_mutex> lock(stateMutex);
         if (state.selector.active) {
           state.selector.selected = std::max(0, state.selector.selected - kSelectorPageSize);
@@ -3081,7 +3179,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         }
         return true;
       }
-      if (event == Event::PageDown || event == Event::End) {
+      if (matchesKey(event, "tui.select.pageDown")) {
         std::lock_guard<std::recursive_mutex> lock(stateMutex);
         if (state.selector.active && !state.selector.items.empty()) {
           state.selector.selected = std::min(
@@ -3091,7 +3189,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         }
         return true;
       }
-      if (isEnterEvent(event)) {
+      if (matchesKey(event, "tui.select.confirm")) {
         Selector current;
         {
           std::lock_guard<std::recursive_mutex> lock(stateMutex);
@@ -3315,12 +3413,125 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       return true;
     }
 
-    if (isEnterEvent(event)) {
+    if (matchesKey(event, "tui.input.submit")) {
       submitInput();
       return true;
     }
-    if (isNewlineEvent(event)) {
+    if (matchesKey(event, "tui.input.newLine")) {
       insertNewline();
+      return true;
+    }
+    if (matchesKey(event, "app.thinking.cycle")) {
+      sendSyntheticRequest("ui_cycle_thinking", "cycle_thinking_level");
+      return true;
+    }
+    if (matchesKey(event, "app.model.cycleForward")) {
+      sendSyntheticRequest("ui_cycle_model", "cycle_model");
+      return true;
+    }
+    if (matchesKey(event, "app.model.cycleBackward")) {
+      Json request = Json::object();
+      request.set("id", "ui_cycle_model_backward");
+      request.set("type", "cycle_model");
+      request.set("direction", "backward");
+      sendRaw(request);
+      return true;
+    }
+    if (matchesKey(event, "app.model.select")) {
+      sendSimpleRequest("sel_models", "get_available_models");
+      return true;
+    }
+    if (matchesKey(event, "app.thinking.toggle")) {
+      toggleThinkingVisibility();
+      return true;
+    }
+    if (matchesKey(event, "app.tools.expand")) {
+      toggleToolsExpanded();
+      return true;
+    }
+    if (matchesKey(event, "app.message.copy")) {
+      sendSimpleRequest("sel_copy", "get_last_assistant_text");
+      return true;
+    }
+    if (matchesKey(event, "app.session.new")) {
+      sendSyntheticRequest("ui_new_session", "new_session");
+      return true;
+    }
+    if (matchesKey(event, "app.session.tree")) {
+      sendSimpleRequest("sel_tree", "get_tree");
+      return true;
+    }
+    if (matchesKey(event, "app.session.fork")) {
+      sendSimpleRequest("sel_fork", "get_fork_messages");
+      return true;
+    }
+    if (matchesKey(event, "app.message.followUp")) {
+      bool streaming = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        streaming = state.streaming || state.compacting;
+      }
+      if (streaming && !input.empty()) {
+        Json request = Json::object();
+        request.set("id", "ui_follow_up");
+        request.set("type", "prompt");
+        request.set("message", input);
+        request.set("streamingBehavior", "followUp");
+        sendRaw(request);
+        setInput("");
+        inputCursor = 0;
+      } else if (!streaming && !input.empty()) {
+        submitInput();
+      }
+      return true;
+    }
+    if (matchesKey(event, "app.interrupt")) {
+      bool streaming = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        streaming = state.streaming || state.compacting;
+      }
+      if (streaming) {
+        Json abort = Json::object();
+        abort.set("id", "ui_abort");
+        abort.set("type", "abort");
+        sendRaw(abort);
+      } else if (!input.empty()) {
+        setInput("");
+      } else {
+        screen.Exit();
+      }
+      return true;
+    }
+    if (matchesKey(event, "app.clear")) {
+      bool streaming = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        streaming = state.streaming || state.compacting;
+      }
+      if (streaming) {
+        Json abort = Json::object();
+        abort.set("id", "ui_abort");
+        abort.set("type", "abort");
+        sendRaw(abort);
+      } else if (!input.empty()) {
+        setInput("");
+      } else {
+        screen.Exit();
+      }
+      return true;
+    }
+    if (matchesKey(event, "app.exit")) {
+      bool busy = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        busy = state.streaming || state.compacting;
+      }
+      if (!busy && input.empty()) screen.Exit();
+      return true;
+    }
+    if (matchesKey(event, "app.editor.external") ||
+        matchesKey(event, "app.clipboard.pasteImage") || matchesKey(event, "app.suspend")) {
       return true;
     }
     if (event == Event::ArrowUp) {
@@ -3337,7 +3548,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       }
       return false;
     }
-    if (event == Event::Tab) {
+    if (matchesKey(event, "tui.input.tab")) {
       std::string current = trim(input);
       if (current.size() > 1 && current[0] == '/' &&
           current.find(' ') == std::string::npos) {
@@ -3357,40 +3568,6 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       }
       return false;
     }
-    if (event == Event::Escape) {
-      bool streaming = false;
-      {
-        std::lock_guard<std::recursive_mutex> lock(stateMutex);
-        streaming = state.streaming || state.compacting;
-      }
-      if (streaming) {
-        Json abort = Json::object();
-        abort.set("id", "ui_abort");
-        abort.set("type", "abort");
-        sendRaw(abort);
-      } else if (!input.empty()) {
-        setInput("");
-      } else {
-        screen.Exit();
-      }
-      return true;
-    }
-    if (event == Event::CtrlC) {
-      bool streaming = false;
-      {
-        std::lock_guard<std::recursive_mutex> lock(stateMutex);
-        streaming = state.streaming || state.compacting;
-      }
-      if (streaming) {
-        Json abort = Json::object();
-        abort.set("id", "ui_abort");
-        abort.set("type", "abort");
-        sendRaw(abort);
-      } else {
-        screen.Exit();
-      }
-      return true;
-    }
     return false;
   };
 
@@ -3399,7 +3576,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
   inputOption.cursor_position = &inputCursor;
   inputOption.placeholder =
       "Message or /command (Enter send, Ctrl+J newline, Esc/Ctrl-C abort/exit)";
-  inputOption.on_enter = [&]() { submitInput(); };
+  inputOption.on_enter = []() {};
   Component inputComponent = Input(&input, inputOption);
   Component rootComponent = CatchEvent(inputComponent, onEvent);
 
@@ -3630,7 +3807,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         Elements body;
         body.push_back(text(item.streaming ? "Assistant (streaming...)" : "Assistant") | bold |
                        color(item.isError ? Color::Red : Color::Green));
-        if (!item.thinking.empty()) {
+        if (state.showThinking && !item.thinking.empty()) {
           const std::string label = state.hiddenThinkingLabel.empty() ? "[thinking] "
                                                                       : state.hiddenThinkingLabel + " ";
           body.push_back(paragraph(label + truncateText(item.thinking, 300)) |

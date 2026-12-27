@@ -427,6 +427,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/llama"):
             self._handle_llama_get(path)
             return
+        if path.startswith("/schema-resolver/"):
+            self._handle_schema_resolver(path)
+            return
         if path == "/computeMetadata/v1/instance/service-accounts/default/token":
             if self.headers.get("Metadata-Flavor") != "Google":
                 fail("metadata: missing Metadata-Flavor header")
@@ -1073,6 +1076,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with self.server.count_lock:
             self.server.request_counts[key] = self.server.request_counts.get(key, 0) + 1
             return self.server.request_counts[key]
+
+    def _handle_schema_resolver(self, path):
+        if path == "/schema-resolver/point.json":
+            count = self._next_count(path)
+            if count > 1:
+                fail(f"schema-resolver: cache miss for {path} ({count})")
+            self._send_json(200, {
+                "type": "object",
+                "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                "required": ["x", "y"],
+                "additionalProperties": False,
+            })
+            return
+        if path == "/schema-resolver/tool.json":
+            self._send_json(200, {
+                "type": "object",
+                "properties": {"path": {"type": "string", "const": "a.txt"}},
+                "required": ["path"],
+                "additionalProperties": False,
+            })
+            return
+        if path == "/schema-resolver/missing.json":
+            count = self._next_count(path)
+            if count > 1:
+                fail(f"schema-resolver: negative cache miss for {path} ({count})")
+            self._send_json(404, {"error": {"message": "missing"}})
+            return
+        if path == "/schema-resolver/invalid.json":
+            self._send_json_raw(200, b"{not valid json", "application/json")
+            return
+        if path == "/schema-resolver/big.json":
+            self._send_json(200, {"description": "x" * 300})
+            return
+        if path == "/schema-resolver/slow.json":
+            import time
+            time.sleep(1.0)
+            try:
+                self._send_json(200, {"type": "string"})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        fail(f"schema-resolver: unexpected path {path}")
+        self._send_json(404, {"error": {"message": "not found"}})
+
+    def _send_json_raw(self, status, body, content_type):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _handle_agent_openai(self, data):
         count = self._next_count("/agent-openai/v1/chat/completions")

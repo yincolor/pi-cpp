@@ -124,11 +124,15 @@ def run_fixture(rt, binary: str, server, fixture: dict[str, Any]) -> dict[str, A
     event_types: list[str] = []
     try:
         for command in fixture.get("commands", []):
+            delay_ms = command.get("delay_before_ms")
+            if delay_ms:
+                time.sleep(float(delay_ms) / 1000.0)
             rpc.send(command)
             request_id = command.get("id")
             is_prompt = command.get("type") == "prompt"
+            wait_settle = bool(command.get("await_settle", is_prompt))
             response_record = None
-            settled = not is_prompt
+            settled = not wait_settle
             deadline = time.time() + 10.0
             while time.time() < deadline:
                 record = rpc.next_record(max(0.5, deadline - time.time()))
@@ -151,8 +155,10 @@ def run_fixture(rt, binary: str, server, fixture: dict[str, Any]) -> dict[str, A
                     continue
                 if rtype == "response" and record.get("id") == request_id:
                     response_record = record
-                    if not is_prompt or not record.get("success"):
+                    if not wait_settle or not record.get("success"):
                         settled = True
+                        break
+                    if settled:
                         break
                     continue
                 if rtype == "response":
@@ -161,8 +167,8 @@ def run_fixture(rt, binary: str, server, fixture: dict[str, Any]) -> dict[str, A
                     event_types.append(str(rtype))
                 if rtype == "agent_settled":
                     settled = True
-                    if response_record is not None:
-                        break
+                if settled and response_record is not None:
+                    break
             if not settled:
                 raise AssertionError(f"fixture {fixture.get('name')}: prompt did not settle for {command!r}")
             if response_record is None:

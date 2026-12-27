@@ -1,7 +1,7 @@
 # pi-cpp vs 原版 pi-agent 差距审计与补足计划
 
 > 基线：pi-cpp 为 C++17 重实现，行为基准 `tmp/pi-1.11.0`（pi-agent）。当前构建无告警、
-> `ctest` 13/13（含 rpc_conformance）、`rpc_test.py` 全绿、`compare_rpc.py` 6 records 0 diff、QuickJS 扩展
+> `ctest` 14/14（含 keybindings、rpc_conformance）、`rpc_test.py` 全绿、`compare_rpc.py` 6 records 0 diff、QuickJS 扩展
 > examples 70/70 event_errors=0、静态导出审计 0 missing。
 >
 > 结论概览：核心自动化/协议矩阵/TUI/扩展运行时/MCP/packages 主体已接近 parity；本轮已完成
@@ -49,7 +49,7 @@
 | 域 | 差距 | 补足计划 |
 | --- | --- | --- |
 | 扩展加载（pi.extensions / 目录 / 显式路径 / 排除） | ✅ 已对齐；真实 npm 包（pi-squeeze/billion-context-pi/pi-caveman）隔离加载与命令注册通过 | 持续用真实包回归 |
-| SDK parity | pi-agent-core 值导出基本 parity；pi-coding-agent 扩展必需面已覆盖；`DefaultPackageManager` 支持 settings/安装路径/资源发现/install/update/onMissing/update 检查；`agent_settled` 已转发；真实 npm packages 隔离加载正常；缺失 SDK helpers、`appendUsage`、`createMcpExtension` 资源工具与管理器、codemode 执行、`pi-durable` 文件/SQLite 持久化（Harness/transcript/signal、`storage/sqlite`、`storage/memory`、`storage/jsonl`、`node:sqlite` shim）、packages API 已补齐；工具元数据透传与 `tools.execute` 完整校验/hooks 已补齐；`pi-durable` `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 与 `AgentSession` reload/extension bindings、`pi-schema`/`pi-telemetry`/`pi-mcp` 扩展导出、`CombinedAutocompleteProvider` 已补齐 | 仅剩 type-only 导出（ts-strip 剥离）、`NodeExecutionEnv.watch` 等平台适配细节与上游完整 conformance 套件按需补齐；其余按需 |
+| SDK parity | pi-agent-core 值导出基本 parity；pi-coding-agent 扩展必需面已覆盖；`DefaultPackageManager` 支持 settings/安装路径/资源发现/install/update/onMissing/update 检查；`agent_settled` 已转发；真实 npm packages 隔离加载正常；缺失 SDK helpers、`appendUsage`、`createMcpExtension` 资源工具与管理器、codemode 执行、`pi-durable` 文件/SQLite 持久化（Harness/transcript/signal、`storage/sqlite`、`storage/memory`、`storage/jsonl`、`node:sqlite` shim）、packages API 已补齐；工具元数据透传与 `tools.execute` 完整校验/hooks 已补齐；`pi-durable` `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 与 `AgentSession` reload/extension bindings、`pi-schema`/`pi-telemetry`/`pi-mcp` 扩展导出、`CombinedAutocompleteProvider` 已补齐；阶段1又补 pi-codemode 全导出、`MemoryStorage`/`UsageDoc`/`addUsage`/`recordUsage`/`createSession`、pi-ai `EventStream`/`InMemory*Store`/`ModelsError`/`providers/*`/`compat`/utils、pi-images wasm 与 `InteractiveMode`/`physicalDependency` 等值导出 | 仅剩 type-only 导出（ts-strip 剥离）、`NodeExecutionEnv.watch` 等平台适配细节与上游完整 conformance 套件按需补齐；其余按需 |
 | 事件/UI/命令/tool/wrapper | ✅ 已对齐（message_end/turn_end/user_bash custom operations/provider_stream_event 等） | 继续按真实包回归 |
 | 第三类 Node 内建（http2/cluster/wasi/WebAssembly/tls.connect/完整 worker/vm 隔离） | 交系统 Node 兜底 | 保持兜底；`node:sqlite` 已提供 DatabaseSync/StatementSync shim；Windows Node 后端仍不做 |
 | ts-strip | 自研，支持主流 TS；不支持 enum/runtime namespace/decorator/JSX | 按需补 enum 等高频语法 |
@@ -69,6 +69,8 @@
 | --- | --- | --- |
 | 行式对话/面板/编辑器/选择器/图片/斜杠命令 | ✅ 已对齐（含 /share /bug /trust、Ctrl+R、半块图片） | — |
 | Markdown 表格/链接/斜体、选择器搜索 | 🚫 按用户决定不做 | 保持不做 |
+| Keybindings 运行时 | ✅ 平台默认 + legacy 迁移 + 冲突诊断 + `/settings` 与 `/reload` 热更新（阶段3） | — |
+| 主题运行时子系统 | 🚫 明确不做；插件/扩展修改主题直接抛错崩溃（用户 m08786） | 保持不做 |
 | 真 overlay/坐标焦点/完整主题组件库/富编辑器 | 🚫 明确不做 | 保持不做 |
 | 粘贴图片 / 终端实机（Kitty/iTerm2/macOS/Windows） | 未实机 | 真实验收 |
 
@@ -84,7 +86,7 @@
 
 ## 八、补足优先级（建议顺序）
 
-1. **已有测试基线**：Linux 构建无告警、`ctest` 13/13（含 5 组 RPC conformance fixtures、错误路径与扩展 UI 取消/全量、JSON Schema ExternalSchemaResolver 与 provider 重试边界测试）、`rpc_test.py` 全绿；`compare_rpc.py` 需
+1. **已有测试基线**：Linux 构建无告警、`ctest` 14/14（含 keybindings、6 组 RPC conformance fixtures 覆盖错误路径/扩展 UI 取消全量与异步队列取消恢复、HTTP(S) ExternalSchemaResolver 与 provider 重试边界测试）、`rpc_test.py` 全绿；`compare_rpc.py` 需
    修采样窗口（真实 HOME 下 0.2s grace 未收齐 agent events）。
 2. **真实验收（按可用账号）**：DeepSeek key 已通过 `real_provider_e2e.py`；其他 provider 暂按用户
    条件只复刻逻辑不实测，待有 key/账号后补真实 OAuth/MCP/`update models`。
@@ -97,6 +99,6 @@
 > 已移出明确不做：RPC 模式 SDK 兼容（`rpc-entry`/`RpcClient`）与全量 RPC conformance fixtures、
 > 扩展 UI 协议细节补齐（2026-12-31）。
 
-themes、ACP、PowerShell、MCPApps UI、pi-rust native 扩展协议、
+主题运行时子系统（插件/扩展修改主题直接抛错崩溃，用户 m08786）、ACP、PowerShell、MCPApps UI、pi-rust native 扩展协议、
 TUI 真 overlay/坐标焦点/完整主题组件库/富编辑器、TUI Markdown 表格/链接/斜体与选择器搜索、
 自研 pi-package 资源包格式与自研远程市场（改为复用原版）。

@@ -15176,7 +15176,7 @@ def test_extension_ui_details(binary: str, server: MockServer) -> None:
         contents = [content_text(m.get("content")) for m in msgs.get("data", {}).get("messages", [])
                     if m.get("role") == "user"]
         payload = next((c for c in contents if c.strip().startswith("UIFIX|")), "")
-        check(payload.strip() == "UIFIX|undefined|false|undefined|two|true|undefined|Edited body|false",
+        check(payload.strip() == "UIFIX|undefined|false|undefined|two|true|undefined|Edited body|true",
               f"ui result payload {payload!r}")
     finally:
         rpc.close()

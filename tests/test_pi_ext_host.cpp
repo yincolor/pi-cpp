@@ -275,9 +275,23 @@ import { isBuiltin, builtinModules } from "node:module";
 import * as constants from "node:constants";
 import { setTimeout as delay } from "node:timers/promises";
 import { promises as fsp } from "node:fs";
-import { contentText, getDeclaredTools, renderSystemMessageUpdate, createAssistantMessageEventStream, validateToolArguments, validateToolCall } from "@earendil-works/pi-ai";
+import { contentText, getDeclaredTools, renderSystemMessageUpdate, createAssistantMessageEventStream, validateToolArguments, validateToolCall, retryDelayMs as aiRetryDelayMs } from "@earendil-works/pi-ai";
+import * as aiCompat from "@earendil-works/pi-ai/compat";
+import * as aiProvidersAll from "@earendil-works/pi-ai/providers/all";
+import * as aiProvidersFaux from "@earendil-works/pi-ai/providers/faux";
+import * as aiProvidersAnthropic from "@earendil-works/pi-ai/providers/anthropic";
+import * as aiProvidersOpenAI from "@earendil-works/pi-ai/providers/openai";
+import * as aiProvidersOpenRouter from "@earendil-works/pi-ai/providers/openrouter";
+import * as aiProvidersRadius from "@earendil-works/pi-ai/providers/radius-config";
+import * as aiProvidersCompatSchema from "@earendil-works/pi-ai/providers/compat-schema";
+import * as aiProvidersModelSchema from "@earendil-works/pi-ai/providers/model-schema";
+import * as aiBedrockProvider from "@earendil-works/pi-ai/bedrock-provider";
+import * as aiBunOAuth from "@earendil-works/pi-ai/bun-oauth";
+import * as aiLlamaClassify from "@earendil-works/pi-ai/api/llama-cpp-classify.lazy";
+import * as aiTypesafeSystemOne from "@earendil-works/pi-ai/api/typesafe-system-one.lazy";
+import * as piImages from "@earendil-works/pi-images";
 import { Agent, AgentHarness, InMemorySessionRepo, runToolCall, wrapToolDefinition, streamProxy } from "@earendil-works/pi-agent-core";
-import { Theme, buildSessionProjection, convertToLlm, estimateTokens, shouldCompact, formatDimensionNote, parseSessionEntries, resizeImage, convertToPng, AgentSession, createAgentSession, SessionManager, ModelRuntime, DefaultResourceLoader, SettingsManager, createReadTool, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, prepareCompaction, compact, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, generateSummary, generateSummaryWithUsage, generateBranchSummary, prepareBranchEntries, collectEntriesForBranchSummary, serializeConversation, ProjectTrustStore, createToolSearchExtension, createCodemodeExtension, createMcpExtension, loadMcpConfig, DefaultPackageManager, isOfflineModeEnabled, getAgentDir, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, wrapRegisteredTool, wrapRegisteredTools, ModelRegistry, resolveCliModel, resolveModelScopeWithDiagnostics, AgentSessionRuntime, createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeTypeFromFile, detectSupportedImageMimeType } from "@earendil-works/pi-coding-agent";
+import { Theme, buildSessionProjection, convertToLlm, estimateTokens, shouldCompact, formatDimensionNote, parseSessionEntries, resizeImage, convertToPng, AgentSession, createAgentSession, SessionManager, ModelRuntime, DefaultResourceLoader, SettingsManager, createReadTool, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, prepareCompaction, compact, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, generateSummary, generateSummaryWithUsage, generateBranchSummary, prepareBranchEntries, collectEntriesForBranchSummary, serializeConversation, ProjectTrustStore, createToolSearchExtension, createCodemodeExtension, createMcpExtension, loadMcpConfig, DefaultPackageManager, isOfflineModeEnabled, getAgentDir, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, wrapRegisteredTool, wrapRegisteredTools, ModelRegistry, resolveCliModel, resolveModelScopeWithDiagnostics, AgentSessionRuntime, createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeTypeFromFile, detectSupportedImageMimeType, InteractiveMode, physicalDependency } from "@earendil-works/pi-coding-agent";
 import { defineDoc, defineTask, defineSignal, SubmissionSettled, ROOT_CONVERSATION_ID, configure, Harness, createFileStorage, createRegistry, registryReader, ConversationTranscript, deliverSignal, readSignal } from "@earendil-works/pi-durable";
 import { IndexedDbStorage } from "@earendil-works/pi-durable/storage/indexeddb";
 import { StoreStorage } from "@earendil-works/pi-durable/storage/store";
@@ -607,6 +621,17 @@ export default function m3Extension(pi) {
         diskSession.flush();
         const reopened = SessionManager.open(diskSession.getSessionFile(), sdir);
         const reopenedMsgs = reopened.buildSessionContext().messages.length;
+        const reopenedEntriesBefore = reopened.getEntries().length;
+        const resumedSdk = await createAgentSession({
+          cwd: process.cwd(), sessionManager: reopened, model: sdkModel,
+          streamFn: makeSessionStream("resumed-reply"), customTools: [sdkTool], tools: ["sdk_tool"],
+          settingsManager: SettingsManager.inMemory({}, {}), resourceLoader: new DefaultResourceLoader({ cwd: process.cwd(), systemPrompt: "resume-sys" }),
+        });
+        const resumedHadUser = resumedSdk.session.messages.some((m) => m && m.role === "user" && contentText(m.content) === "persisted");
+        await resumedSdk.session.prompt("resume turn");
+        const reopenedAfterResume = SessionManager.open(diskSession.getSessionFile(), sdir);
+        const resumedOk = resumedHadUser && resumedSdk.session.sessionId === diskSession.getSessionId() && reopenedAfterResume.buildSessionContext().messages.some((m) => m.role === "assistant" && contentText(m.content) === "resumed-reply");
+        const resumedEntries = reopenedAfterResume.getEntries().length;
         fs.rmSync(sdir, { recursive: true, force: true });
         const mr = new ModelRuntime({});
         const mrStream = mr.streamSimple({ id: "missing", provider: "missing", api: "openai-completions" }, { messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }, {});
@@ -1125,6 +1150,7 @@ export default function m3Extension(pi) {
         const p0EnvExecOut = [];
         const p0EnvExec = await p0EnvNode.exec(["/bin/echo", "hello"], { onOutput: (chunk, ctx, meta) => p0EnvExecOut.push(meta.stream + ":" + String(chunk).trim()) }, {});
         const p0EnvRemove = await p0EnvNode.remove("sub", { recursive: true, force: true }, {});
+        const p0EnvWatch = await p0EnvNode.watch(["."], () => {}, {});
         const p0EnvDecoder = new durableEnv.StreamDecoder();
         const p0EnvBomText = p0EnvDecoder.end(new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69]));
         const p0EnvScanner = new durableEnv.LineScanner();
@@ -1413,7 +1439,15 @@ export default function m3Extension(pi) {
           aiAliasModels.isModelType({ type: "chat" }, "chat") && pkgJsonAi.version === "1.11.0",
           !!aiAbort.combineAbortSignals && !!aiAbort.operationSignal && !!aiAbort.raceWithAbortSignal && typeof aiAbort.operationSignal() === "object",
           !!aiStreamingJson.ToolCallArgumentsStream && typeof aiStreamingJson.StreamingJsonParser === "function" && typeof aiStreamingJson.StreamingJsonParser.prototype.parse === "function",
-          aiRetry.DEFAULT_MAX_AGENT_RETRY_DELAY_MS === 60000 && aiRetry.retryDelayMs({ baseDelayMs: 1000 }, 2) === 2000,
+          aiRetry.DEFAULT_MAX_AGENT_RETRY_DELAY_MS === 60000 && aiRetry.retryDelayMs({ baseDelayMs: 1000 }, 2) === 2000 && aiRetryDelayMs({ baseDelayMs: 1000, maxAgentDelayMs: 5000 }, 3) === 4000,
+          typeof aiCompat.fauxAssistantMessage === "function" && typeof aiCompat.fauxText === "function" && typeof aiCompat.fauxThinking === "function" && typeof aiCompat.fauxToolCall === "function",
+          typeof aiProvidersAll.builtinProviders === "function" && Array.isArray(aiProvidersAll.builtinProviders()),
+          aiProvidersFaux.fauxText("x").type === "text" && typeof aiProvidersFaux.fauxProvider === "function",
+          aiProvidersAnthropic.anthropicProvider().id === "anthropic" && aiProvidersOpenAI.openaiProvider().id === "openai" && typeof aiProvidersOpenRouter.personalizeOpenRouterCatalog === "function" && aiProvidersOpenRouter.openrouterProvider().id === "openrouter",
+          aiProvidersRadius.DEFAULT_RADIUS_GATEWAY === "https://radius.pi.dev" && aiProvidersRadius.normalizeRadiusGatewayUrl("https://x/") === "https://x" && aiProvidersRadius.getRadiusAllModelsFromConfig("radius", { models: [{ id: "m" }], decision: [{ id: "d" }], images: [{ id: "i" }] }).length === 3,
+          !!aiProvidersCompatSchema.ProviderCompatSchema && !!aiProvidersCompatSchema.CompatSchemasByApi && !!aiProvidersModelSchema.ModelCostSchema && aiProvidersModelSchema.THINKING_LEVELS.includes("max"),
+          typeof aiBedrockProvider.bedrockProviderModule === "function" && typeof aiBunOAuth.registerBunOAuthFlows === "function" && typeof aiLlamaClassify.llamaCppClassifyApi === "function" && typeof aiTypesafeSystemOne.typesafeSystemOneApi === "function" && typeof piImages.compileImages === "function",
+          typeof InteractiveMode === "function" && physicalDependency === true,
           aiTranscript.createInitialSystemMessage("sys").role === "system" && aiTranscript.normalizeContext({}).messages.length === 0 && typeof aiTranscript.resolveTranscriptTools === "function",
           (() => { const stream = new aiEventStream.EventStream(); const iter = stream[Symbol.asyncIterator](); iter.next(); stream.push("ev"); stream.end("done"); return stream.result() === "done"; })(),
           (() => { const decoder = new aiSse.SseDecoder(); const events = decoder.decode("event: delta\ndata: hi\n\n"); return events.length === 1 && events[0].data === "hi" && events[0].event === "delta"; })(),
@@ -1421,13 +1455,13 @@ export default function m3Extension(pi) {
           typeof durableTesting.createExpectAssertions === "function" && Array.isArray(durableTesting.STORAGE_READ_BENCHMARKS) && typeof durableImagesFit.fitImage === "function",
           p0EnvWrite.ok && p0EnvRead.ok && p0EnvRead.value === "one\ntwo\n" && p0EnvLines.ok && p0EnvLines.value.length === 2 && p0EnvAppend.ok && p0EnvInfo.ok && p0EnvInfo.value.kind === "file" && p0EnvInfo.value.size === 14 && p0EnvList.ok && p0EnvList.value.some((entry) => entry.name === "a.txt") && !p0EnvMissing.ok && p0EnvMissing.error.code === "not_found",
           p0EnvBinaryWrite.ok && p0EnvBinary.ok && p0EnvBinary.value.length === 3 && p0EnvBinary.value[1] === 2 && p0EnvDir.ok && p0EnvExists.ok && p0EnvExists.value === true && p0EnvRemove.ok && p0EnvExec.ok && p0EnvExec.value.exitCode === 0,
-          p0EnvBomText === "hi" && p0EnvScan.length === 2 && p0EnvScan[0].text === "a" && p0EnvScan[0].terminated === true && p0EnvScan[1].text === "b" && p0EnvScan[1].terminated === false && p0Item7FileError.code === "not_found" && p0Item7FileError.path === "x" && p0Item7ExecError.code === "timeout",
+          p0EnvBomText === "hi" && p0EnvScan.length === 2 && p0EnvScan[0].text === "a" && p0EnvScan[0].terminated === true && p0EnvScan[1].text === "b" && p0EnvScan[1].terminated === false && p0Item7FileError.code === "not_found" && p0Item7FileError.path === "x" && p0Item7ExecError.code === "timeout" && !p0EnvWatch.ok && p0EnvWatch.error.code === "not_supported",
           p0FitOmitted.kind === "omitted" && p0FitOmitted.note.includes("image/gif") && p0FitFitted.kind === "fitted" && p0FitFitted.image.mimeType === "image/png" && p0FitFitted.image.data === "BAUG" && p0FitFitted.notes.length === 2 && p0FitUnchanged.kind === "unchanged" && p0FitChanged.kind === "fitted" && p0FitChanged.content.length === 2 && p0FitChanged.notes.length === 2 && p0FitExtension && p0FitExtension.name === "fit-images",
           p0CfRead && p0CfRead.v === 11 && p0CfDocRev === 1 && p0CfDoc && p0CfDoc.count === 4 && p0CfRunCount === 1 && p0CfRow && p0CfRow.name === "n2" && p0CfAll.length === 1 && p0CfTx === 2 && p0CfClosed === true,
-          p0AssertRejects === true && p0CommitStored === 5 && p0CommitRefused === true && p0ConfCases.length === 2 && p0EnvConfCases.length === 2 && p0RegCount === 2 && p0RegEnvCount === 2 && durableTesting.storageBenchmarkPrimaryRecordCount(durableTesting.TIMING_SCALE) > 0,
+          p0AssertRejects === true && p0CommitStored === 5 && p0CommitRefused === true && p0ConfCases.length === 3 && p0EnvConfCases.length === 3 && p0RegCount === 3 && p0RegEnvCount === 3 && durableTesting.storageBenchmarkPrimaryRecordCount(durableTesting.TIMING_SCALE) > 0,
           durableCodemode.CODEMODE_TOOL_NAME === "codemode" && durableCodemode.DEFAULT_CODEMODE_INLINE_BUDGET === 8192 && typeof durableCodemode.createCodemodeExtension === "function",
           !!durableTools.DEFAULT_IMAGE_LIMITS && durableTools.DEFAULT_IMAGE_LIMITS.maxBytes > 0 && typeof durableTools.createReadTool === "function",
-          codemodePkg.CODEMODE_TOOL_NAME === "codemode" && codemodePkg.comparableName("Foo-Bar") === "foo_bar" && codemodePkg.toCodemodeIdentifier("a b") === "a_b",
+          codemodePkg.CODEMODE_TOOL_NAME === "codemode" && codemodePkg.comparableName("Foo-Bar") === "foobar" && codemodePkg.toCodemodeIdentifier("a b") === "a_b",
           mcpPkg.mcpNamespace("srv") === "mcp__srv" && typeof mcpPkg.createMcpExtension === "function" && typeof mcpPkg.createMcpToolName("srv", "tool") === "string",
           p0ReloadOk,
           p0AcpOk,
@@ -1472,7 +1506,8 @@ export default function m3Extension(pi) {
           createdSdk.model && createdSdk.model.id,
           createdSession.getActiveToolNames().join(","),
           createdSession.messages.filter((m) => m.role === "assistant").map((m) => contentText(m.content)).join(";"),
-          reopened.getEntries().length, reopened.getSessionId() === diskSession.getSessionId(), reopenedMsgs,
+          reopenedEntriesBefore, reopened.getSessionId() === diskSession.getSessionId(), reopenedMsgs,
+          resumedOk, resumedEntries,
           mrResult && mrResult.stopReason,
           typeof createReadTool(".").execute === "function",
           createdSession.getSystemPrompt(),
@@ -1859,10 +1894,11 @@ export default function m3Extension(pi) {
       regReadable.push(Buffer.from("hé"));
       regReadable.push(null);
       const regExec = await pi.exec("printf", ["pi-exec-ok"]);
-      const regTheme = ctx.ui.setTheme("dark");
+      let regThemeError = "";
+      try { ctx.ui.setTheme("dark"); } catch (error) { regThemeError = String(error && error.message || error); }
       out.regression_apis = [
         regChunks.join(""), regExec.code, regExec.stdout,
-        typeof regTheme.success, ctx.ui.getAllThemes().length,
+        regThemeError.includes("Theme runtime is not supported"), ctx.ui.getAllThemes().length,
       ];
       return JSON.stringify(out);
     },
@@ -2041,7 +2077,7 @@ export default function m3Extension(pi) {
               "m3 crypto hkdf/webcrypto + createRequire.resolve + cjs builtin/import.meta/fs URL");
         const auto& reg = parsed.at("regression_apis").asArray();
         check(reg.size() == 5 && reg[0].asString() == "string:hé" && reg[1].asInt() == 0 &&
-                  reg[2].asString() == "pi-exec-ok" && reg[3].asString() == "boolean" &&
+                  reg[2].asString() == "pi-exec-ok" && reg[3].asBool() &&
                   reg[4].asInt() == 0,
               "extension API exec + ui.setTheme/getAllThemes + Readable.setEncoding");
         const auto& szr = parsed.at("stream_zlib_readline").asArray();
@@ -2079,7 +2115,7 @@ export default function m3Extension(pi) {
                   ah[2].asString() == "call:ctx_tool,result:ctx_tool" && ah[3].asBool(),
               "pi-agent-core AgentHarness/InMemorySessionRepo hooks");
         const auto& p0x = parsed.at("p0_extra").asArray();
-        bool p0ExtraAllTrue = p0x.size() == 90;
+        bool p0ExtraAllTrue = p0x.size() == 98;
         for (size_t i = 0; i < p0x.size(); ++i) {
           const auto& item = p0x[i];
           if (!item.isBool() || !item.asBool()) {
@@ -2108,7 +2144,7 @@ export default function m3Extension(pi) {
                   p0[37].asBool(),
               "P0 pi-coding-agent SDK: skills/compaction/trust/extensions");
         const auto& ssk = parsed.at("sdk_session").asArray();
-        check(ssk.size() == 16 &&
+        check(ssk.size() == 18 &&
                   ssk[0].asString() == "system,user,assistant" &&
                   ssk[1].asString() == "sdk_tool" && ssk[2].asString() == "has" &&
                   ssk[3].asString().find("session_start") != std::string::npos &&
@@ -2117,9 +2153,9 @@ export default function m3Extension(pi) {
                   ssk[4].asBool() && ssk[5].asString() == "sm" &&
                   ssk[6].asString() == "sdk_tool" && ssk[7].asString() == "created-reply" &&
                   ssk[8].asInt() == 1 && ssk[9].asBool() && ssk[10].asInt() == 1 &&
-                  ssk[11].asString() == "stop" && ssk[12].asBool() &&
-                  ssk[13].asString() == "sdk-sys" && ssk[14].asString() == "bridge-reply" &&
-                  ssk[15].asString() == "host-tool",
+                  ssk[11].asBool() && ssk[12].asInt() >= 2 && ssk[13].asString() == "stop" &&
+                  ssk[14].asBool() && ssk[15].asString() == "sdk-sys" &&
+                  ssk[16].asString() == "bridge-reply" && ssk[17].asString() == "host-tool",
               "pi-coding-agent AgentSession/createAgentSession/SessionManager/ModelRuntime host bridge");
         const auto& p2a = parsed.at("p2_agent").asArray();
         check(p2a.size() == 13 && p2a[0].asInt() == 2 && p2a[1].asInt() == 2 && p2a[2].asInt() == 2 &&

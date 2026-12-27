@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "keybindings.hpp"
 #include "pi_ext/pi_ext_host.hpp"
 #include "auth_cli.hpp"
 #include "file_args.hpp"
@@ -34,6 +35,7 @@
 #include "media_tools.hpp"
 #include "tui.hpp"
 #include "pi/ai/tool_schema.hpp"
+#include "pi/ai/schema_resolver.hpp"
 #include "mcp_cli.hpp"
 #include "pi/agent/agent.hpp"
 #include "pi/ai/image_generation.hpp"
@@ -381,6 +383,7 @@ class RpcServer {
  public:
   explicit RpcServer(detail::RuntimeConfig config, detail::CliOptions cliOptions = {})
       : config_(std::move(config)), cliOptions_(std::move(cliOptions)) {
+    schemaResolver_ = pi::ai::createHttpSchemaResolver();
     applyHttpSettings(config_);
     for (const auto& diagnostic : config_.packageDiagnostics) {
       std::cerr << "pi-cpp: packages: " << diagnostic << "\n";
@@ -417,6 +420,7 @@ class RpcServer {
     options.tools = std::move(built.tools);
     options.beforeToolCall = combinedBeforeToolHook();
     options.afterToolCall = combinedAfterToolHook();
+    options.externalSchemaResolver = schemaResolver_;
     options.messageEndHook = [this](const pi::agent::AgentMessage& message) {
       return runMessageEndHook(message);
     };
@@ -534,7 +538,7 @@ class RpcServer {
         Json validated;
         std::string validationError;
         if (!pi::ai::validateJsonSchema(*config_.outputSchema, parsed, &validated,
-                                        &validationError)) {
+                                        &validationError, nullptr, schemaResolver_)) {
           if (failure) *failure = validationError;
           return false;
         }
@@ -3319,7 +3323,9 @@ class RpcServer {
     } else if (type == "new_session") {
       handleNewSession(id, command);
     } else if (type == "cycle_model") {
-      handleCycleModel(id);
+      const bool backward = command.stringOr("direction") == "backward" ||
+                            command.boolOr("backward", false);
+      handleCycleModel(id, backward);
     } else if (type == "get_available_models") {
       handleGetAvailableModels(id);
     } else if (type == "set_thinking_level") {
@@ -5004,7 +5010,8 @@ class RpcServer {
         try {
           std::string validationError;
           if (!pi::ai::validateToolArguments(name, target->parameters(), requestArgs,
-                                             &validatedArgs, &validationError)) {
+                                             &validatedArgs, &validationError, nullptr,
+                                             schemaResolver_)) {
             result = pi::agent::ToolResult::error(validationError);
             isError = true;
             immediate = true;
@@ -5213,6 +5220,20 @@ class RpcServer {
     Json data = Json::object();
     data.set("showImages", config_.showImages);
     data.set("imageWidthCells", config_.imageWidthCells);
+    detail::KeybindingsManager keybindings(config_.keybindings);
+    Json keybindingDiagnostics = Json::array();
+    for (const auto& diagnostic : config_.keybindingDiagnostics) {
+      keybindingDiagnostics.push(diagnostic);
+    }
+    data.set("keybindings", config_.keybindings);
+    data.set("keybindingResolved", keybindings.resolvedBindings());
+    data.set("keybindingConflicts",
+             detail::keybindingConflictsToJson(keybindings.conflicts()));
+    data.set("keybindingDiagnostics", std::move(keybindingDiagnostics));
+    data.set("keybindingCount", static_cast<int64_t>(
+                                    config_.keybindings.isObject()
+                                        ? config_.keybindings.asObject().size()
+                                        : 0));
     emitSuccess(id, "get_ui_settings", &data);
   }
 
@@ -5459,6 +5480,12 @@ class RpcServer {
     data.set("keybindingCount", static_cast<int64_t>(config_.keybindings.isObject()
                                                             ? config_.keybindings.asObject().size()
                                                             : 0));
+    {
+      detail::KeybindingsManager keybindings(config_.keybindings);
+      data.set("keybindingResolved", keybindings.resolvedBindings());
+      data.set("keybindingConflicts",
+               detail::keybindingConflictsToJson(keybindings.conflicts()));
+    }
     {
       Json builtins = Json::object();
       for (const char* name : {"mcp", "llama.cpp", "codemode", "tool-search"}) {
@@ -6362,7 +6389,7 @@ class RpcServer {
     emitExtensionEvent("thinking_level_changed", payload);
   }
 
-  void handleCycleModel(const std::optional<Json>& id) {
+  void handleCycleModel(const std::optional<Json>& id, bool backward = false) {
     auto models = detail::availableModels(config_);
     if (models.size() <= 1) {
       emitSuccess(id, "cycle_model", nullptr);
@@ -6379,7 +6406,10 @@ class RpcServer {
         break;
       }
     }
-    size_t next = index == models.size() ? 0 : (index + 1) % models.size();
+    size_t next = index == models.size()
+                      ? 0
+                      : (backward ? (index + models.size() - 1) % models.size()
+                                  : (index + 1) % models.size());
     const pi::ai::Model* selected = models[next];
     std::string error;
     if (!setModelInternal(selected->provider, selected->id, &error)) {
@@ -8710,6 +8740,7 @@ class RpcServer {
   enum class RunPhase { Idle, Pending, Active };
 
   detail::RuntimeConfig config_;
+  pi::ai::ExternalSchemaResolver schemaResolver_;
   std::mutex sdkStreamsMutex_;
   std::map<int64_t, std::shared_ptr<HostSdkStreamState>> sdkStreams_;
   int64_t nextSdkStreamId_ = 1;
