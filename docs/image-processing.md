@@ -41,12 +41,12 @@
 
 - 成功：文本块 `Read image file <path> [<mime>]` + 可选提示行，后接图片附件块
 - 失败（无法转换或缩放）：仅文本块 `Read image file <path> [<mime>]` + 失败说明
-- `structuredContent`：成功时包含 `type/data/mimeType/note`；失败时包含
-  `type/mimeType/note/omitted=true`
+- `structuredContent`：与上游 `toReadOutput` 对齐；成功时包含 `type/data/mimeType/note`，失败时为文本说明字符串
+- 当前模型 `input` 不包含 `image` 且图片成功返回时，`details.imageUnsupportedByModel` 记录模型 id（模型能力由执行上下文传入）
 
 `ReadToolOptions` 可覆盖 `autoResizeImages` 与 `resizeOptions`（默认自动缩放开启）。
-`createReadTool(cwd, options)` 为扩展入口；运行期尚未按 model `inputLimits.images.resize`
-传入模型级覆盖，也尚未输出 `imageUnsupportedByModel` details。
+`createReadTool(cwd, options)` 为扩展入口；运行期按执行上下文传入的模型 `input` 输出 `imageUnsupportedByModel` details；
+模型级 `inputLimits.images.resize` 覆盖仍未透传。
 
 ## 测试
 

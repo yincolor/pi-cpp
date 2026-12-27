@@ -20,6 +20,7 @@
 using namespace pi::tools;
 using pi::agent::CancelToken;
 using pi::agent::Tool;
+using pi::agent::ToolExecutionContext;
 using pi::agent::ToolResult;
 using pi::ai::ContentBlock;
 using pi::ai::ContentType;
@@ -769,6 +770,101 @@ void testImageProcessing() {
   }
 }
 
+void testToolExecutionContext() {
+  TempDir base;
+  TempDir other;
+  writeRaw(other.path / "ctx.txt", "ctx content\n");
+  auto tools = createDefaultTools(base.path);
+  auto findTool = [&](const std::string& name) -> pi::agent::ToolPtr {
+    for (const auto& tool : tools) {
+      if (tool && tool->name() == name) return tool;
+    }
+    return nullptr;
+  };
+  auto readTool = findTool("read");
+  auto writeTool = findTool("write");
+  auto editTool = findTool("edit");
+  auto grepTool = findTool("grep");
+  auto findFsTool = findTool("find");
+  auto lsTool = findTool("ls");
+  auto bashTool = findTool("bash");
+  CHECK(readTool && writeTool && editTool && grepTool && findFsTool && lsTool && bashTool);
+  if (!(readTool && writeTool && editTool && grepTool && findFsTool && lsTool && bashTool)) {
+    return;
+  }
+
+  CancelToken token;
+  ToolExecutionContext context;
+  context.cwd = other.path;
+  auto readResult = readTool->execute("ctx-read", Json::parse(R"({"path":"ctx.txt"})"), token, {}, context);
+  CHECK_CONTAINS(textOf(readResult), "ctx content");
+
+  writeTool->execute("ctx-write",
+                    Json::parse(R"({"path":"written.txt","content":"written ctx"})"),
+                    token, {}, context);
+  CHECK(fs::exists(other.path / "written.txt"));
+  CHECK(!fs::exists(base.path / "written.txt"));
+
+  editTool->execute("ctx-edit",
+                    Json::parse(R"({"path":"ctx.txt","edits":[{"oldText":"ctx content","newText":"edited ctx"}]})"),
+                    token, {}, context);
+  CHECK_CONTAINS(readRaw(other.path / "ctx.txt"), "edited ctx\n");
+
+  auto grepResult = grepTool->execute(
+      "ctx-grep", Json::parse(R"({"pattern":"edited","path":"."})"), token, {}, context);
+  CHECK_CONTAINS(textOf(grepResult), "ctx.txt");
+  auto findResult = findFsTool->execute(
+      "ctx-find", Json::parse(R"({"pattern":"*.txt","path":"."})"), token, {}, context);
+  CHECK_CONTAINS(textOf(findResult), "ctx.txt");
+  auto lsResult = lsTool->execute(
+      "ctx-ls", Json::parse(R"({"path":"."})"), token, {}, context);
+  CHECK_CONTAINS(textOf(lsResult), "ctx.txt");
+  auto bashResult = bashTool->execute(
+      "ctx-bash", Json::parse(R"({"command":"pwd"})"), token, {}, context);
+  CHECK_CONTAINS(textOf(bashResult), other.path.string());
+
+  // Image/capability context for read.
+  const std::string tinyPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACAQMAAABIeJ9nAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAGUExURf8AAP///0EdNBEAAAABYktHRAH/Ai3eAAAAB3RJTUUH6gEOADM5Ddoh/wAAAAxJREFUCNdjYGBgAAAABAABJzQnCgAAACV0RVh0ZGF0ZTpjcmVhdGUAMjAyNi0wMS0xNFQwMDo1MTo1NyswMDowMOnKzHgAAAAldEVYdGRhdGU6bW9kaWZ5ADIwMjYtMDEtMTRUMDA6NTE6NTcrMDA6MDCYl3TEAAAAKHRFWHRkYXRlOnRpbWVzdGFtcAAyMDI2LTAxLTE0VDAwOjUxOjU3KzAwOjAwz4JVGwAAAABJRU5ErkJggg==";
+  std::string png;
+  CHECK(pi::ai::imageBase64Decode(tinyPngBase64, &png));
+  writeRaw(other.path / "pic.png", png);
+  pi::ai::Model textOnly;
+  textOnly.id = "text-only-model";
+  textOnly.input = {"text"};
+  context.model = &textOnly;
+  auto imageResult = readTool->execute(
+      "ctx-image", Json::parse(R"({"path":"pic.png"})"), token, {}, context);
+  CHECK_EQ(imageResult.content.size(), static_cast<size_t>(2));
+  const Json* unsupported =
+      imageResult.details.isObject() ? imageResult.details.find("imageUnsupportedByModel") : nullptr;
+  CHECK(unsupported && unsupported->isString() &&
+        unsupported->asString() == "text-only-model");
+  CHECK(imageResult.structuredContent.has_value() &&
+        imageResult.structuredContent->isObject() &&
+        imageResult.structuredContent->stringOr("type") == "image");
+  pi::ai::Model vision;
+  vision.id = "vision-model";
+  vision.input = {"text", "image"};
+  context.model = &vision;
+  auto visionResult = readTool->execute(
+      "ctx-vision", Json::parse(R"({"path":"pic.png"})"), token, {}, context);
+  CHECK(!visionResult.details.isObject() ||
+        visionResult.details.find("imageUnsupportedByModel") == nullptr);
+
+  // Failed image read returns the note as structuredContent string.
+  writeRaw(other.path / "broken.png", "not an image");
+  auto brokenResult = readTool->execute(
+      "ctx-broken", Json::parse(R"({"path":"broken.png"})"), token, {}, context);
+  CHECK_EQ(brokenResult.content.size(), static_cast<size_t>(1));
+  CHECK(brokenResult.structuredContent.has_value() &&
+        brokenResult.structuredContent->isString());
+  CHECK_CONTAINS(brokenResult.structuredContent.has_value()
+                     ? brokenResult.structuredContent->asString()
+                     : std::string(),
+                 "Read image file broken.png");
+}
+
 void testDefaultTools() {
   TempDir temp;
   auto tools = createDefaultTools(temp.path);
@@ -794,6 +890,7 @@ int main() {
   testGrepFindLs();
   testNativeSearchBackends();
   testImageProcessing();
+  testToolExecutionContext();
   testDefaultTools();
   if (failures == 0) {
     std::cout << "tools tests passed\n";

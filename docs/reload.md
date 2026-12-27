@@ -68,7 +68,8 @@ skills、prompt templates、extensions 与 MCP servers，并刷新当前模型/p
 
 ## 已知限制
 
-- 不重载 keybindings、themes、packages（尚无该子系统/明确不做 themes）。
+- `reload` 现在重新读取 packages、builtin 扩展开关、themes 路径/排除与 keybindings.json（含诊断），并应用于后续工具/资源；TUI 主题与键位运行时子系统仍缺（明确不做 themes 渲染）。
+- 内建工具执行 cwd 跟随当前会话/上下文 cwd；切换会话后无需重启进程。
 - 不重新执行 CLI session 参数解析；会话、cwd、sessionId 保持不变。
 - `transport`/`websocketConnectTimeoutMs` 会重新读取并应用到后续请求（Codex Responses 支持 WebSocket；
   其他协议仍走 SSE）。

@@ -20,6 +20,7 @@ struct ValidationError {
 };
 
 thread_local const std::unordered_map<std::string, Json>* gExternalSchemas = nullptr;
+thread_local std::vector<const Json*> gDynamicScope;
 
 struct ResolvedRef {
   const Json* schema = nullptr;
@@ -153,9 +154,42 @@ const Json* resolveLocalRef(const Json& root, const std::string& ref) {
   return current;
 }
 
+const Json* findAnchorIn(const Json& node, const std::string& name, bool dynamicOnly) {
+  if (node.isObject()) {
+    if (const Json* anchor = node.find("$dynamicAnchor");
+        anchor && anchor->isString() && anchor->asString() == name) {
+      return &node;
+    }
+    if (!dynamicOnly) {
+      if (const Json* anchor = node.find("$anchor");
+          anchor && anchor->isString() && anchor->asString() == name) {
+        return &node;
+      }
+    }
+    for (const auto& kv : node.asObject()) {
+      if (kv.first == "const" || kv.first == "enum" || kv.first == "default" ||
+          kv.first == "examples") {
+        continue;
+      }
+      if (const Json* found = findAnchorIn(kv.second, name, dynamicOnly)) return found;
+    }
+  } else if (node.isArray()) {
+    for (const auto& item : node.asArray()) {
+      if (const Json* found = findAnchorIn(item, name, dynamicOnly)) return found;
+    }
+  }
+  return nullptr;
+}
+
+const Json* resolveFragment(const Json& root, const std::string& fragment) {
+  if (fragment.empty()) return &root;
+  if (fragment[0] == '/') return resolveLocalRef(root, "#" + fragment);
+  return findAnchorIn(root, fragment, false);
+}
+
 ResolvedRef resolveRef(const Json& root, const std::string& ref) {
   if (ref.rfind("#", 0) == 0) {
-    return {resolveLocalRef(root, ref), &root};
+    return {resolveFragment(root, ref.substr(1)), &root};
   }
   if (!gExternalSchemas) return {};
   const size_t hash = ref.find('#');
@@ -168,12 +202,44 @@ ResolvedRef resolveRef(const Json& root, const std::string& ref) {
     return {&it->second, &it->second};
   }
   if (fragment.empty()) return {&it->second, &it->second};
-  const std::string local = "#" + fragment;
-  return {resolveLocalRef(it->second, local), &it->second};
+  return {resolveFragment(it->second, fragment), &it->second};
 }
 
+ResolvedRef resolveDynamicRef(const Json& root, const std::string& ref) {
+  ResolvedRef base = resolveRef(root, ref);
+  if (!base.schema) return base;
+  const size_t hash = ref.find('#');
+  if (hash == std::string::npos) return base;
+  const std::string fragment = ref.substr(hash + 1);
+  if (fragment.empty() || fragment[0] == '/') return base;
+  if (!base.schema->isObject()) return base;
+  const Json* anchor = base.schema->find("$dynamicAnchor");
+  if (!anchor || !anchor->isString() || anchor->asString() != fragment) return base;
+  for (const Json* scopeRoot : gDynamicScope) {
+    if (!scopeRoot) continue;
+    if (const Json* candidate = findAnchorIn(*scopeRoot, fragment, true)) {
+      return {candidate, scopeRoot};
+    }
+  }
+  return base;
+}
+
+struct DynamicScopeGuard {
+  bool pushed = false;
+  explicit DynamicScopeGuard(const Json* root) {
+    if (root && (gDynamicScope.empty() || gDynamicScope.back() != root)) {
+      gDynamicScope.push_back(root);
+      pushed = true;
+    }
+  }
+  ~DynamicScopeGuard() {
+    if (pushed) gDynamicScope.pop_back();
+  }
+};
+
 bool validateInternal(const Json& schema, const Json& value, const Json& root, Json* out,
-                      std::vector<ValidationError>* errors, size_t depth);
+                      std::vector<ValidationError>* errors, size_t depth,
+                      const EvalInfo* inheritedEval = nullptr);
 
 void collectEvaluated(const Json& schema, const Json& value, const Json& root, EvalInfo* info) {
   if (!schema.isObject()) {
@@ -183,9 +249,18 @@ void collectEvaluated(const Json& schema, const Json& value, const Json& root, E
     }
     return;
   }
-  if (const Json* ref = schema.find("$ref"); ref && ref->isString()) {
-    ResolvedRef resolved = resolveRef(root, ref->asString());
-    if (resolved.schema) collectEvaluated(*resolved.schema, value, *resolved.root, info);
+  for (const char* refKey : {"$ref", "$dynamicRef"}) {
+    const Json* ref = schema.find(refKey);
+    if (ref && ref->isString()) {
+      ResolvedRef resolved = std::string(refKey) == "$dynamicRef"
+                                 ? resolveDynamicRef(root, ref->asString())
+                                 : resolveRef(root, ref->asString());
+      if (resolved.schema) {
+        DynamicScopeGuard scopeGuard(resolved.root);
+        collectEvaluated(*resolved.schema, value, *resolved.root, info);
+      }
+      break;
+    }
   }
   if (const Json* allOf = schema.find("allOf"); allOf && allOf->isArray()) {
     for (const auto& branch : allOf->asArray()) collectEvaluated(branch, value, root, info);
@@ -428,7 +503,8 @@ bool validateStringFormat(const std::string& format, const std::string& value) {
 }
 
 bool validateInternal(const Json& schema, const Json& value, const Json& root, Json* out,
-                      std::vector<ValidationError>* errors, size_t depth) {
+                      std::vector<ValidationError>* errors, size_t depth,
+                      const EvalInfo* inheritedEval) {
   if (depth > 64) {
     errors->push_back({{}, "Schema nesting too deep"});
     return false;
@@ -446,25 +522,46 @@ bool validateInternal(const Json& schema, const Json& value, const Json& root, J
     return true;
   }
 
-  if (const Json* ref = schema.find("$ref"); ref && ref->isString()) {
-    ResolvedRef resolvedRef = resolveRef(root, ref->asString());
+  const Json* ref = nullptr;
+  bool isDynamicRef = false;
+  if (const Json* plainRef = schema.find("$ref"); plainRef && plainRef->isString()) {
+    ref = plainRef;
+  } else if (const Json* dynamicRef = schema.find("$dynamicRef");
+             dynamicRef && dynamicRef->isString()) {
+    ref = dynamicRef;
+    isDynamicRef = true;
+  }
+  if (ref) {
+    ResolvedRef resolvedRef = isDynamicRef ? resolveDynamicRef(root, ref->asString())
+                                           : resolveRef(root, ref->asString());
     if (!resolvedRef.schema) {
       errors->push_back({{}, "Unresolved reference " + ref->asString()});
       return false;
     }
+    DynamicScopeGuard scopeGuard(resolvedRef.root);
     const size_t before = errors->size();
     Json resolved;
     bool ok = validateInternal(*resolvedRef.schema, value, *resolvedRef.root, &resolved, errors,
                                depth + 1);
     if (!ok) return false;
-    // Validate any sibling keywords besides $ref against the resolved value.
+    // Validate any sibling keywords besides $ref/$dynamicRef against the resolved value.
     if (schema.asObject().size() > 1) {
       Json stripped = Json::object();
+      bool needsRefEval = false;
       for (const auto& kv : schema.asObject()) {
-        if (kv.first != "$ref") stripped.set(kv.first, kv.second);
+        if (kv.first == "$ref" || kv.first == "$dynamicRef") continue;
+        if (kv.first == "unevaluatedProperties" || kv.first == "unevaluatedItems") {
+          needsRefEval = true;
+        }
+        stripped.set(kv.first, kv.second);
+      }
+      EvalInfo refEval;
+      if (needsRefEval) {
+        collectEvaluated(*resolvedRef.schema, resolved, *resolvedRef.root, &refEval);
       }
       Json siblingOut;
-      if (!validateInternal(stripped, resolved, root, &siblingOut, errors, depth + 1)) {
+      if (!validateInternal(stripped, resolved, root, &siblingOut, errors, depth + 1,
+                            needsRefEval ? &refEval : nullptr)) {
         return false;
       }
       resolved = std::move(siblingOut);
@@ -1071,6 +1168,10 @@ bool validateInternal(const Json& schema, const Json& value, const Json& root, J
     if (const Json* unevaluated = schema.find("unevaluatedProperties")) {
       EvalInfo info;
       collectEvaluated(schema, current, root, &info);
+      if (inheritedEval) {
+        info.props.insert(inheritedEval->props.begin(), inheritedEval->props.end());
+        info.allProps = info.allProps || inheritedEval->allProps;
+      }
       if (current.isObject()) {
         Json updated = current;
         for (const auto& kv : current.asObject()) {
@@ -1106,6 +1207,10 @@ bool validateInternal(const Json& schema, const Json& value, const Json& root, J
     if (const Json* unevaluated = schema.find("unevaluatedItems")) {
       EvalInfo info;
       collectEvaluated(schema, current, root, &info);
+      if (inheritedEval) {
+        info.items.insert(inheritedEval->items.begin(), inheritedEval->items.end());
+        info.allItems = info.allItems || inheritedEval->allItems;
+      }
       if (!info.allItems) {
         Json updated = Json::array();
         const auto& arr = current.asArray();
@@ -1197,6 +1302,13 @@ bool validateJsonSchema(const Json& schema, const Json& value, Json* validated,
     const std::unordered_map<std::string, Json>* previous;
     ~RestoreExternal() { gExternalSchemas = previous; }
   } restore{previousExternal};
+  std::vector<const Json*> previousScope = gDynamicScope;
+  struct RestoreScope {
+    std::vector<const Json*> previous;
+    ~RestoreScope() { gDynamicScope = std::move(previous); }
+  } restoreScope{std::move(previousScope)};
+  gDynamicScope.clear();
+  gDynamicScope.push_back(&schema);
   std::vector<ValidationError> errors;
   Json result;
   if (!validateInternal(schema, value, schema, &result, &errors, 0)) {
@@ -1227,6 +1339,13 @@ bool validateToolArguments(const std::string& toolName, const Json& schema, cons
     const std::unordered_map<std::string, Json>* previous;
     ~RestoreExternal() { gExternalSchemas = previous; }
   } restore{previousExternal};
+  std::vector<const Json*> previousScope = gDynamicScope;
+  struct RestoreScope {
+    std::vector<const Json*> previous;
+    ~RestoreScope() { gDynamicScope = std::move(previous); }
+  } restoreScope{std::move(previousScope)};
+  gDynamicScope.clear();
+  gDynamicScope.push_back(&schema);
   std::vector<ValidationError> errors;
   Json result;
   if (!validateInternal(schema, arguments, schema, &result, &errors, 0)) {

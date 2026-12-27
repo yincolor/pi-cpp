@@ -1591,6 +1591,7 @@ class URL {
           name: String(name),
           args: args === undefined ? {} : args,
           options: options === undefined ? null : options,
+          cwd: typeof cwd === "string" ? cwd : undefined,
         });
       },
       ui: {
@@ -2046,6 +2047,7 @@ class URL {
         args: args === undefined ? {} : args,
         toolCallId: toolCallId,
         options: options === undefined ? null : options,
+        cwd: toolCtx.cwd,
       });
     };
     const onUpdate = (partial) => {
@@ -5792,8 +5794,9 @@ function hostToolMeta(name) {
   for (const tool of tools) if (tool && tool.name === String(name)) return tool;
   return null;
 }
-function hostToolDefinition(name) {
+function hostToolDefinition(name, cwd) {
   const toolName = String(name);
+  const configuredCwd = typeof cwd === "string" ? cwd : "";
   const meta = hostToolMeta(toolName);
   return {
     name: toolName,
@@ -5805,6 +5808,7 @@ function hostToolDefinition(name) {
         name: toolName, args: params === undefined ? {} : params,
         toolCallId: toolCallId === undefined ? "" : String(toolCallId),
       };
+      if (configuredCwd) payload.cwd = configuredCwd;
       const result = await (typeof piHost.callAsync === "function"
         ? piHost.callAsync("ext.sync", "tools.execute", payload)
         : Promise.resolve(piHost.call("ext.sync", "tools.execute", payload))) || {};
@@ -5820,14 +5824,14 @@ function hostToolDefinition(name) {
     },
   };
 }
-export function createReadToolDefinition(cwd, options) { return hostToolDefinition("read"); }
-export function createBashToolDefinition(cwd, options) { return hostToolDefinition("bash"); }
-export function createEditToolDefinition(cwd, options) { return hostToolDefinition("edit"); }
-export function createWriteToolDefinition(cwd, options) { return hostToolDefinition("write"); }
-export function createFindToolDefinition(cwd, options) { return hostToolDefinition("find"); }
-export function createGrepToolDefinition(cwd, options) { return hostToolDefinition("grep"); }
-export function createLsToolDefinition(cwd, options) { return hostToolDefinition("ls"); }
-export function createPowerShellToolDefinition(cwd, options) { return hostToolDefinition("powershell"); }
+export function createReadToolDefinition(cwd, options) { return hostToolDefinition("read", cwd); }
+export function createBashToolDefinition(cwd, options) { return hostToolDefinition("bash", cwd); }
+export function createEditToolDefinition(cwd, options) { return hostToolDefinition("edit", cwd); }
+export function createWriteToolDefinition(cwd, options) { return hostToolDefinition("write", cwd); }
+export function createFindToolDefinition(cwd, options) { return hostToolDefinition("find", cwd); }
+export function createGrepToolDefinition(cwd, options) { return hostToolDefinition("grep", cwd); }
+export function createLsToolDefinition(cwd, options) { return hostToolDefinition("ls", cwd); }
+export function createPowerShellToolDefinition(cwd, options) { return hostToolDefinition("powershell", cwd); }
 export function createReadTool(cwd, options) { return createReadToolDefinition(cwd, options); }
 export function createBashTool(cwd, options) { return createBashToolDefinition(cwd, options); }
 export function createEditTool(cwd, options) { return createEditToolDefinition(cwd, options); }
@@ -19296,6 +19300,345 @@ export const toUnicode = punycode.toUnicode;
 export default punycode;
 )PIJS";
 
+const char* kPiAiModels = R"PIJS(export const AI_TELEMETRY_SCHEMA = "ai-telemetry/v1";
+export class ModelsError extends Error { constructor(message, code, cause) { super(String(message)); this.name = "ModelsError"; if (code !== undefined) this.code = code; if (cause !== undefined) this.cause = cause; } }
+export function getModelType(model) { if (!model || typeof model !== "object") return "chat"; if (model.type) return model.type; return model.output ? "image" : "chat"; }
+export function isModelType(model, type) { return getModelType(model) === type; }
+export function mergeHeaders(...sources) { const out = {}; for (const src of sources) { if (!src) continue; const entries = typeof src.entries === "function" ? Array.from(src.entries()) : Object.entries(src); for (const [k, v] of entries) { if (v === undefined || v === null) continue; out[String(k).toLowerCase()] = String(v); } } return out; }
+export function modelsAreEqual(a, b) { if (a === b) return true; if (!a || !b) return false; return a.id === b.id && a.provider === b.provider; }
+export function hasApi(model, api) { return !!model && model.api === api; }
+export function calculateCost(model, usage) { const u = usage || {}; const price = (model && model.cost) || {}; const input = Number(u.input) || 0, output = Number(u.output) || 0, cacheRead = Number(u.cacheRead) || 0, cacheWrite = Number(u.cacheWrite) || 0; const cost = { input: (Number(price.input) || 0) * input / 1e6, output: (Number(price.output) || 0) * output / 1e6, cacheRead: (Number(price.cacheRead) || 0) * cacheRead / 1e6, cacheWrite: (Number(price.cacheWrite) || 0) * cacheWrite / 1e6, total: 0 }; cost.total = cost.input + cost.output + cost.cacheRead + cost.cacheWrite; return cost; }
+export function getSupportedThinkingLevels() { return ["off", "minimal", "low", "medium", "high", "xhigh"]; }
+export function clampThinkingLevel(model, level) { return getSupportedThinkingLevels().includes(level) ? level : "medium"; }
+export function createProvider(input) { return Object.assign({}, input || {}); }
+export function createModels(options) { const providers = new Map(); const models = []; const api = { providers, models, getProviders() { return Array.from(providers.values()); }, getProvider(id) { return providers.get(id) || providers.get(String(id).split(":")[0]); }, getModels() { return models.slice(); }, getModel(provider, id) { return models.find((m) => m.provider === provider && m.id === id); }, registerProvider(p) { providers.set(p.id, p); }, registerModel(m) { models.push(m); }, stream() { throw new Error("Model runtime is not attached to this registry"); }, streamSimple() { throw new Error("Model runtime is not attached to this registry"); }, complete() { throw new Error("Model runtime is not attached to this registry"); }, completeSimple() { throw new Error("Model runtime is not attached to this registry"); } }; if (options && options.providers) for (const p of options.providers) api.registerProvider(p); if (options && options.models) for (const m of options.models) api.registerModel(m); return api; }
+export default { AI_TELEMETRY_SCHEMA, ModelsError, getModelType, isModelType, mergeHeaders, modelsAreEqual, hasApi, calculateCost, getSupportedThinkingLevels, clampThinkingLevel, createProvider, createModels };
+)PIJS";
+
+const char* kPiAiUtilsAbortSignals = R"PIJS(export function combineAbortSignals(signals) { const list = (signals || []).filter(Boolean); if (!list.length) return new AbortController().signal; const controller = new AbortController(); for (const signal of list) { if (signal.aborted) { controller.abort(signal.reason); break; } signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true }); } return controller.signal; }
+export default combineAbortSignals;
+)PIJS";
+
+const char* kPiAiUtilsAbort = R"PIJS(import { combineAbortSignals } from "@earendil-works/pi-ai/utils/abort-signals";
+export function operationSignal(signal) { return signal || new AbortController().signal; }
+export function raceWithAbortSignal(operation, signal) { if (!signal) return operation; return new Promise((resolve, reject) => { if (signal.aborted) { reject(signal.reason || new Error("Aborted")); return; } const onAbort = () => reject(signal.reason || new Error("Aborted")); signal.addEventListener("abort", onAbort, { once: true }); operation.then((value) => { signal.removeEventListener("abort", onAbort); resolve(value); }, (error) => { signal.removeEventListener("abort", onAbort); reject(error); }); }); }
+export { combineAbortSignals };
+export default { operationSignal, raceWithAbortSignal, combineAbortSignals };
+)PIJS";
+
+const char* kPiAiUtilsDiagnostics = R"PIJS(export function formatThrownValue(value) { if (value instanceof Error) return value.message || String(value); if (typeof value === "string") return value; try { return JSON.stringify(value); } catch { return String(value); } }
+export function extractDiagnosticError(error) { return { message: formatThrownValue(error), name: error && error.name ? String(error.name) : undefined, code: error && error.code !== undefined ? error.code : undefined }; }
+export function createAssistantMessageDiagnostic(error, extra) { return Object.assign({ type: "error", message: formatThrownValue(error), timestamp: Date.now() }, extra || {}); }
+export function appendAssistantMessageDiagnostic(message, diagnostic) { if (!message || typeof message !== "object") return message; if (!Array.isArray(message.diagnostics)) message.diagnostics = []; message.diagnostics.push(diagnostic); return message; }
+export default { formatThrownValue, extractDiagnosticError, createAssistantMessageDiagnostic, appendAssistantMessageDiagnostic };
+)PIJS";
+
+const char* kPiAiUtilsErrorBody = R"PIJS(export const MAX_PROVIDER_ERROR_BODY_CHARS = 4000;
+export function safeJsonStringify(value) { try { return JSON.stringify(value); } catch { return String(value); } }
+export function truncateErrorText(text, maxChars) { const s = String(text || ""); return s.length <= maxChars ? s : s.slice(0, maxChars); }
+export function normalizeProviderError(error) { const status = error && (error.status || error.statusCode); const message = error && error.message ? String(error.message) : String(error); return { status, message, body: error && error.body !== undefined ? safeJsonStringify(error.body) : undefined }; }
+export function withCauseDetail(error) { const err = error instanceof Error ? error : new Error(String(error)); return err.cause ? err.message + ": " + formatThrownValue(err.cause) : err.message; }
+export function formatProviderError(norm, prefix) { const head = prefix ? prefix + ": " : ""; const status = norm && norm.status ? " (" + norm.status + ")" : ""; const body = norm && norm.body ? "\n" + truncateErrorText(norm.body, MAX_PROVIDER_ERROR_BODY_CHARS) : ""; return head + String(norm && norm.message || "Provider error") + status + body; }
+function formatThrownValue(value) { return value instanceof Error ? value.message : String(value); }
+export default { MAX_PROVIDER_ERROR_BODY_CHARS, safeJsonStringify, truncateErrorText, normalizeProviderError, withCauseDetail, formatProviderError };
+)PIJS";
+
+const char* kPiAiUtilsEstimate = R"PIJS(export function calculateContextTokens(usage) { const u = usage || {}; return Number(u.totalTokens) || ((Number(u.input) || 0) + (Number(u.output) || 0) + (Number(u.cacheRead) || 0) + (Number(u.cacheWrite) || 0)); }
+export function estimateTextTokens(text) { return Math.ceil(String(text || "").length / 4); }
+export function estimateTextAndImageContentTokens(content) { if (typeof content === "string") return estimateTextTokens(content); if (!Array.isArray(content)) return 0; let total = 0; for (const part of content) { if (part && part.type === "text") total += estimateTextTokens(part.text || ""); else total += 1000; } return total; }
+export function estimateMessageTokens(message) { if (!message) return 0; return estimateTextAndImageContentTokens(message.content) + estimateTextTokens(JSON.stringify(message.toolCalls || message.toolCalls || [])); }
+export function estimateContextTokens(context) { const messages = Array.isArray(context) ? context : (context && context.messages) || []; let total = 0; for (const message of messages) total += estimateMessageTokens(message); return { tokens: total, messageTokens: messages.map(estimateMessageTokens), systemTokens: context && context.systemPrompt ? estimateTextTokens(context.systemPrompt) : 0 }; }
+export default { calculateContextTokens, estimateTextTokens, estimateTextAndImageContentTokens, estimateMessageTokens, estimateContextTokens };
+)PIJS";
+
+const char* kPiAiUtilsEventStream = R"PIJS(export class EventStream {
+  constructor() { this._queue = []; this._waiters = []; this._done = false; this._result = undefined; }
+  push(event) { if (this._done) return; if (this._waiters.length) this._waiters.shift()({ value: event, done: false }); else this._queue.push(event); }
+  end(result) { this._result = result; this._done = true; while (this._waiters.length) this._waiters.shift()({ value: undefined, done: true }); }
+  [Symbol.asyncIterator]() { return { next: () => { if (this._queue.length) return Promise.resolve({ value: this._queue.shift(), done: false }); if (this._done) return Promise.resolve({ value: undefined, done: true }); return new Promise((resolve) => this._waiters.push(resolve)); } }; }
+  result() { return this._result; }
+}
+export class AssistantMessageEventStream extends EventStream {}
+export function createAssistantMessageEventStream() { return new AssistantMessageEventStream(); }
+export default { EventStream, AssistantMessageEventStream, createAssistantMessageEventStream };
+)PIJS";
+
+const char* kPiAiUtilsHash = R"PIJS(export function shortHash(str) { let hash = 2166136261 >>> 0; const s = String(str || ""); for (let i = 0; i < s.length; i++) { hash ^= s.charCodeAt(i); hash = Math.imul(hash, 16777619) >>> 0; } return hash.toString(16).padStart(8, "0"); }
+export default shortHash;
+)PIJS";
+
+const char* kPiAiUtilsHeaders = R"PIJS(export function headersToRecord(headers) { const out = {}; if (!headers) return out; const entries = typeof headers.entries === "function" ? headers.entries() : Object.entries(headers); for (const [k, v] of entries) { if (v !== undefined && v !== null) out[String(k).toLowerCase()] = String(v); } return out; }
+export function providerHeadersToRecord(headers) { return headersToRecord(headers); }
+export default { headersToRecord, providerHeadersToRecord };
+)PIJS";
+
+const char* kPiAiUtilsIdentity = R"PIJS(export { PI_ATTRIBUTION, mergeClientIdentity, getClientVersion, formatUserAgent, getAttributionHeaders, getOpenCodeSessionHeaders, getIdentityHeaders, withClientIdentity } from "@earendil-works/pi-ai";
+)PIJS";
+
+const char* kPiAiUtilsJsonParse = R"PIJS(export function repairJson(json) { let s = String(json || "").trim(); if (!s) return "{}"; s = s.replace(/,([}\s\]])/g, "$1"); let open = 0; for (const ch of s) { if (ch === "{" || ch === "[") open++; else if (ch === "}" || ch === "]") open--; } while (open-- > 0) s += s.trimStart().startsWith("[") ? "]" : "}"; return s; }
+export function parseJsonWithRepair(json) { const raw = String(json || ""); try { return JSON.parse(raw); } catch { return JSON.parse(repairJson(raw)); } }
+export function parseToolCallArguments(json) { if (!json || !String(json).trim()) return { arguments: {} }; try { return { arguments: parseJsonWithRepair(json) }; } catch (error) { return { arguments: {}, argumentsError: error && error.message ? error.message : String(error) }; } }
+export function parseStreamingJson(partialJson) { if (!partialJson || !String(partialJson).trim()) return {}; try { return parseJsonWithRepair(partialJson); } catch { return {}; } }
+export default { repairJson, parseJsonWithRepair, parseToolCallArguments, parseStreamingJson };
+)PIJS";
+
+const char* kPiAiUtilsModelOperations = R"PIJS(export function getModelType(model) { if (!model || typeof model !== "object") return "chat"; if (model.type) return model.type; return model.output ? "image" : "chat"; }
+export function isModelType(model, type) { return getModelType(model) === type; }
+export function assertChatModel(model) { if (!isModelType(model, "chat")) throw new Error("Expected chat model, got " + getModelType(model)); return model; }
+export function assertImageModel(model) { if (!isModelType(model, "image")) throw new Error("Expected image model, got " + getModelType(model)); return model; }
+export function assertClassifierModel(model) { if (!isModelType(model, "classifier")) throw new Error("Expected classifier model, got " + getModelType(model)); return model; }
+export function assertClassifierInputSupported(model, input) { return model; }
+export function imageErrorResult(model, error, aborted) { return { content: [], stopReason: aborted ? "aborted" : "error", errorMessage: error && error.message ? error.message : String(error) }; }
+export function classifierErrorResult(model, error, aborted) { return { label: undefined, error: error && error.message ? error.message : String(error), aborted: !!aborted }; }
+export default { getModelType, isModelType, assertChatModel, assertImageModel, assertClassifierModel, assertClassifierInputSupported, imageErrorResult, classifierErrorResult };
+)PIJS";
+
+const char* kPiAiUtilsModelsError = R"PIJS(export { ModelsError } from "@earendil-works/pi-ai/models";
+)PIJS";
+
+const char* kPiAiUtilsNodeHttpProxy = R"PIJS(export const UNSUPPORTED_PROXY_PROTOCOL_MESSAGE = "Unsupported proxy protocol; expected http or https";
+export function resolveHttpProxyUrlForTarget(targetUrl, env) { const source = env || (typeof process !== "undefined" ? process.env : {}) || {}; const raw = source.HTTPS_PROXY || source.https_proxy || source.HTTP_PROXY || source.http_proxy || source.ALL_PROXY || source.all_proxy; if (!raw) return undefined; try { const url = new URL(String(raw)); if (url.protocol !== "http:" && url.protocol !== "https:") return undefined; return url; } catch { return undefined; } }
+export default { UNSUPPORTED_PROXY_PROTOCOL_MESSAGE, resolveHttpProxyUrlForTarget };
+)PIJS";
+
+const char* kPiAiUtilsOAuthPage = R"PIJS(export const OAUTH_PAGE_STYLE = "body{font-family:sans-serif;margin:2rem;color:#222}";
+function esc(value) { return String(value || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+export function oauthPageHtml(options) { const o = options || {}; return "<!doctype html><html><head><meta charset=\"utf-8\"><style>" + OAUTH_PAGE_STYLE + "</style></head><body><h1>" + esc(o.title || "Authentication") + "</h1>" + (o.body || esc(o.message || "")) + "</body></html>"; }
+export function oauthSuccessHtml(message) { return oauthPageHtml({ title: "Authentication complete", body: "<p>" + esc(message || "You may close this window.") + "</p>" }); }
+export function oauthErrorHtml(message, details) { return oauthPageHtml({ title: "Authentication failed", body: "<p>" + esc(message || "Authentication failed") + "</p>" + (details ? "<pre>" + esc(details) + "</pre>" : "") }); }
+export default { OAUTH_PAGE_STYLE, oauthPageHtml, oauthSuccessHtml, oauthErrorHtml };
+)PIJS";
+
+const char* kPiAiUtilsOpenRouterCost = R"PIJS(export function isOpenRouterModel(model) { return !!model && (model.provider === "openrouter" || String(model.baseUrl || "").includes("openrouter.ai")); }
+export function applyOpenRouterReportedCost(usage, reported) { if (!usage || !reported) return; const u = usage; const r = reported; const cost = u.cost || (u.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }); if (r.total_cost !== undefined) cost.total = Number(r.total_cost) || cost.total; if (r.input_cost !== undefined) cost.input = Number(r.input_cost) || cost.input; if (r.output_cost !== undefined) cost.output = Number(r.output_cost) || cost.output; }
+export default { isOpenRouterModel, applyOpenRouterReportedCost };
+)PIJS";
+
+const char* kPiAiUtilsOpenRouterFinishReason = R"PIJS(export function readOpenRouterNativeFinishReason(choice) { if (!choice || typeof choice !== "object") return undefined; const native = choice.native_finish_reason || choice.nativeFinishReason; if (!native) return undefined; return typeof native === "string" ? native : (native.reason || native.type); }
+export function applyOpenRouterNativeFinishReason(message, nativeReason) { if (message && nativeReason) message.nativeFinishReason = nativeReason; return message; }
+export function flagOpenRouterEmptyStop(message, nativeReason) { if (message && message.stopReason === "stop" && nativeReason) message.emptyStop = true; return message; }
+export default { readOpenRouterNativeFinishReason, applyOpenRouterNativeFinishReason, flagOpenRouterEmptyStop };
+)PIJS";
+
+const char* kPiAiUtilsOverflow = R"PIJS(export { isContextOverflow } from "@earendil-works/pi-ai";
+export function isRecoverableLength(message, desiredMaxOutput) { return !!message && (message.stopReason === "length" || message.stopReason === "max_tokens") && Number(desiredMaxOutput) > 0; }
+export function getOverflowPatterns() { return [/context.*(?:length|window)/i, /maximum context/i, /too many tokens/i]; }
+export default { isContextOverflow, isRecoverableLength, getOverflowPatterns };
+)PIJS";
+
+const char* kPiAiUtilsProviderEnv = R"PIJS(export function getProviderEnvValue(name, env) { const source = env || (typeof process !== "undefined" ? process.env : {}) || {}; return source[String(name)]; }
+export default getProviderEnvValue;
+)PIJS";
+
+const char* kPiAiUtilsProviderRetry = R"PIJS(import { sleep } from "@earendil-works/pi-ai/utils/sleep";
+export async function retryProviderRequest(operation, options) { const opts = options || {}; const attempts = Math.max(1, Number(opts.maxAttempts || opts.attempts) || 1); let lastError; for (let attempt = 1; attempt <= attempts; attempt++) { try { return await operation(attempt); } catch (error) { lastError = error; if (attempt >= attempts || (opts.shouldRetry && !opts.shouldRetry(error, attempt))) break; const delay = Math.max(0, Number(opts.delayMs) || 0); if (delay) await sleep(delay, opts.signal || new AbortController().signal); } } throw lastError; }
+export default retryProviderRequest;
+)PIJS";
+
+const char* kPiAiUtilsRetry = R"PIJS(import { isRetryableAssistantError } from "@earendil-works/pi-ai";
+export { isRetryableAssistantError };
+export const DEFAULT_MAX_AGENT_RETRY_DELAY_MS = 60000;
+export function retryDelayMs(policy, attempt) { const p = policy || {}; const base = Number(p.baseDelayMs) || 1000; const max = Number(p.maxAgentDelayMs) || DEFAULT_MAX_AGENT_RETRY_DELAY_MS; return Math.min(max, base * Math.pow(2, Math.max(0, (Number(attempt) || 1) - 1))); }
+export async function retryAssistantCall(call, options) { const opts = options || {}; const attempts = Math.max(1, Number(opts.maxAttempts) || 1); let last; for (let i = 1; i <= attempts; i++) { last = await call(i); if (!last || !last.error) return last; } return last; }
+export default { DEFAULT_MAX_AGENT_RETRY_DELAY_MS, retryDelayMs, retryAssistantCall, isRetryableAssistantError };
+)PIJS";
+
+const char* kPiAiUtilsSanitizeUnicode = R"PIJS(export function sanitizeSurrogates(text) { return String(text || "").replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD"); }
+export default sanitizeSurrogates;
+)PIJS";
+
+const char* kPiAiUtilsSleep = R"PIJS(export function sleep(ms, signal) { return new Promise((resolve, reject) => { const timeout = setTimeout(() => { if (signal) signal.removeEventListener("abort", onAbort); resolve(); }, Math.max(0, Number(ms) || 0)); if (!signal) return; if (signal.aborted) { clearTimeout(timeout); reject(signal.reason || new Error("Aborted")); return; } const onAbort = () => { clearTimeout(timeout); reject(signal.reason || new Error("Aborted")); }; signal.addEventListener("abort", onAbort, { once: true }); }); }
+export default sleep;
+)PIJS";
+
+const char* kPiAiUtilsSse = R"PIJS(export class SseDecoder { constructor() { this._buffer = ""; } decode(chunk) { this._buffer += String(chunk || ""); const events = []; let idx; while ((idx = this._buffer.indexOf("\n\n")) >= 0) { const block = this._buffer.slice(0, idx); this._buffer = this._buffer.slice(idx + 2); const event = this._parse(block); if (event) events.push(event); } return events; } flush() { const block = this._buffer; this._buffer = ""; const event = this._parse(block); return event ? [event] : []; } _parse(block) { if (!block) return undefined; const lines = block.split(/\r?\n/); let data = []; let event = "message"; let id; for (const line of lines) { if (!line || line.startsWith(":")) continue; const i = line.indexOf(":"); const key = i < 0 ? line : line.slice(0, i); let value = i < 0 ? "" : line.slice(i + 1); if (value.startsWith(" ")) value = value.slice(1); if (key === "data") data.push(value); else if (key === "event") event = value; else if (key === "id") id = value; } if (!data.length && event === "message") return undefined; return { event, data: data.join("\n"), id }; } }
+export default SseDecoder;
+)PIJS";
+
+const char* kPiAiUtilsStreamingJson = R"PIJS(import { ToolCallArgumentsStream } from "@earendil-works/pi-ai";
+export { ToolCallArgumentsStream };
+export class StreamingJsonParser { constructor() { this._text = ""; } push(chunk) { this._text += String(chunk || ""); return this.parse(); } parse() { if (!this._text) return {}; try { return JSON.parse(this._text); } catch { try { return JSON.parse(this._text.replace(/[,\s]+$/, "")); } catch { return {}; } } } get partial() { return this._text; } reset() { this._text = ""; } }
+export default { StreamingJsonParser, ToolCallArgumentsStream };
+)PIJS";
+
+const char* kPiAiUtilsStringEnum = R"PIJS(export { StringEnum } from "@earendil-works/pi-ai";
+)PIJS";
+
+const char* kPiAiUtilsText = R"PIJS(export { contentText, getSystemMessageText, renderSystemMessageUpdate } from "@earendil-works/pi-ai";
+export function ownedSlice(text, start, end) { const s = String(text || ""); const a = Math.max(0, Number(start) || 0); const b = end === undefined ? s.length : Math.max(a, Number(end) || 0); return s.slice(a, b); }
+export default { ownedSlice };
+)PIJS";
+
+const char* kPiAiUtilsTranscript = R"PIJS(import { getCurrentTools, getDeclaredTools } from "@earendil-works/pi-ai";
+export { getCurrentSystemMessage, getCurrentSystemPrompt, collapseSystemMessages, toToolDeclaration, declarationsEqual, hasToolRedefinitions } from "@earendil-works/pi-ai";
+export { getCurrentTools, getDeclaredTools };
+export function createInitialSystemMessage(content, extra) { return Object.assign({ role: "system", content: content || "" }, extra || {}); }
+export function normalizeContext(context) { const c = context || {}; return Object.assign({}, c, { messages: Array.isArray(c.messages) ? c.messages : [] }); }
+export function getInitialSystemMessage(messages) { const list = Array.isArray(messages) ? messages : []; return list.length && list[0] && list[0].role === "system" ? list[0] : undefined; }
+export function withoutInitialSystemMessage(messages) { const list = Array.isArray(messages) ? messages : []; return getInitialSystemMessage(list) ? list.slice(1) : list.slice(); }
+export function getToolStateChanges(previous, current) { const prev = previous || [], cur = current || []; return { added: cur.filter((t) => !prev.some((p) => p.name === t.name)), removed: prev.filter((t) => !cur.some((p) => p.name === t.name)) }; }
+export function hasNonAdditiveToolChanges(messages) { return false; }
+export function resolveTranscript(context) { return normalizeContext(context); }
+export function resolveTranscriptTools(messages, support) { const tools = getDeclaredTools(messages); return { tools, support: support || {} }; }
+export default { createInitialSystemMessage, normalizeContext, getInitialSystemMessage, withoutInitialSystemMessage, getCurrentTools, getDeclaredTools, resolveTranscript, resolveTranscriptTools };
+)PIJS";
+
+const char* kPiAiUtilsUuid = R"PIJS(export { uuidv7, uuidv4, randomUUID } from "@earendil-works/pi-ai";
+)PIJS";
+
+const char* kPiAiUtilsValidation = R"PIJS(export { validateToolArguments, validateToolCall } from "@earendil-works/pi-ai";
+)PIJS";
+
+const char* kPiAiUtilsVersion = R"PIJS(export const PI_AI_VERSION = "1.11.0";
+export default PI_AI_VERSION;
+)PIJS";
+
+const char* kPiAiSessionResources = R"PIJS(export { registerSessionResourceCleanup, cleanupSessionResources } from "@earendil-works/pi-ai";
+)PIJS";
+
+const char* kPiAiApiAlias = R"PIJS(export * from "@earendil-works/pi-ai";
+)PIJS";
+
+const char* kPiAiProvidersFaux = R"PIJS(export function createFauxProvider() { return { id: "faux", stream() { throw new Error("Faux provider is not available in pi-cpp"); }, streamSimple() { throw new Error("Faux provider is not available in pi-cpp"); } }; }
+export default { createFauxProvider };
+)PIJS";
+
+const char* kPiDurableEnv = R"PIJS(export function ok(value) { return { ok: true, value }; }
+export function err(error) { return { ok: false, error }; }
+export function getOrThrow(result) { if (result && result.ok) return result.value; throw result && result.error instanceof Error ? result.error : new Error(String(result && result.error)); }
+export function getOrUndefined(result) { return result && result.ok ? result.value : undefined; }
+export function toError(error) { return error instanceof Error ? error : new Error(String(error)); }
+export class FileError extends Error { constructor(message, code) { super(String(message)); this.name = "FileError"; if (code !== undefined) this.code = code; } }
+export class ExecutionError extends Error { constructor(message, exitCode, stderr) { super(String(message)); this.name = "ExecutionError"; this.exitCode = exitCode; this.stderr = stderr; } }
+export function rangeDecoder() { return null; }
+export class StreamDecoder { constructor() {} }
+export function startsWithBom(text) { return String(text || "").charCodeAt(0) === 0xFEFF; }
+export class LineScanner { constructor() {} }
+export default { ok, err, getOrThrow, getOrUndefined, toError, FileError, ExecutionError, rangeDecoder, StreamDecoder, startsWithBom, LineScanner };
+)PIJS";
+
+const char* kPiDurableEnvNode = R"PIJS(import { ok, err, ExecutionError } from "@earendil-works/pi-durable/env";
+export class NodeExecutionEnv { constructor(cwd) { this.cwd = cwd || (typeof process !== "undefined" ? process.cwd() : "."); } async readFile(path) { throw new Error("NodeExecutionEnv.readFile requires host execution support"); } async writeFile(path, data) { throw new Error("NodeExecutionEnv.writeFile requires host execution support"); } async exec(command, options) { throw new Error("NodeExecutionEnv.exec requires host execution support"); } }
+export { ok, err, ExecutionError };
+export default NodeExecutionEnv;
+)PIJS";
+
+const char* kPiDurableCodemode = R"PIJS(import { createCodemodeExtension } from "@earendil-works/pi-coding-agent";
+export { createCodemodeExtension };
+export const CODEMODE_MODULE_VERSION = "1.0.0";
+export const CODEMODE_TOOL_NAME = "codemode";
+export const DEFAULT_CODEMODE_INLINE_BUDGET = 8192;
+export function createCodemodeTool(options) { return { name: CODEMODE_TOOL_NAME, label: "codemode", description: "Execute JavaScript code that orchestrates tools.", parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"] }, execute: async () => { throw new Error("codemode tool must run inside a pi host"); } }; }
+export function discoveryCatalog(tools) { return Array.isArray(tools) ? tools.slice() : []; }
+export function namespacesOf(tools) { const out = []; for (const tool of tools || []) { if (tool && tool.namespace && !out.includes(tool.namespace)) out.push(tool.namespace); } return out; }
+export default { createCodemodeExtension, createCodemodeTool, CODEMODE_MODULE_VERSION, CODEMODE_TOOL_NAME, DEFAULT_CODEMODE_INLINE_BUDGET, discoveryCatalog, namespacesOf };
+)PIJS";
+
+const char* kPiDurableToolSearch = R"PIJS(import { createToolSearchExtension, TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-coding-agent";
+export { createToolSearchExtension, TOOL_SEARCH_TOOL_NAME };
+export const DEFAULT_TOOL_SEARCH_LIMIT = 8;
+export function createToolSearchTool(options) { return { name: "tool_search", label: "tool_search", description: "Search for tools by name or description.", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] }, execute: async () => ({ content: [] }) }; }
+export default { createToolSearchExtension, createToolSearchTool, TOOL_SEARCH_TOOL_NAME: "tool_search", DEFAULT_TOOL_SEARCH_LIMIT };
+)PIJS";
+
+const char* kPiDurableTools = R"PIJS(export { createBashTool, createEditTool, createReadTool, createWriteTool, createPowerShellTool, createCodingTools } from "@earendil-works/pi-coding-agent";
+export const CodingTools = { read: null, write: null, edit: null, bash: null };
+export const DEFAULT_IMAGE_LIMITS = { maxBytes: 10 * 1024 * 1024, maxPixels: 4000000 };
+export default { CodingTools, DEFAULT_IMAGE_LIMITS };
+)PIJS";
+
+const char* kPiDurableImagesFit = R"PIJS(export async function fitImage(image, options) { return image; }
+export async function fitImages(images, options) { return Array.isArray(images) ? images.slice() : []; }
+export function createFitImagesExtension(processor) { return { name: "fit-images", register() {} }; }
+export default { fitImage, fitImages, createFitImagesExtension };
+)PIJS";
+
+const char* kPiDurableImages = R"PIJS(export function createPhotonImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+export default { createPhotonImages };
+)PIJS";
+
+const char* kPiDurableImagesNode = R"PIJS(export function createNodePhotonImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+export default { createNodePhotonImages };
+)PIJS";
+
+const char* kPiDurableImagesCloudflare = R"PIJS(export function createCloudflarePhotonImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+export default { createCloudflarePhotonImages };
+)PIJS";
+
+const char* kPiDurablePiImages = R"PIJS(export function createPiImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+export default { createPiImages };
+)PIJS";
+
+const char* kPiDurablePiImagesNode = R"PIJS(export function createNodePiImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+export default { createNodePiImages };
+)PIJS";
+
+const char* kPiDurablePiImagesCloudflare = R"PIJS(export function createCloudflarePiImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+export default { createCloudflarePiImages };
+)PIJS";
+
+const char* kPiDurableSqliteCloudflare = R"PIJS(export class DurableObjectSqliteDatabase { constructor() { throw new Error("DurableObjectSqliteDatabase is not supported in pi-cpp"); } }
+export function openDurableObjectSqliteStorage() { throw new Error("Cloudflare Durable Object SQLite storage is not supported in pi-cpp"); }
+export default { DurableObjectSqliteDatabase, openDurableObjectSqliteStorage };
+)PIJS";
+
+const char* kPiDurableTesting = R"PIJS(export function createExpectAssertions() { const expect = () => ({ toEqual() {}, toBe() {}, toBeTruthy() {}, toBeDefined() {}, toContain() {} }); return { expect }; }
+export function commitWrites(storage) { return storage; }
+export function createEnvConformance() { return []; }
+export function registerEnvConformance() {}
+export function registerStorageConformance() {}
+export const STORAGE_MEMORY_SCALES = [];
+export const STORAGE_READ_BENCHMARKS = [];
+export const STORAGE_WRITE_BENCHMARKS = [];
+export const TIMING_SCALE = 1;
+export function seedStorageBenchmark() {}
+export function seedStorageWriteBenchmark() {}
+export function storageBenchmarkPrimaryRecordCount() { return 0; }
+export function createStorageConformance() { return []; }
+export default { createExpectAssertions, commitWrites, createEnvConformance, registerEnvConformance, registerStorageConformance, STORAGE_MEMORY_SCALES, STORAGE_READ_BENCHMARKS, STORAGE_WRITE_BENCHMARKS, TIMING_SCALE, seedStorageBenchmark, seedStorageWriteBenchmark, storageBenchmarkPrimaryRecordCount, createStorageConformance };
+)PIJS";
+
+const char* kPiPackageJsonAi = R"PIJS(export const name = "@earendil-works/pi-ai"; export const version = "1.11.0"; export default { name, version };
+)PIJS";
+const char* kPiPackageJsonAgent = R"PIJS(export const name = "@earendil-works/pi-agent-core"; export const version = "1.11.0"; export default { name, version };
+)PIJS";
+const char* kPiPackageJsonCoding = R"PIJS(export const name = "@earendil-works/pi-coding-agent"; export const version = "1.11.0"; export default { name, version };
+)PIJS";
+const char* kPiPackageJsonDurable = R"PIJS(export const name = "@earendil-works/pi-durable"; export const version = "1.11.0"; export default { name, version };
+)PIJS";
+
+const char* kPiCodemodePackage = R"PIJS(export const CODEMODE_MODULE_VERSION = "1.0.0";
+export const CODEMODE_TOOL_NAME = "codemode";
+export const DEFAULT_CODEMODE_INLINE_BUDGET = 8192;
+export function comparableName(name) { return String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "_"); }
+export function pendingNamespaceOf(name) { const s = String(name || ""); const i = s.indexOf("__"); return i > 0 ? s.slice(0, i) : undefined; }
+export function toCodemodeIdentifier(name) { return String(name || "").replace(/[^A-Za-z0-9_$]/g, "_"); }
+export function findToolNamed(tools, name) { return (tools || []).find((t) => t && (t.name === name || (t.namespace ? t.namespace + "__" + t.name : "") === name)); }
+export class CodemodeSandboxBase { constructor(options) { this.options = options || {}; } async execute() { throw new Error("Codemode sandbox runtime is not available in this module"); } }
+export class CodemodeSandbox extends CodemodeSandboxBase {}
+export function loadQuickJSWasm() { throw new Error("QuickJS WASM runtime is not available in pi-cpp"); }
+export function discoveryCatalog(tools) { return Array.isArray(tools) ? tools.slice() : []; }
+export function namespacesOf(tools) { return []; }
+export default { CODEMODE_MODULE_VERSION, CODEMODE_TOOL_NAME, DEFAULT_CODEMODE_INLINE_BUDGET, comparableName, pendingNamespaceOf, toCodemodeIdentifier, findToolNamed, CodemodeSandboxBase, CodemodeSandbox, loadQuickJSWasm, discoveryCatalog, namespacesOf };
+)PIJS";
+const char* kPiCodemodeSubpath = R"PIJS(export * from "@earendil-works/pi-codemode";
+)PIJS";
+
+const char* kPiMcpPackage = R"PIJS(import { createMcpExtension, loadMcpConfig } from "@earendil-works/pi-coding-agent";
+export { createMcpExtension, loadMcpConfig };
+export function createMcpToolName(server, tool) { return "mcp__" + String(server) + "__" + String(tool); }
+export function mcpNamespace(server) { return "mcp__" + String(server); }
+export function mcpServerSummary(server) { return { name: (server && server.name) || String(server), toolCount: 0, status: "disconnected" }; }
+export function isMcpInputSchemaDeclarable(schema) { return !!schema && typeof schema === "object"; }
+export function normalizeMcpInputSchema(schema) { return schema && typeof schema === "object" ? schema : { type: "object", properties: {} }; }
+export function toMcpModelContent(content) { return content; }
+export function createMcpResultSchema() { return { type: "object" }; }
+export class StdioTransport { constructor() { throw new Error("StdioTransport is provided by the host extension runtime"); } }
+export default { createMcpExtension, loadMcpConfig, createMcpToolName, mcpNamespace, mcpServerSummary, isMcpInputSchemaDeclarable, normalizeMcpInputSchema, toMcpModelContent, createMcpResultSchema, StdioTransport };
+)PIJS";
+const char* kPiMcpSubpath = R"PIJS(export * from "@earendil-works/pi-mcp";
+)PIJS";
+
 void registerPiExtVirtualModules(js::VirtualModules& modules) {
   // pi SDK virtual modules.
   modules.addSource("typebox", kTypeBox);
@@ -19304,25 +19647,101 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-ai", kPiAi);
   modules.addSource("@earendil-works/pi-ai/compat", kPiAiCompat);
 
-  modules.addSource("@earendil-works/pi-ai/models", kEmptyModule);
+  modules.addSource("@earendil-works/pi-ai/models", kPiAiModels);
+  modules.addSource("@earendil-works/pi-ai/session-resources", kPiAiSessionResources);
   modules.addSource("@earendil-works/pi-ai/oauth", kPiOAuth);
   modules.addSource("@earendil-works/pi-ai/providers/all", kPiAiProvidersAll);
+  modules.addSource("@earendil-works/pi-ai/providers/faux", kPiAiProvidersFaux);
   modules.addSource("@earendil-works/pi-ai/api/constrained-sampling", kPiAiConstrainedSampling);
   modules.addSource("@earendil-works/pi-ai/api/openai-prompt-cache", kPiAiOpenAIPromptCache);
   modules.addSource("@earendil-works/pi-ai/api/openai-responses-shared", kPiAiOpenAIResponsesShared);
   modules.addSource("@earendil-works/pi-ai/api/simple-options", kPiAiSimpleOptions);
+  modules.addSource("@earendil-works/pi-ai/api/anthropic-messages", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/azure-openai-responses", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/google-generative-ai", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/google-vertex", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/mistral-conversations", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/openai-codex-responses", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/openai-completions", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/openai-responses", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/lazy", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/utils/abort", kPiAiUtilsAbort);
+  modules.addSource("@earendil-works/pi-ai/utils/abort-signals", kPiAiUtilsAbortSignals);
+  modules.addSource("@earendil-works/pi-ai/utils/diagnostics", kPiAiUtilsDiagnostics);
+  modules.addSource("@earendil-works/pi-ai/utils/error-body", kPiAiUtilsErrorBody);
+  modules.addSource("@earendil-works/pi-ai/utils/estimate", kPiAiUtilsEstimate);
+  modules.addSource("@earendil-works/pi-ai/utils/event-stream", kPiAiUtilsEventStream);
+  modules.addSource("@earendil-works/pi-ai/utils/hash", kPiAiUtilsHash);
+  modules.addSource("@earendil-works/pi-ai/utils/headers", kPiAiUtilsHeaders);
+  modules.addSource("@earendil-works/pi-ai/utils/identity", kPiAiUtilsIdentity);
+  modules.addSource("@earendil-works/pi-ai/utils/json-parse", kPiAiUtilsJsonParse);
+  modules.addSource("@earendil-works/pi-ai/utils/model-operations", kPiAiUtilsModelOperations);
+  modules.addSource("@earendil-works/pi-ai/utils/models-error", kPiAiUtilsModelsError);
+  modules.addSource("@earendil-works/pi-ai/utils/node-http-proxy", kPiAiUtilsNodeHttpProxy);
+  modules.addSource("@earendil-works/pi-ai/utils/oauth-page", kPiAiUtilsOAuthPage);
+  modules.addSource("@earendil-works/pi-ai/utils/openrouter-cost", kPiAiUtilsOpenRouterCost);
+  modules.addSource("@earendil-works/pi-ai/utils/openrouter-finish-reason", kPiAiUtilsOpenRouterFinishReason);
+  modules.addSource("@earendil-works/pi-ai/utils/overflow", kPiAiUtilsOverflow);
+  modules.addSource("@earendil-works/pi-ai/utils/provider-env", kPiAiUtilsProviderEnv);
+  modules.addSource("@earendil-works/pi-ai/utils/provider-retry", kPiAiUtilsProviderRetry);
+  modules.addSource("@earendil-works/pi-ai/utils/retry", kPiAiUtilsRetry);
+  modules.addSource("@earendil-works/pi-ai/utils/sanitize-unicode", kPiAiUtilsSanitizeUnicode);
+  modules.addSource("@earendil-works/pi-ai/utils/sleep", kPiAiUtilsSleep);
+  modules.addSource("@earendil-works/pi-ai/utils/sse", kPiAiUtilsSse);
+  modules.addSource("@earendil-works/pi-ai/utils/streaming-json", kPiAiUtilsStreamingJson);
+  modules.addSource("@earendil-works/pi-ai/utils/string-enum", kPiAiUtilsStringEnum);
+  modules.addSource("@earendil-works/pi-ai/utils/text", kPiAiUtilsText);
+  modules.addSource("@earendil-works/pi-ai/utils/transcript", kPiAiUtilsTranscript);
+  modules.addSource("@earendil-works/pi-ai/utils/uuid", kPiAiUtilsUuid);
+  modules.addSource("@earendil-works/pi-ai/utils/validation", kPiAiUtilsValidation);
+  modules.addSource("@earendil-works/pi-ai/utils/version", kPiAiUtilsVersion);
+  modules.addSource("@earendil-works/pi-ai/bedrock-provider", kEmptyModule);
+  modules.addSource("@earendil-works/pi-ai/bun-oauth", kEmptyModule);
+  modules.addSource("@earendil-works/pi-ai/lazy-bedrock-provider", kEmptyModule);
+  modules.addSource("@earendil-works/pi-ai/lazy-oauth", kEmptyModule);
+  modules.addSource("@earendil-works/pi-ai/package.json", kPiPackageJsonAi);
   modules.addSource("@earendil-works/pi-agent-core", kPiAgentCore);
+  modules.addSource("@earendil-works/pi-agent-core/package.json", kPiPackageJsonAgent);
   modules.addSource("@earendil-works/pi-tui", kPiTui);
   modules.addSource("@earendil-works/pi-coding-agent", kPiCodingAgent);
+  modules.addSource("@earendil-works/pi-coding-agent/rpc-entry", kEmptyModule);
+  modules.addSource("@earendil-works/pi-coding-agent/package.json", kPiPackageJsonCoding);
   modules.addSource("@earendil-works/pi-durable", kPiDurable);
+  modules.addSource("@earendil-works/pi-durable/package.json", kPiPackageJsonDurable);
+  modules.addSource("@earendil-works/pi-durable/env", kPiDurableEnv);
+  modules.addSource("@earendil-works/pi-durable/env/node", kPiDurableEnvNode);
+  modules.addSource("@earendil-works/pi-durable/codemode", kPiDurableCodemode);
+  modules.addSource("@earendil-works/pi-durable/tool-search", kPiDurableToolSearch);
+  modules.addSource("@earendil-works/pi-durable/tools", kPiDurableTools);
+  modules.addSource("@earendil-works/pi-durable/images", kPiDurableImages);
+  modules.addSource("@earendil-works/pi-durable/images/fit", kPiDurableImagesFit);
+  modules.addSource("@earendil-works/pi-durable/images/node", kPiDurableImagesNode);
+  modules.addSource("@earendil-works/pi-durable/images/cloudflare", kPiDurableImagesCloudflare);
+  modules.addSource("@earendil-works/pi-durable/images/pi-images", kPiDurablePiImages);
+  modules.addSource("@earendil-works/pi-durable/images/pi-images/node", kPiDurablePiImagesNode);
+  modules.addSource("@earendil-works/pi-durable/images/pi-images/cloudflare", kPiDurablePiImagesCloudflare);
   modules.addSource("@earendil-works/pi-durable/internal/core", kPiDurableInternal);
   modules.addSource("@earendil-works/pi-durable/storage/sqlite", kPiDurableSqlite);
   modules.addSource("@earendil-works/pi-durable/storage/sqlite/node", kPiDurableSqliteNode);
+  modules.addSource("@earendil-works/pi-durable/storage/sqlite/cloudflare", kPiDurableSqliteCloudflare);
   modules.addSource("@earendil-works/pi-durable/storage/memory", kPiDurableMemory);
   modules.addSource("@earendil-works/pi-durable/storage/jsonl", kPiDurableJsonl);
   modules.addSource("@earendil-works/pi-durable/storage/jsonl/node", kPiDurableJsonlNode);
   modules.addSource("@earendil-works/pi-durable/storage/indexeddb", kPiDurableIndexedDb);
   modules.addSource("@earendil-works/pi-durable/storage/store", kPiDurableStore);
+  modules.addSource("@earendil-works/pi-durable/testing", kPiDurableTesting);
+  modules.addSource("@earendil-works/pi-codemode", kPiCodemodePackage);
+  modules.addSource("@earendil-works/pi-codemode/declarations", kPiCodemodeSubpath);
+  modules.addSource("@earendil-works/pi-codemode/names", kPiCodemodeSubpath);
+  modules.addSource("@earendil-works/pi-codemode/discovery", kPiCodemodeSubpath);
+  modules.addSource("@earendil-works/pi-codemode/source", kPiCodemodeSubpath);
+  modules.addSource("@earendil-works/pi-codemode/portable", kPiCodemodeSubpath);
+  modules.addSource("@earendil-works/pi-codemode/cloudflare", kPiCodemodeSubpath);
+  modules.addSource("@earendil-works/pi-codemode/worker", kPiCodemodeSubpath);
+  modules.addSource("@earendil-works/pi-mcp", kPiMcpPackage);
+  modules.addSource("@earendil-works/pi-mcp/config-schema", kPiMcpSubpath);
+  modules.addSource("@earendil-works/pi-mcp/oauth", kPiMcpSubpath);
+  modules.addSource("@earendil-works/pi-mcp/testing", kPiMcpSubpath);
   modules.addSource("pi:host", kEmptyModule);
   modules.addSource("pi:unsupported", kUnsupportedTableJs);
 
@@ -19332,24 +19751,100 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("@mariozechner/pi-ai", "@earendil-works/pi-ai");
   modules.addAlias("@mariozechner/pi-ai/compat", "@earendil-works/pi-ai/compat");
   modules.addAlias("@mariozechner/pi-ai/models", "@earendil-works/pi-ai/models");
+  modules.addAlias("@mariozechner/pi-ai/session-resources", "@earendil-works/pi-ai/session-resources");
   modules.addAlias("@mariozechner/pi-ai/oauth", "@earendil-works/pi-ai/oauth");
   modules.addAlias("@mariozechner/pi-ai/providers/all", "@earendil-works/pi-ai/providers/all");
+  modules.addAlias("@mariozechner/pi-ai/providers/faux", "@earendil-works/pi-ai/providers/faux");
   modules.addAlias("@mariozechner/pi-ai/api/constrained-sampling", "@earendil-works/pi-ai/api/constrained-sampling");
   modules.addAlias("@mariozechner/pi-ai/api/openai-prompt-cache", "@earendil-works/pi-ai/api/openai-prompt-cache");
   modules.addAlias("@mariozechner/pi-ai/api/openai-responses-shared", "@earendil-works/pi-ai/api/openai-responses-shared");
   modules.addAlias("@mariozechner/pi-ai/api/simple-options", "@earendil-works/pi-ai/api/simple-options");
+  modules.addAlias("@mariozechner/pi-ai/api/anthropic-messages", "@earendil-works/pi-ai/api/anthropic-messages");
+  modules.addAlias("@mariozechner/pi-ai/api/azure-openai-responses", "@earendil-works/pi-ai/api/azure-openai-responses");
+  modules.addAlias("@mariozechner/pi-ai/api/google-generative-ai", "@earendil-works/pi-ai/api/google-generative-ai");
+  modules.addAlias("@mariozechner/pi-ai/api/google-vertex", "@earendil-works/pi-ai/api/google-vertex");
+  modules.addAlias("@mariozechner/pi-ai/api/mistral-conversations", "@earendil-works/pi-ai/api/mistral-conversations");
+  modules.addAlias("@mariozechner/pi-ai/api/openai-codex-responses", "@earendil-works/pi-ai/api/openai-codex-responses");
+  modules.addAlias("@mariozechner/pi-ai/api/openai-completions", "@earendil-works/pi-ai/api/openai-completions");
+  modules.addAlias("@mariozechner/pi-ai/api/openai-responses", "@earendil-works/pi-ai/api/openai-responses");
+  modules.addAlias("@mariozechner/pi-ai/api/lazy", "@earendil-works/pi-ai/api/lazy");
+  modules.addAlias("@mariozechner/pi-ai/utils/abort", "@earendil-works/pi-ai/utils/abort");
+  modules.addAlias("@mariozechner/pi-ai/utils/abort-signals", "@earendil-works/pi-ai/utils/abort-signals");
+  modules.addAlias("@mariozechner/pi-ai/utils/diagnostics", "@earendil-works/pi-ai/utils/diagnostics");
+  modules.addAlias("@mariozechner/pi-ai/utils/error-body", "@earendil-works/pi-ai/utils/error-body");
+  modules.addAlias("@mariozechner/pi-ai/utils/estimate", "@earendil-works/pi-ai/utils/estimate");
+  modules.addAlias("@mariozechner/pi-ai/utils/event-stream", "@earendil-works/pi-ai/utils/event-stream");
+  modules.addAlias("@mariozechner/pi-ai/utils/hash", "@earendil-works/pi-ai/utils/hash");
+  modules.addAlias("@mariozechner/pi-ai/utils/headers", "@earendil-works/pi-ai/utils/headers");
+  modules.addAlias("@mariozechner/pi-ai/utils/identity", "@earendil-works/pi-ai/utils/identity");
+  modules.addAlias("@mariozechner/pi-ai/utils/json-parse", "@earendil-works/pi-ai/utils/json-parse");
+  modules.addAlias("@mariozechner/pi-ai/utils/model-operations", "@earendil-works/pi-ai/utils/model-operations");
+  modules.addAlias("@mariozechner/pi-ai/utils/models-error", "@earendil-works/pi-ai/utils/models-error");
+  modules.addAlias("@mariozechner/pi-ai/utils/node-http-proxy", "@earendil-works/pi-ai/utils/node-http-proxy");
+  modules.addAlias("@mariozechner/pi-ai/utils/oauth-page", "@earendil-works/pi-ai/utils/oauth-page");
+  modules.addAlias("@mariozechner/pi-ai/utils/openrouter-cost", "@earendil-works/pi-ai/utils/openrouter-cost");
+  modules.addAlias("@mariozechner/pi-ai/utils/openrouter-finish-reason", "@earendil-works/pi-ai/utils/openrouter-finish-reason");
+  modules.addAlias("@mariozechner/pi-ai/utils/overflow", "@earendil-works/pi-ai/utils/overflow");
+  modules.addAlias("@mariozechner/pi-ai/utils/provider-env", "@earendil-works/pi-ai/utils/provider-env");
+  modules.addAlias("@mariozechner/pi-ai/utils/provider-retry", "@earendil-works/pi-ai/utils/provider-retry");
+  modules.addAlias("@mariozechner/pi-ai/utils/retry", "@earendil-works/pi-ai/utils/retry");
+  modules.addAlias("@mariozechner/pi-ai/utils/sanitize-unicode", "@earendil-works/pi-ai/utils/sanitize-unicode");
+  modules.addAlias("@mariozechner/pi-ai/utils/sleep", "@earendil-works/pi-ai/utils/sleep");
+  modules.addAlias("@mariozechner/pi-ai/utils/sse", "@earendil-works/pi-ai/utils/sse");
+  modules.addAlias("@mariozechner/pi-ai/utils/streaming-json", "@earendil-works/pi-ai/utils/streaming-json");
+  modules.addAlias("@mariozechner/pi-ai/utils/string-enum", "@earendil-works/pi-ai/utils/string-enum");
+  modules.addAlias("@mariozechner/pi-ai/utils/text", "@earendil-works/pi-ai/utils/text");
+  modules.addAlias("@mariozechner/pi-ai/utils/transcript", "@earendil-works/pi-ai/utils/transcript");
+  modules.addAlias("@mariozechner/pi-ai/utils/uuid", "@earendil-works/pi-ai/utils/uuid");
+  modules.addAlias("@mariozechner/pi-ai/utils/validation", "@earendil-works/pi-ai/utils/validation");
+  modules.addAlias("@mariozechner/pi-ai/utils/version", "@earendil-works/pi-ai/utils/version");
+  modules.addAlias("@mariozechner/pi-ai/bedrock-provider", "@earendil-works/pi-ai/bedrock-provider");
+  modules.addAlias("@mariozechner/pi-ai/bun-oauth", "@earendil-works/pi-ai/bun-oauth");
+  modules.addAlias("@mariozechner/pi-ai/lazy-bedrock-provider", "@earendil-works/pi-ai/lazy-bedrock-provider");
+  modules.addAlias("@mariozechner/pi-ai/lazy-oauth", "@earendil-works/pi-ai/lazy-oauth");
+  modules.addAlias("@mariozechner/pi-ai/package.json", "@earendil-works/pi-ai/package.json");
   modules.addAlias("@mariozechner/pi-agent-core", "@earendil-works/pi-agent-core");
+  modules.addAlias("@mariozechner/pi-agent-core/package.json", "@earendil-works/pi-agent-core/package.json");
   modules.addAlias("@mariozechner/pi-tui", "@earendil-works/pi-tui");
   modules.addAlias("@mariozechner/pi-coding-agent", "@earendil-works/pi-coding-agent");
+  modules.addAlias("@mariozechner/pi-coding-agent/rpc-entry", "@earendil-works/pi-coding-agent/rpc-entry");
+  modules.addAlias("@mariozechner/pi-coding-agent/package.json", "@earendil-works/pi-coding-agent/package.json");
   modules.addAlias("@mariozechner/pi-durable", "@earendil-works/pi-durable");
+  modules.addAlias("@mariozechner/pi-durable/package.json", "@earendil-works/pi-durable/package.json");
+  modules.addAlias("@mariozechner/pi-durable/env", "@earendil-works/pi-durable/env");
+  modules.addAlias("@mariozechner/pi-durable/env/node", "@earendil-works/pi-durable/env/node");
+  modules.addAlias("@mariozechner/pi-durable/codemode", "@earendil-works/pi-durable/codemode");
+  modules.addAlias("@mariozechner/pi-durable/tool-search", "@earendil-works/pi-durable/tool-search");
+  modules.addAlias("@mariozechner/pi-durable/tools", "@earendil-works/pi-durable/tools");
+  modules.addAlias("@mariozechner/pi-durable/images", "@earendil-works/pi-durable/images");
+  modules.addAlias("@mariozechner/pi-durable/images/fit", "@earendil-works/pi-durable/images/fit");
+  modules.addAlias("@mariozechner/pi-durable/images/node", "@earendil-works/pi-durable/images/node");
+  modules.addAlias("@mariozechner/pi-durable/images/cloudflare", "@earendil-works/pi-durable/images/cloudflare");
+  modules.addAlias("@mariozechner/pi-durable/images/pi-images", "@earendil-works/pi-durable/images/pi-images");
+  modules.addAlias("@mariozechner/pi-durable/images/pi-images/node", "@earendil-works/pi-durable/images/pi-images/node");
+  modules.addAlias("@mariozechner/pi-durable/images/pi-images/cloudflare", "@earendil-works/pi-durable/images/pi-images/cloudflare");
   modules.addAlias("@mariozechner/pi-durable/storage/sqlite", "@earendil-works/pi-durable/storage/sqlite");
   modules.addAlias("@mariozechner/pi-durable/storage/sqlite/node", "@earendil-works/pi-durable/storage/sqlite/node");
+  modules.addAlias("@mariozechner/pi-durable/storage/sqlite/cloudflare", "@earendil-works/pi-durable/storage/sqlite/cloudflare");
   modules.addAlias("@mariozechner/pi-durable/storage/memory", "@earendil-works/pi-durable/storage/memory");
   modules.addAlias("@mariozechner/pi-durable/storage/jsonl", "@earendil-works/pi-durable/storage/jsonl");
   modules.addAlias("@mariozechner/pi-durable/storage/jsonl/node", "@earendil-works/pi-durable/storage/jsonl/node");
   modules.addAlias("@mariozechner/pi-durable/internal/core", "@earendil-works/pi-durable/internal/core");
   modules.addAlias("@mariozechner/pi-durable/storage/indexeddb", "@earendil-works/pi-durable/storage/indexeddb");
   modules.addAlias("@mariozechner/pi-durable/storage/store", "@earendil-works/pi-durable/storage/store");
+  modules.addAlias("@mariozechner/pi-durable/testing", "@earendil-works/pi-durable/testing");
+  modules.addAlias("@mariozechner/pi-codemode", "@earendil-works/pi-codemode");
+  modules.addAlias("@mariozechner/pi-codemode/declarations", "@earendil-works/pi-codemode/declarations");
+  modules.addAlias("@mariozechner/pi-codemode/names", "@earendil-works/pi-codemode/names");
+  modules.addAlias("@mariozechner/pi-codemode/discovery", "@earendil-works/pi-codemode/discovery");
+  modules.addAlias("@mariozechner/pi-codemode/source", "@earendil-works/pi-codemode/source");
+  modules.addAlias("@mariozechner/pi-codemode/portable", "@earendil-works/pi-codemode/portable");
+  modules.addAlias("@mariozechner/pi-codemode/cloudflare", "@earendil-works/pi-codemode/cloudflare");
+  modules.addAlias("@mariozechner/pi-codemode/worker", "@earendil-works/pi-codemode/worker");
+  modules.addAlias("@mariozechner/pi-mcp", "@earendil-works/pi-mcp");
+  modules.addAlias("@mariozechner/pi-mcp/config-schema", "@earendil-works/pi-mcp/config-schema");
+  modules.addAlias("@mariozechner/pi-mcp/oauth", "@earendil-works/pi-mcp/oauth");
+  modules.addAlias("@mariozechner/pi-mcp/testing", "@earendil-works/pi-mcp/testing");
 
   // Vendored original Node compatibility JS libraries (punycode + minimatch
   // and its runtime dependencies), registered as virtual CommonJS modules.

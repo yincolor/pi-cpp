@@ -1610,11 +1610,26 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
   auto parseResourceEntries = [&](const Json* array, bool isProject,
                                   std::vector<std::string>& includes,
                                   std::vector<std::string>& excludePaths,
-                                  std::vector<std::string>* excludePatterns) {
+                                  std::vector<std::string>* excludePatterns,
+                                  std::map<std::string, bool>* builtinToggles = nullptr) {
     if (!array || !array->isArray()) return;
     for (const auto& item : array->asArray()) {
       if (!item.isString() || item.asString().empty()) continue;
       const std::string raw = item.asString();
+      if (builtinToggles) {
+        std::string builtinName;
+        if (raw.rfind("builtin:", 0) == 0) {
+          builtinName = raw.substr(8);
+        } else if (raw.size() > 9 && (raw[0] == '+' || raw[0] == '-') &&
+                   raw.compare(1, 8, "builtin:") == 0) {
+          builtinName = raw.substr(9);
+        }
+        if (!builtinName.empty()) {
+          const bool enabled = raw[0] != '-';
+          (*builtinToggles)[builtinName] = enabled;
+          continue;
+        }
+      }
       if (raw[0] == '!') {
         if (excludePatterns && raw.size() > 1) excludePatterns->push_back(raw.substr(1));
       } else if (raw[0] == '-') {
@@ -1840,15 +1855,20 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     }
     if (const Json* resources = settings.find("extensions")) {
       parseResourceEntries(resources, isProject, config.extensionPaths,
-                           config.extensionExcludePaths, &config.extensionExcludePatterns);
+                           config.extensionExcludePaths, &config.extensionExcludePatterns,
+                           &config.builtinExtensionToggles);
     }
     if (const Json* resources = settings.find("skills")) {
       parseResourceEntries(resources, isProject, config.skillPaths, config.skillExcludePaths,
-                           &config.skillExcludePatterns);
+                           &config.skillExcludePatterns, nullptr);
     }
     if (const Json* resources = settings.find("prompts")) {
       parseResourceEntries(resources, isProject, config.promptTemplatePaths,
-                           config.promptExcludePaths, &config.promptExcludePatterns);
+                           config.promptExcludePaths, &config.promptExcludePatterns, nullptr);
+    }
+    if (const Json* resources = settings.find("themes")) {
+      parseResourceEntries(resources, isProject, config.themes, config.themeExcludePaths,
+                           &config.themeExcludePatterns, nullptr);
     }
     parsePackageSettings(settings, isProject ? "project" : "user", &config.packages);
     if (const Json* retry = settings.find("retry"); retry && retry->isObject()) {
@@ -1887,6 +1907,27 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
   };
   if (userSettingsLoaded) applySettings(userSettings, false);
   if (config.projectTrusted && projectSettingsLoaded) applySettings(projectSettings, true);
+  {
+    const fs::path keybindingsPath = fs::path(config.agentDir) / "keybindings.json";
+    if (fs::exists(keybindingsPath)) {
+      std::ifstream input(keybindingsPath, std::ios::binary);
+      if (!input) {
+        config.keybindingDiagnostics.push_back("Unable to read keybindings file: " +
+                                               keybindingsPath.string());
+      } else {
+        std::stringstream buffer;
+        buffer << input.rdbuf();
+        std::string parseError;
+        auto parsed = Json::parse(buffer.str(), &parseError);
+        if (!parseError.empty() || !parsed.isObject()) {
+          config.keybindingDiagnostics.push_back(
+              "Invalid keybindings file " + keybindingsPath.string() + ": expected a JSON object");
+        } else {
+          config.keybindings = std::move(parsed);
+        }
+      }
+    }
+  }
   {
     auto normalizeRuntime = [](std::string value) -> std::string {
       for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -2475,6 +2516,12 @@ pi::agent::ThinkingLevel clampThinkingLevel(const Model& model, pi::agent::Think
     }
   }
   return available.empty() ? ThinkingLevel::Off : available.front();
+}
+
+bool builtinExtensionEnabled(const RuntimeConfig& config, const std::string& name) {
+  const auto it = config.builtinExtensionToggles.find(name);
+  if (it != config.builtinExtensionToggles.end()) return it->second;
+  return true;
 }
 
 bool isBuiltinToolName(const std::string& name) {

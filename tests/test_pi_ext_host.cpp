@@ -287,6 +287,22 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { MemoryStorage, createMemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import { JsonlStorage, JsonlCorruptionError } from "@earendil-works/pi-durable/storage/jsonl";
 import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
+import * as aiModels from "@earendil-works/pi-ai/models";
+import * as aiAbort from "@earendil-works/pi-ai/utils/abort";
+import * as aiStreamingJson from "@earendil-works/pi-ai/utils/streaming-json";
+import * as aiRetry from "@earendil-works/pi-ai/utils/retry";
+import * as aiTranscript from "@earendil-works/pi-ai/utils/transcript";
+import * as aiEventStream from "@earendil-works/pi-ai/utils/event-stream";
+import * as aiSse from "@earendil-works/pi-ai/utils/sse";
+import * as aiAliasModels from "@mariozechner/pi-ai/models";
+import * as durableEnv from "@earendil-works/pi-durable/env";
+import * as durableTesting from "@earendil-works/pi-durable/testing";
+import * as durableImagesFit from "@earendil-works/pi-durable/images/fit";
+import * as durableCodemode from "@earendil-works/pi-durable/codemode";
+import * as durableTools from "@earendil-works/pi-durable/tools";
+import * as codemodePkg from "@earendil-works/pi-codemode";
+import * as mcpPkg from "@earendil-works/pi-mcp";
+import pkgJsonAi from "@earendil-works/pi-ai/package.json";
 import { ERR_PI_UNSUPPORTED, UNSUPPORTED_MODULES, UNSUPPORTED_APIS, DIFFERENCES, unsupportedError } from "pi:unsupported";
 
 export default function m3Extension(pi) {
@@ -1267,6 +1283,20 @@ export default function m3Extension(pi) {
           p0AbortFailDone.state.outcome.status === "faulted" && p0AbortFailDone.state.outcome.error && p0AbortFailDone.state.outcome.error.details && p0AbortFailDone.state.outcome.error.details.reason === "restart_limit" && p0AbortFailDone.state.outcome.error.message.includes("Abort handler of task"),
           p0PinnedResult && p0PinnedResult.updates === 0,
           p0PinnedResult && p0PinnedResult.run === false,
+          aiModels.isModelType({ type: "chat" }, "chat") && aiModels.getModelType({ output: ["image"] }) === "image" && aiModels.calculateCost({ cost: { input: 1, output: 2 } }, { input: 1000000, output: 1000000 }).total === 3,
+          aiAliasModels.isModelType({ type: "chat" }, "chat") && pkgJsonAi.version === "1.11.0",
+          !!aiAbort.combineAbortSignals && !!aiAbort.operationSignal && !!aiAbort.raceWithAbortSignal && typeof aiAbort.operationSignal() === "object",
+          !!aiStreamingJson.ToolCallArgumentsStream && typeof aiStreamingJson.StreamingJsonParser === "function" && typeof aiStreamingJson.StreamingJsonParser.prototype.parse === "function",
+          aiRetry.DEFAULT_MAX_AGENT_RETRY_DELAY_MS === 60000 && aiRetry.retryDelayMs({ baseDelayMs: 1000 }, 2) === 2000,
+          aiTranscript.createInitialSystemMessage("sys").role === "system" && aiTranscript.normalizeContext({}).messages.length === 0 && typeof aiTranscript.resolveTranscriptTools === "function",
+          (() => { const stream = new aiEventStream.EventStream(); const iter = stream[Symbol.asyncIterator](); iter.next(); stream.push("ev"); stream.end("done"); return stream.result() === "done"; })(),
+          (() => { const decoder = new aiSse.SseDecoder(); const events = decoder.decode("event: delta\ndata: hi\n\n"); return events.length === 1 && events[0].data === "hi" && events[0].event === "delta"; })(),
+          durableEnv.ok(1).ok === true && durableEnv.ok(1).value === 1 && durableEnv.err("e").error === "e" && durableEnv.toError("x") instanceof Error,
+          typeof durableTesting.createExpectAssertions === "function" && Array.isArray(durableTesting.STORAGE_READ_BENCHMARKS) && typeof durableImagesFit.fitImage === "function",
+          durableCodemode.CODEMODE_TOOL_NAME === "codemode" && durableCodemode.DEFAULT_CODEMODE_INLINE_BUDGET === 8192 && typeof durableCodemode.createCodemodeExtension === "function",
+          !!durableTools.DEFAULT_IMAGE_LIMITS && durableTools.DEFAULT_IMAGE_LIMITS.maxBytes > 0 && typeof durableTools.createReadTool === "function",
+          codemodePkg.CODEMODE_TOOL_NAME === "codemode" && codemodePkg.comparableName("Foo-Bar") === "foo_bar" && codemodePkg.toCodemodeIdentifier("a b") === "a_b",
+          mcpPkg.mcpNamespace("srv") === "mcp__srv" && typeof mcpPkg.createMcpExtension === "function" && typeof mcpPkg.createMcpToolName("srv", "tool") === "string",
         ];
         out.p0 = [
           p0DirLoaded.skills.length, p0DirLoaded.skills[0] && p0DirLoaded.skills[0].name,
@@ -1912,7 +1942,7 @@ export default function m3Extension(pi) {
                   ah[2].asString() == "call:ctx_tool,result:ctx_tool" && ah[3].asBool(),
               "pi-agent-core AgentHarness/InMemorySessionRepo hooks");
         const auto& p0x = parsed.at("p0_extra").asArray();
-        bool p0ExtraAllTrue = p0x.size() == 65;
+        bool p0ExtraAllTrue = p0x.size() == 79;
         for (const auto& item : p0x) p0ExtraAllTrue = p0ExtraAllTrue && item.isBool() && item.asBool();
         check(p0ExtraAllTrue, "P0 extension durable/packages/MCP/sqlite extras");
         const auto& p0 = parsed.at("p0").asArray();

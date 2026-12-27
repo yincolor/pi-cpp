@@ -33,7 +33,7 @@
 | 压缩/摘要 | ✅ 摘要请求强制 `cacheRetention=none` + 独立 fresh sessionId；上游无 branchSummary 模型覆盖设置，固定使用当前 active model（已在 docs/compaction.md 澄清）；摘要 retry 已补 | — |
 | 会话树/投影/fork/clone/import | ✅ 已对齐（含 v1/v2 迁移） | — |
 | prompt history | ✅ 持久化 + Ctrl+R | — |
-| 工具校验/schema | JSON Schema 常用关键字 + dependent* + contains/propertyNames + prefixItems；支持预加载外部 schema 的 URI/#fragment `$ref`、`unevaluatedProperties`/`unevaluatedItems`；不自动联网抓取远程 schema，未实现 `$dynamicRef`/`$dynamicAnchor` | — |
+| 工具校验/schema | JSON Schema 常用关键字 + dependent* + contains/propertyNames + prefixItems；支持预加载外部 schema 的 URI/#fragment `$ref`、`$dynamicRef`/`$dynamicAnchor`（动态作用域与外部动态锚点）、`unevaluatedProperties`/`unevaluatedItems`；不自动联网抓取远程 schema | — |
 
 ## 三、工具系统
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -42,6 +43,13 @@ struct ToolResult {
 
 using ToolUpdateCallback = std::function<void(const ToolResult&)>;
 
+// Per-call execution context. `cwd` is empty when the caller has no override
+// (tools use their construction cwd); `model` is null when no model is active.
+struct ToolExecutionContext {
+  std::filesystem::path cwd;
+  const pi::ai::Model* model = nullptr;
+};
+
 // A tool the agent can call. execute() may throw on failure; the agent turns
 // exceptions into an error ToolResult for the model.
 class Tool {
@@ -64,6 +72,11 @@ class Tool {
   virtual pi::ai::Json reachesTools() const { return pi::ai::Json(); }
   virtual ToolResult execute(const std::string& toolCallId, const pi::ai::Json& args,
                              CancelToken& cancel, const ToolUpdateCallback& onUpdate) = 0;
+  virtual ToolResult execute(const std::string& toolCallId, const pi::ai::Json& args,
+                             CancelToken& cancel, const ToolUpdateCallback& onUpdate,
+                             const ToolExecutionContext&) {
+    return execute(toolCallId, args, cancel, onUpdate);
+  }
 };
 using ToolPtr = std::shared_ptr<Tool>;
 
@@ -216,6 +229,7 @@ pi::ai::Json assistantStreamEventToJson(const pi::ai::StreamEvent& event,
 
 struct AgentOptions {
   std::string systemPrompt;
+  std::filesystem::path cwd;
   pi::ai::ProviderConfig provider;
   pi::ai::Model model;
   ThinkingLevel thinkingLevel = ThinkingLevel::Off;

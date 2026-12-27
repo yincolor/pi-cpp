@@ -598,6 +598,46 @@ int main() {
     const Json externalFragment = Json::parse(R"json({"$ref":"https://example.test/schemas/name.json#"})json");
     ok = ok && validateJsonSchema(externalFragment, Json::parse(R"json("abcd")json"), nullptr, &schemaError,
                                   &externalSchemas);
+    const std::unordered_map<std::string, Json> dynamicSchemas = {
+        {"https://example.test/tree", Json::parse(R"json({
+          "$id":"https://example.test/tree",
+          "$dynamicAnchor":"node",
+          "type":"object",
+          "properties":{
+            "data":{"type":"string"},
+            "children":{"type":"array","items":{"$dynamicRef":"#node"}}
+          },
+          "required":["data"]
+        })json")},
+    };
+    const Json strictTree = Json::parse(R"json({
+      "$id":"https://example.test/strict-tree",
+      "$dynamicAnchor":"node",
+      "$ref":"https://example.test/tree",
+      "unevaluatedProperties":false
+    })json");
+    ok = ok && validateJsonSchema(strictTree,
+                                  Json::parse(R"json({"data":"root","children":[{"data":"child"}]})json"),
+                                  nullptr, &schemaError, &dynamicSchemas);
+    ok = ok && !validateJsonSchema(strictTree,
+                                   Json::parse(R"json({"data":"root","children":[{"data":"child","extra":1}]})json"),
+                                   nullptr, &schemaError, &dynamicSchemas);
+    const Json plainTree = dynamicSchemas.at("https://example.test/tree");
+    ok = ok && validateJsonSchema(plainTree,
+                                  Json::parse(R"json({"data":"root","children":[{"data":"child","extra":1}]})json"),
+                                  nullptr, &schemaError, &dynamicSchemas);
+    const Json dynamicAnchorRef = Json::parse(R"json({
+      "$defs":{"a":{"$dynamicAnchor":"named","type":"string"}},
+      "$ref":"#named"
+    })json");
+    ok = ok && validateJsonSchema(dynamicAnchorRef, Json::parse(R"json("ok")json"), nullptr, &schemaError);
+    ok = ok && !validateJsonSchema(dynamicAnchorRef, Json::parse(R"json(1)json"), nullptr, &schemaError);
+    const Json dynamicPointerRef = Json::parse(R"json({
+      "$defs":{"a":{"type":"integer"}},
+      "$dynamicRef":"#/$defs/a"
+    })json");
+    ok = ok && validateJsonSchema(dynamicPointerRef, Json::parse(R"json(7)json"), nullptr, &schemaError);
+    ok = ok && !validateJsonSchema(dynamicPointerRef, Json::parse(R"json("x")json"), nullptr, &schemaError);
     const Json unevaluated = Json::parse(R"json({
       "type":"object",
       "properties":{"name":{"type":"string"}},

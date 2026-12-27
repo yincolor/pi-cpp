@@ -2939,3 +2939,23 @@
 - **测试**：`tests/rpc_test.py` 新增 `test_core_codemode_and_mcp_exposure`，覆盖核心 codemode 工具调用、
   MCP 工具不直接暴露且自动激活 codemode、`<codemode>`/`<mcp_servers>` 提示词、store 跨轮持久化；旧 MCP
   用例显式设置 `exposure: direct` 保持兼容。
+
+## 2026-12-31 — 扩展 SDK 简单余项、设置/重载/会话 cwd 与 JSON Schema 动态引用
+
+- **工具执行上下文**：`ToolExecutionContext` 增加 cwd/model；read 输出 `imageUnsupportedByModel`，修正 read
+  图片成功/失败 structuredContent；read/write/edit/bash/grep/find/ls 按 context cwd 执行；write/edit/bash/ls
+  补 promptSnippet/指南，search 修复自身 cwd shadow；Agent 传递当前模型/会话 cwd，RPC 宿主工具桥透传 cwd/model。
+- **设置与重载**：Settings 新增 `themes`/排除、`keybindings.json` 加载与诊断、`builtin:` 扩展开关；
+  `/settings` 输出 themes/keybindings/builtinExtensions 与诊断；`/reload` 同步 packages、builtin toggles、
+  themes、keybindings 与工具/源码资源；切换会话后内建工具使用会话 cwd。
+- **SDK shim**：补齐 pi-ai models/providers/*/utils 子路径、pi-durable 全子路径、pi-codemode、pi-mcp、
+  `isModelType` 及 `@mariozechner/*` 别名映射，p0_extra 扩至 79 项。
+- **OpenAI Completions compat**：`supportsMidConvoToolAdditions` 显式边界：接受 compat 字段但不生成 transcript
+  内嵌 tools，顶层 tools 列表保持权威；新增 test_ai_client 断言。
+- **JSON Schema**：支持 `$dynamicRef`/`$dynamicAnchor`、动态作用域栈、外部动态锚点与 `$ref` 兄弟
+  `unevaluatedProperties`/`unevaluatedItems` 评估传播；`constrained_sampling` 严格模式将动态引用列为不支持键；
+  `tests/test_core.cpp` 增加动态锚点/动态引用/外部动态锚点及 strict tree 用例。
+- **测试**：新增 `tests/rpc_test.py::test_settings_themes_keybindings_builtins_and_session_cwd` 与 MockServer
+  `CFG_TOOL_PROBE`/`CWD_TOOL_PROBE` 分支；`tests/test_tools.cpp::testToolExecutionContext` 覆盖 cwd、模型能力与
+  read structuredContent；`cmake --build build -j2`、`ctest --test-dir build --output-on-failure` 12/12 通过
+  （rpc 126.65s），`git diff --check` 通过。

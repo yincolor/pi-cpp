@@ -11,6 +11,7 @@ namespace pi::tools {
 using pi::agent::CancelToken;
 using pi::agent::Tool;
 using pi::agent::ToolResult;
+using pi::agent::ToolExecutionContext;
 using pi::agent::ToolUpdateCallback;
 using pi::ai::ContentBlock;
 using pi::ai::Json;
@@ -61,6 +62,14 @@ class ReadTool : public Tool {
       : cwd_(std::move(cwd)), options_(options) {}
 
   std::string name() const override { return "read"; }
+  std::string promptSnippet() const override { return "Read file contents"; }
+  std::vector<std::string> promptGuidelines() const override {
+    return {"Use read to examine files instead of cat or sed."};
+  }
+  Json outputSchema() const override {
+    return Json::parse(
+        R"json({"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"image"},"data":{"type":"string"},"mimeType":{"type":"string"},"note":{"type":"string"}},"required":["type","data","mimeType","note"]}]})json");
+  }
   std::string description() const override {
     return "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). "
            "Images are sent as attachments. For text files, output is truncated to 2000 lines or "
@@ -72,12 +81,18 @@ class ReadTool : public Tool {
         R"json({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)"},"limit":{"type":"number","description":"Maximum number of lines to read"}},"required":["path"]})json");
   }
 
+  ToolResult execute(const std::string& toolCallId, const Json& args, CancelToken& cancel,
+                     const ToolUpdateCallback& onUpdate) override {
+    return execute(toolCallId, args, cancel, onUpdate, ToolExecutionContext{});
+  }
+
   ToolResult execute(const std::string&, const Json& args, CancelToken& cancel,
-                     const ToolUpdateCallback&) override {
+                     const ToolUpdateCallback&, const ToolExecutionContext& context) override {
     detail::checkCancelled(cancel);
     const std::string inputPath = detail::requireString(args, "path");
+    const fs::path effectiveCwd = context.cwd.empty() ? cwd_ : context.cwd;
     std::string shownPath = inputPath;
-    const fs::path absPath = detail::findExistingPath(inputPath, cwd_, &shownPath);
+    const fs::path absPath = detail::findExistingPath(inputPath, effectiveCwd, &shownPath);
     auto offsetOpt = detail::optionalNumber(args, "offset");
     auto limitOpt = detail::optionalNumber(args, "limit");
 
@@ -98,12 +113,7 @@ class ReadTool : public Tool {
         const std::string note =
             "Read image file " + shownPath + " [" + mime + "]\n" + processed.message;
         result.content.push_back(ContentBlock::makeText(note));
-        Json structured = Json::object();
-        structured.set("type", "image");
-        structured.set("mimeType", mime);
-        structured.set("note", note);
-        structured.set("omitted", true);
-        result.structuredContent = std::move(structured);
+        result.structuredContent = Json(note);
         return result;
       }
       std::string note = "Read image file " + shownPath + " [" + processed.mimeType + "]";
@@ -111,6 +121,12 @@ class ReadTool : public Tool {
       result.content.push_back(ContentBlock::makeText(note));
       result.content.push_back(
           ContentBlock::makeImage(processed.data, processed.mimeType));
+      if (context.model && std::find(context.model->input.begin(), context.model->input.end(),
+                                     "image") == context.model->input.end()) {
+        Json details = Json::object();
+        details.set("imageUnsupportedByModel", context.model->id);
+        result.details = std::move(details);
+      }
       Json structured = Json::object();
       structured.set("type", "image");
       structured.set("data", processed.data);

@@ -14,6 +14,7 @@ namespace pi::tools {
 using pi::agent::CancelToken;
 using pi::agent::Tool;
 using pi::agent::ToolResult;
+using pi::agent::ToolExecutionContext;
 using pi::agent::ToolUpdateCallback;
 using pi::ai::ContentBlock;
 using pi::ai::Json;
@@ -691,6 +692,15 @@ class EditTool : public Tool {
   explicit EditTool(fs::path cwd) : cwd_(std::move(cwd)) {}
 
   std::string name() const override { return "edit"; }
+  std::string promptSnippet() const override {
+    return "Make precise file edits with exact text replacement, including multiple disjoint edits in one call";
+  }
+  std::vector<std::string> promptGuidelines() const override {
+    return {
+        "Use edit for targeted changes. Batch changes to one file in a single call.",
+        "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+    };
+  }
   std::string description() const override {
     return "Edit a single file using exact text replacement. Every edits[].oldText must match a "
            "unique, non-overlapping region of the original file. If two changes affect the same "
@@ -702,13 +712,19 @@ class EditTool : public Tool {
         R"json({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)"},"edits":{"type":"array","description":"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."},"newText":{"type":"string","description":"Replacement text for this targeted edit."}},"required":["oldText","newText"]}}},"required":["path","edits"]})json");
   }
 
+  ToolResult execute(const std::string& toolCallId, const Json& args, CancelToken& cancel,
+                     const ToolUpdateCallback& onUpdate) override {
+    return execute(toolCallId, args, cancel, onUpdate, ToolExecutionContext{});
+  }
+
   ToolResult execute(const std::string&, const Json& args, CancelToken& cancel,
-                     const ToolUpdateCallback&) override {
+                     const ToolUpdateCallback&, const ToolExecutionContext& context) override {
     detail::checkCancelled(cancel);
     const std::string inputPath = detail::requireString(args, "path");
     const auto edits = parseEdits(args);
+    const fs::path effectiveCwd = context.cwd.empty() ? cwd_ : context.cwd;
     std::string shownPath = inputPath;
-    const fs::path absPath = detail::findExistingPath(inputPath, cwd_, &shownPath);
+    const fs::path absPath = detail::findExistingPath(inputPath, effectiveCwd, &shownPath);
 
     std::string rawContent;
     try {

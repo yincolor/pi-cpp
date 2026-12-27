@@ -22,6 +22,7 @@ namespace pi::tools {
 using pi::agent::CancelToken;
 using pi::agent::Tool;
 using pi::agent::ToolResult;
+using pi::agent::ToolExecutionContext;
 using pi::agent::ToolUpdateCallback;
 using pi::ai::ContentBlock;
 using pi::ai::Json;
@@ -207,6 +208,10 @@ class BashTool : public Tool {
   }
 
   std::string name() const override { return "bash"; }
+  std::string promptSnippet() const override { return "Execute bash commands (ls, grep, find, etc.)"; }
+  std::vector<std::string> promptGuidelines() const override {
+    return {"You can inspect PI_* environment variables for current model and session details."};
+  }
   std::string description() const override {
     std::string description =
         "Execute a bash command in the current working directory. Returns stdout and stderr. "
@@ -232,8 +237,13 @@ class BashTool : public Tool {
         R"json({"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional, no default timeout)"}},"required":["command"]})json");
   }
 
-  ToolResult execute(const std::string&, const Json& args, CancelToken& cancel,
+  ToolResult execute(const std::string& toolCallId, const Json& args, CancelToken& cancel,
                      const ToolUpdateCallback& onUpdate) override {
+    return execute(toolCallId, args, cancel, onUpdate, ToolExecutionContext{});
+  }
+
+  ToolResult execute(const std::string&, const Json& args, CancelToken& cancel,
+                     const ToolUpdateCallback& onUpdate, const ToolExecutionContext& context) override {
     detail::checkCancelled(cancel);
     const std::string command = detail::requireString(args, "command");
     auto timeoutOpt = detail::optionalNumber(args, "timeout");
@@ -265,7 +275,8 @@ class BashTool : public Tool {
     argv.push_back(options_.commandPrefix.empty() ? command
                                                    : options_.commandPrefix + "\n" + command);
 
-    const std::string cwdString = options_.cwd.string();
+    const std::string cwdString =
+        (context.cwd.empty() ? options_.cwd : context.cwd).string();
     reproc::process process;
     reproc::options procOptions;
     procOptions.working_directory = cwdString.c_str();

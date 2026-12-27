@@ -460,6 +460,22 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             if "TUI_MARKDOWN" in last_user:
                 send_text("# Markdown Heading\n\n- bullet item\n\n```\ncode sample\n```\n\n**bold** and `inline`")
                 return
+            if "CFG_TOOL_PROBE" in last_user:
+                send_text("cfg probe done")
+                return
+            if "CWD_TOOL_PROBE" in last_user:
+                tool_messages = [
+                    m for m in messages[last_user_index + 1:]
+                    if isinstance(m, dict) and m.get("role") == "tool"
+                ]
+                if not tool_messages:
+                    send_tool_call("call_cwd_probe", "bash", {"command": "cat cwd_marker.txt"})
+                else:
+                    text = content_text(tool_messages[-1].get("content")).strip()
+                    if "CWD_MARKER_W2" not in text:
+                        self.server.failures.append(f"session cwd tool result: {text!r}")
+                    send_text("cwd probe done")
+                return
             if "RELOADEXT" in last_user:
                 tool_messages = [
                     m for m in messages[last_user_index + 1:]
@@ -8769,6 +8785,132 @@ def test_remaining_settings_keys(binary: str, server: MockServer) -> None:
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def test_settings_themes_keybindings_builtins_and_session_cwd(
+        binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-settings-reload-cwd-")
+    agent_dir = os.path.join(temp, "agent")
+    work1 = os.path.join(temp, "work1")
+    work2 = os.path.join(temp, "work2")
+    os.makedirs(agent_dir)
+    os.makedirs(work1)
+    os.makedirs(work2)
+    write_config(agent_dir, server.port)
+
+    theme_a = os.path.join(temp, "themes", "alpha")
+    theme_b = os.path.join(temp, "themes", "beta")
+    os.makedirs(theme_a)
+    os.makedirs(theme_b)
+    keybindings_path = os.path.join(agent_dir, "keybindings.json")
+    with open(keybindings_path, "w", encoding="utf-8") as handle:
+        json.dump({"app.interrupt": ["ctrl+i"], "custom.action": ["ctrl+x"]}, handle)
+
+    settings = {
+        "defaultProvider": "mock",
+        "defaultModel": "mock-model",
+        "defaultTools": ["read", "bash", "edit", "write", "+tool_search"],
+        "themes": [theme_a, "-" + theme_b],
+        "extensions": ["-builtin:tool-search", "-builtin:codemode"],
+    }
+    with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as handle:
+        json.dump(settings, handle)
+
+    def tool_names_from_body(body: dict[str, Any]) -> list[str]:
+        names = []
+        for tool in body.get("tools", []) or []:
+            if not isinstance(tool, dict):
+                continue
+            fn = tool.get("function") if isinstance(tool.get("function"), dict) else {}
+            name = fn.get("name") or tool.get("name")
+            if isinstance(name, str):
+                names.append(name)
+        return names
+
+    rpc_w2 = RpcProc(binary, agent_dir, work2, no_session=False)
+    session_path = ""
+    try:
+        st = response_for(rpc_w2, {"id": "cwd-st", "type": "get_state"})
+        session_path = st.get("data", {}).get("sessionFile", "")
+        check(isinstance(session_path, str) and session_path and os.path.exists(session_path),
+              f"cwd session file created {st!r}")
+    finally:
+        rpc_w2.close()
+    with open(os.path.join(work2, "cwd_marker.txt"), "w", encoding="utf-8") as handle:
+        handle.write("CWD_MARKER_W2\n")
+
+    rpc = RpcProc(binary, agent_dir, work1, no_session=True)
+    try:
+        r = response_for(rpc, {"id": "cfg-s1", "type": "prompt", "message": "/settings"})
+        data = r.get("data", {})
+        check(r.get("success") is True and data.get("disposition") == "handled",
+              f"settings summary response {r!r}")
+        check(data.get("themes") == [theme_a], f"themes include {data.get('themes')!r}")
+        check(data.get("themeExcludePaths") == [theme_b],
+              f"themes exclude {data.get('themeExcludePaths')!r}")
+        kb = data.get("keybindings", {})
+        check(isinstance(kb, dict) and kb.get("app.interrupt") == ["ctrl+i"],
+              f"keybindings loaded {kb!r}")
+        check(data.get("keybindingDiagnostics") == [],
+              f"keybindings diagnostics clean {data.get('keybindingDiagnostics')!r}")
+        builtins = data.get("builtinExtensions", {})
+        check(builtins.get("codemode") is False and builtins.get("tool-search") is False and
+              builtins.get("mcp") is True, f"builtin toggles {builtins!r}")
+
+        server.request_bodies.clear()
+        prompt_and_collect(rpc, "cfg-p1", "CFG_TOOL_PROBE")
+        body = server.request_bodies[-1]
+        names = tool_names_from_body(body)
+        check("tool_search" not in names, f"disabled tool-search builtin absent {names!r}")
+
+        settings = {
+            "defaultProvider": "mock",
+            "defaultModel": "mock-model",
+            "defaultTools": ["read", "bash", "edit", "write", "+tool_search"],
+            "themes": [theme_b],
+            "extensions": ["+builtin:tool-search", "-builtin:codemode"],
+        }
+        with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as handle:
+            json.dump(settings, handle)
+        with open(keybindings_path, "w", encoding="utf-8") as handle:
+            handle.write("[]")
+
+        r = response_for(rpc, {"id": "cfg-r1", "type": "reload"})
+        check(r.get("success") is True, f"settings reload response {r!r}")
+        r = response_for(rpc, {"id": "cfg-s2", "type": "prompt", "message": "/settings"})
+        data = r.get("data", {})
+        check(data.get("themes") == [theme_b] and data.get("themeExcludePaths") == [],
+              f"reloaded themes {data.get('themes')!r} / {data.get('themeExcludePaths')!r}")
+        builtins = data.get("builtinExtensions", {})
+        check(builtins.get("tool-search") is True and builtins.get("codemode") is False,
+              f"reloaded builtin toggles {builtins!r}")
+        diagnostics = data.get("keybindingDiagnostics", [])
+        check(isinstance(diagnostics, list) and
+              any("Invalid keybindings file" in str(item) for item in diagnostics),
+              f"invalid keybindings diagnostic {diagnostics!r}")
+        check(data.get("keybindings") == {}, f"invalid keybindings ignored {data.get('keybindings')!r}")
+
+        server.request_bodies.clear()
+        prompt_and_collect(rpc, "cfg-p2", "CFG_TOOL_PROBE")
+        body = server.request_bodies[-1]
+        names = tool_names_from_body(body)
+        check("tool_search" in names, f"enabled tool-search builtin restored {names!r}")
+
+        r = response_for(rpc, {"id": "cwd-sw1", "type": "switch_session",
+                                "sessionPath": session_path})
+        check(r.get("success") is True, f"switch cwd session response {r!r}")
+        server.request_bodies.clear()
+        events = prompt_and_collect(rpc, "cwd-p1", "CWD_TOOL_PROBE")
+        ends = tool_end_events(events)
+        check(any("CWD_MARKER_W2" in content_text(item.get("result", {}).get("content"))
+                  for item in ends), f"session cwd tool result {ends!r}")
+        body = server.request_bodies[-1]
+        dump = json.dumps(body)
+        check("Current working directory: " + work2 in dump,
+              f"session cwd system prompt {dump[:500]}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def test_packages_and_extensions_cli(binary: str, server: MockServer) -> None:
     import shutil as _shutil
     import tarfile
@@ -14745,6 +14887,7 @@ def main() -> int:
         test_auto_retry(binary, server)
         test_cli_sessions_and_file_args(binary, server)
         test_reload_hot_reload(binary, server)
+        test_settings_themes_keybindings_builtins_and_session_cwd(binary, server)
     finally:
         server.close()
     for failure in server.failures:

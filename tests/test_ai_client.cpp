@@ -4960,6 +4960,40 @@ void testOpenAIThinkingFormatsAndCompat() {
       CHECK(systemMessages->asArray()[0].stringOr("content").find("front") != std::string::npos);
       CHECK(systemMessages->asArray()[0].stringOr("content").find("mid") != std::string::npos);
     }
+
+    // Explicit boundary: supportsMidConvoToolAdditions is accepted in compat data
+    // but cannot be expressed by the current ChatMessage transcript model, so the
+    // top-level tools list stays authoritative and no per-message tools are emitted.
+    Json toolAddCompat = Json::object({
+        {"supportsMidConvoSystemMessages", true},
+        {"supportsMidConvoToolAdditions", true},
+    });
+    auto toolAddModel = modelFor("compat-tool-add", "custom", toolAddCompat, Json::object());
+    StreamRequest toolAddRequest;
+    toolAddRequest.systemPrompt = "front";
+    toolAddRequest.messages = {user, midSystem, user2};
+    toolAddRequest.tools = {tool};
+    Json toolAddBody = Json::parse(adapter->buildRequest(provider, toolAddModel, toolAddRequest).body);
+    const Json* topLevelTools = toolAddBody.find("tools");
+    CHECK(topLevelTools && topLevelTools->isArray() && topLevelTools->asArray().size() == 1);
+    if (topLevelTools && topLevelTools->isArray() && topLevelTools->asArray().size() == 1) {
+      const Json* fn = topLevelTools->asArray()[0].find("function");
+      CHECK(fn && fn->stringOr("name") == "tool_a");
+    }
+    const Json* toolAddMessages = toolAddBody.find("messages");
+    CHECK(toolAddMessages && toolAddMessages->isArray() &&
+          toolAddMessages->asArray().size() == 4);
+    if (toolAddMessages && toolAddMessages->isArray()) {
+      bool sawMidSystem = false;
+      for (const auto& message : toolAddMessages->asArray()) {
+        if (message.stringOr("role") == "system" &&
+            message.stringOr("content").find("mid") != std::string::npos) {
+          sawMidSystem = true;
+          CHECK(message.find("tools") == nullptr);
+        }
+      }
+      CHECK(sawMidSystem);
+    }
   }
 
   // Missing finish_reason is tolerated when compat.supportsFinishReason is false.

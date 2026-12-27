@@ -11,7 +11,8 @@ namespace {
 
 const std::vector<std::string>& unsupportedStrictKeys() {
   static const std::vector<std::string> keys = {
-      "$ref",          "$defs",        "definitions",       "allOf",
+      "$ref",          "$dynamicRef",  "$dynamicAnchor",    "$defs",
+      "definitions",       "allOf",
       "oneOf",         "patternProperties", "dependentSchemas", "dependencies",
       "unevaluatedProperties", "unevaluatedItems", "propertyNames", "contains", "prefixItems",
       "not",           "if",           "then",              "else",

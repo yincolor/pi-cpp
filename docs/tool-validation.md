@@ -58,8 +58,9 @@
 - 工具选择在 `RpcServer` 构建 `AgentOptions.tools` 前应用；`get_available_tools` 不存在，模型请求只收到过滤后的工具定义。
 - `bash` 结果现在同时提供与上游对齐的 `structuredContent`：`output`（上限 1 MiB）、`truncated`、
   可选 `full_output_path`/`full_output_error`、`exit_code`、`wall_time_seconds`；其他工具已有
-  `details`（read/edit/bash/grep/find/ls）与 read/MCP/扩展的 `structuredContent` 基础支持。
+  `details`（read/edit/bash/grep/find/ls）与 read/MCP/扩展的 `structuredContent` 支持；read 按当前模型
+  `input` 输出 `imageUnsupportedByModel`，工具执行 cwd 跟随当前会话/上下文。
 - `tool_search` / deferred / codemode exposure 已实现（MCP lazy 与动态 `tools/list_changed` 刷新、
-  扩展工具动态激活已接入）；核心不实现 codemode JS 脚本工具，且 MCP 默认 exposure 仍为 `direct`；
-  `defaultTools` 中 `+name` 启用当前不存在的扩展工具不会延后生效；`tool_search` 加载状态持久化到
-  session custom entry。
+  扩展工具动态激活已接入）；核心已内置独立 `codemode` JS 工具（worker、store、settings），MCP 默认
+  exposure 为 `codemode`；`defaultTools` 中 `+name` 启用当前不存在的扩展工具不会延后生效；`tool_search`
+  加载状态持久化到 session custom entry。

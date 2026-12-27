@@ -403,6 +403,7 @@ class RpcServer {
 
     AgentOptions options;
     options.systemPrompt = config_.systemPrompt;
+    options.cwd = activeCwd();
     options.provider = config_.provider;
     options.model = config_.model;
     options.thinkingLevel = config_.thinkingLevel;
@@ -665,6 +666,13 @@ class RpcServer {
     }
   }
 
+  std::filesystem::path activeCwd() const {
+    if (session_ && !session_->header().cwd.empty()) {
+      return std::filesystem::path(session_->header().cwd);
+    }
+    return std::filesystem::path(config_.cwd);
+  }
+
   std::filesystem::path sessionDirectory() const {
     if (!config_.sessionDir.empty()) return std::filesystem::path(config_.sessionDir);
     return pi::session::defaultSessionDir(config_.cwd, config_.sessionConfigDir);
@@ -892,7 +900,7 @@ class RpcServer {
       const auto model = agent_->model();
       sections.set("model", "You are running on " + model.provider + "/" + model.id + ".");
     }
-    sections.set("cwd", "Current working directory: " + config_.cwd);
+    sections.set("cwd", "Current working directory: " + activeCwd().string());
     const std::string skillsIndex = skills_.systemPromptIndex();
     if (!skillsIndex.empty()) sections.set("skills", skillsIndex);
     return sections;
@@ -1164,7 +1172,7 @@ class RpcServer {
     params.set("code", code);
     params.set("captureErrors", true);
     params.set("toolCallId", toolCallId);
-    params.set("cwd", config_.cwd);
+    params.set("cwd", activeCwd().string());
     params.set("timeoutMs", config_.codemodeTimeoutMs);
     params.set("memoryLimitMb", config_.codemodeMemoryLimitMb);
     params.set("store", latestCodemodeStore());
@@ -1404,7 +1412,9 @@ class RpcServer {
                const pi::agent::ToolUpdateCallback& onUpdate) {
           return executeCoreCodemodeScript(toolCallId, args, cancel, onUpdate);
         });
-    defaultTools.push_back(codemodeTool);
+    const bool codemodeBuiltinEnabled =
+        !cfg.noExtensions && detail::builtinExtensionEnabled(cfg, "codemode");
+    if (codemodeBuiltinEnabled) defaultTools.push_back(codemodeTool);
     const std::string extensionAgentDir =
         cfg.sessionConfigDir.empty() ? cfg.piCppDir : cfg.sessionConfigDir;
     built.piExtensions = std::make_unique<detail::PiExtHost>(
@@ -1431,9 +1441,12 @@ class RpcServer {
       const pi::ai::ProviderConfig* provider = cfg.registry.findProvider(providerId);
       return provider ? provider->apiKey : std::string();
     };
+    const bool mcpBuiltinEnabled =
+        !cfg.noExtensions && detail::builtinExtensionEnabled(cfg, "mcp");
     built.mcp = std::make_unique<detail::McpHost>(
-        cfg.cwd, extensionAgentDir, cfg.agentDir, !cfg.noMcp, cfg.projectTrusted,
-        mcpReservedToolNames, mcpAuthResolver, built.piExtensions->registeredMcpServers());
+        cfg.cwd, extensionAgentDir, cfg.agentDir, !cfg.noMcp && mcpBuiltinEnabled,
+        cfg.projectTrusted, mcpReservedToolNames, mcpAuthResolver,
+        built.piExtensions->registeredMcpServers());
     built.mcp->setSamplingHandler([&cfg](const Json& params) -> Json {
       const pi::ai::Model* model = nullptr;
       if (cfg.hasModel && !cfg.model.id.empty()) {
@@ -1541,6 +1554,8 @@ class RpcServer {
       }
       defaultTools = std::move(directTools);
     }
+    const bool toolSearchBuiltinEnabled =
+        !cfg.noExtensions && detail::builtinExtensionEnabled(cfg, "tool-search");
     pi::agent::ToolPtr toolSearchTool = detail::createToolSearchTool(
         built.deferred, [this](const pi::agent::ToolPtr& tool) {
           if (agent_ && tool) {
@@ -1550,7 +1565,7 @@ class RpcServer {
           }
           if (tool) persistToolSearchLoaded(tool->name());
         });
-    defaultTools.push_back(toolSearchTool);
+    if (toolSearchBuiltinEnabled) defaultTools.push_back(toolSearchTool);
     built.allTools = defaultTools;
     for (const auto& entry : built.deferred->entries()) {
       if (entry.tool) built.allTools.push_back(entry.tool);
@@ -1629,7 +1644,7 @@ class RpcServer {
           if (entry == "-tool_search") disabled = true;
         }
       }
-      if (!disabled) defaultTools.push_back(toolSearchTool);
+      if (!disabled && toolSearchBuiltinEnabled) defaultTools.push_back(toolSearchTool);
     }
     bool hasCodemodeExposure = false;
     for (const auto& entry : built.deferred->entries()) {
@@ -1898,6 +1913,17 @@ class RpcServer {
     config_.extensionPaths = reloaded.extensionPaths;
     config_.extensionExcludePaths = reloaded.extensionExcludePaths;
     config_.extensionExcludePatterns = reloaded.extensionExcludePatterns;
+    config_.themes = reloaded.themes;
+    config_.themeExcludePaths = reloaded.themeExcludePaths;
+    config_.themeExcludePatterns = reloaded.themeExcludePatterns;
+    config_.builtinExtensionToggles = reloaded.builtinExtensionToggles;
+    config_.keybindings = reloaded.keybindings;
+    config_.keybindingDiagnostics = reloaded.keybindingDiagnostics;
+    config_.packages = reloaded.packages;
+    config_.showImages = reloaded.showImages;
+    config_.imageWidthCells = reloaded.imageWidthCells;
+    config_.websocketConnectTimeoutMs = reloaded.websocketConnectTimeoutMs;
+    config_.extensionRuntime = reloaded.extensionRuntime;
     config_.skillPaths = reloaded.skillPaths;
     config_.skillExcludePaths = reloaded.skillExcludePaths;
     config_.skillExcludePatterns = reloaded.skillExcludePatterns;
@@ -3890,7 +3916,7 @@ class RpcServer {
 
   Json buildPiExtSnapshot() {
     Json patch = Json::object();
-    patch.set("cwd", config_.cwd);
+    patch.set("cwd", activeCwd().string());
     patch.set("mode", "rpc");
     patch.set("hasUI", true);
     patch.set("projectTrusted", config_.projectTrusted);
@@ -5022,7 +5048,12 @@ class RpcServer {
         if (!immediate) {
           pi::agent::ToolUpdateCallback onUpdate = [](const pi::agent::ToolResult&) {};
           try {
-            result = target->execute(toolCallId, validatedArgs, cancel, onUpdate);
+            pi::agent::ToolExecutionContext toolContext;
+            const std::string cwdOverride = params.stringOr("cwd");
+            toolContext.cwd = cwdOverride.empty() ? activeCwd() : std::filesystem::path(cwdOverride);
+            const pi::ai::Model model = agent_->model();
+            toolContext.model = &model;
+            result = target->execute(toolCallId, validatedArgs, cancel, onUpdate, toolContext);
             isError = result.isError;
           } catch (const std::exception& error) {
             result = pi::agent::ToolResult::error(error.what());
@@ -5376,6 +5407,20 @@ class RpcServer {
     data.set("enabledModels", stringArray(config_.enabledModels));
     data.set("disabledProviders", stringArray(config_.disabledProviders));
     data.set("trustDiagnostics", stringArray(config_.trustDiagnostics));
+    data.set("themes", stringArray(config_.themes));
+    data.set("themeExcludePaths", stringArray(config_.themeExcludePaths));
+    data.set("themeExcludePatterns", stringArray(config_.themeExcludePatterns));
+    data.set("keybindingDiagnostics", stringArray(config_.keybindingDiagnostics));
+    data.set("keybindings", config_.keybindings);
+    {
+      Json builtins = Json::object();
+      for (const char* name : {"mcp", "llama.cpp", "codemode", "tool-search"}) {
+        bool enabled = detail::builtinExtensionEnabled(config_, name);
+        if (config_.noExtensions) enabled = false;
+        builtins.set(name, enabled);
+      }
+      data.set("builtinExtensions", std::move(builtins));
+    }
     {
       Json packages = Json::array();
       for (const auto& pkg : config_.packages) {
@@ -6586,6 +6631,7 @@ class RpcServer {
     sessionLoadedFromFile_ = false;
     config_.noSession = false;
     config_.sessionId = session_->sessionId();
+    agent_->setCwd(activeCwd());
     agent_->setMessages({});
     agent_->setSystemPrompt(renderSystemSections(composeSystemSections()));
     syncStateFromSession();
@@ -6604,7 +6650,7 @@ class RpcServer {
     header.version = 3;
     header.id = pi::session::generateSessionId();
     header.timestamp = pi::session::nowIso8601();
-    header.cwd = config_.cwd;
+    header.cwd = activeCwd().string();
     if (!sessionFile_.empty()) {
       std::error_code existsEc;
       if (std::filesystem::exists(sessionFile_, existsEc)) header.parentSession = sessionFile_;
@@ -6692,6 +6738,7 @@ class RpcServer {
       sessionName_ = requestedName.empty() ? config_.sessionName : requestedName;
     }
     sessionLoadedFromFile_ = false;
+    agent_->setCwd(config_.cwd);
     agent_->setMessages({});
     agent_->setSystemPrompt(renderSystemSections(composeSystemSections()));
     resetSystemMessageState();

@@ -45,6 +45,8 @@ class Agent {
   void setSystemPrompt(std::string systemPrompt);
 
   pi::ai::Model model() const;
+  std::filesystem::path cwd() const;
+  void setCwd(std::filesystem::path cwd);
   pi::ai::ProviderConfig provider() const;
   void setModel(pi::ai::ProviderConfig provider, pi::ai::Model model);
   void setModelId(const std::string& modelId);  // updates current model.id only
@@ -162,6 +164,7 @@ class Agent {
   std::string systemPrompt_;
   pi::ai::ProviderConfig provider_;
   pi::ai::Model model_;
+  std::filesystem::path cwd_;
   ThinkingLevel thinkingLevel_ = ThinkingLevel::Off;
   std::vector<ToolPtr> tools_;
   std::vector<AgentMessage> messages_;

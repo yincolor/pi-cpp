@@ -318,7 +318,9 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
 - **OpenAI Completions 路径**（如 `deepseek-v4-pro`）：请求 URL 为 `<base>/chat/completions`，
   使用 Bearer Authorization（内置 provider 为 bearer；models.json 显式 `authScheme:"api-key"`
   仍支持 api-key）；body 的 `model` 使用 deployment 映射名但 assistant message 保留 catalog id。
-  不发送 prompt cache 参数；支持 `supportsMidConvoSystemMessages`（保留会话中间 system 消息位置）、
+  不发送 prompt cache 参数；支持 `supportsMidConvoSystemMessages`（保留会话中间 system 消息位置）；
+  `supportsMidConvoToolAdditions` 当前为显式边界：接受 compat 字段但 transcript 无 per-message 工具声明，
+  不生成 Kimi 风格 tools 系统消息，顶层 tools 列表保持权威；
   `requiresReasoningContentOnAssistantMessages`（assistant thinking 回放为 `reasoning_content`）、
   `thinkingFormat:"openai"`（顶层 `reasoning_effort`，off 省略）、`supportsDeveloperRole:false`
   （使用 system 而非 developer）。

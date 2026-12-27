@@ -22,6 +22,7 @@ namespace pi::tools {
 using pi::agent::CancelToken;
 using pi::agent::Tool;
 using pi::agent::ToolResult;
+using pi::agent::ToolExecutionContext;
 using pi::agent::ToolUpdateCallback;
 using pi::ai::ContentBlock;
 using pi::ai::Json;
@@ -271,6 +272,9 @@ class GrepTool : public Tool {
   explicit GrepTool(fs::path cwd) : cwd_(std::move(cwd)) {}
 
   std::string name() const override { return "grep"; }
+  std::string promptSnippet() const override {
+    return "Search file contents for patterns (respects .gitignore)";
+  }
   std::string description() const override {
     return "Search file contents for a pattern. Returns matching lines with file paths and line "
            "numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is "
@@ -281,9 +285,15 @@ class GrepTool : public Tool {
         R"json({"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern (regex or literal string)"},"path":{"type":"string","description":"Directory or file to search (default: current directory)"},"glob":{"type":"string","description":"Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"},"ignoreCase":{"type":"boolean","description":"Case-insensitive search (default: false)"},"literal":{"type":"boolean","description":"Treat pattern as literal string instead of regex (default: false)"},"context":{"type":"number","description":"Number of lines to show before and after each match (default: 0)"},"limit":{"type":"number","description":"Maximum number of matches to return (default: 100)"}},"required":["pattern"]})json");
   }
 
+  ToolResult execute(const std::string& toolCallId, const Json& args, CancelToken& cancel,
+                     const ToolUpdateCallback& onUpdate) override {
+    return execute(toolCallId, args, cancel, onUpdate, ToolExecutionContext{});
+  }
+
   ToolResult execute(const std::string&, const Json& args, CancelToken& cancel,
-                     const ToolUpdateCallback&) override {
+                     const ToolUpdateCallback&, const ToolExecutionContext& toolContext) override {
     detail::checkCancelled(cancel);
+    const fs::path effectiveCwd = toolContext.cwd.empty() ? cwd_ : toolContext.cwd;
     const std::string pattern = detail::requireString(args, "pattern");
     const std::string inputPath = detail::optionalString(args, "path").value_or(".");
     const std::string glob = detail::optionalString(args, "glob").value_or("");
@@ -296,7 +306,7 @@ class GrepTool : public Tool {
     }
     const int64_t limit = detail::effectiveLimit(args, "limit", 100);
 
-    const fs::path searchPath = detail::resolveToCwd(inputPath, cwd_);
+    const fs::path searchPath = detail::resolveToCwd(inputPath, effectiveCwd);
     std::error_code ec;
     if (!fs::exists(searchPath, ec)) {
       throw std::runtime_error("Path not found: " + searchPath.string());
@@ -575,6 +585,9 @@ class FindTool : public Tool {
   explicit FindTool(fs::path cwd) : cwd_(std::move(cwd)) {}
 
   std::string name() const override { return "find"; }
+  std::string promptSnippet() const override {
+    return "Find files by glob pattern (respects .gitignore)";
+  }
   std::string description() const override {
     return "Search for files by glob pattern. Returns matching file paths relative to the search "
            "directory. Respects .gitignore. Output is truncated to 1000 results or 50KB (whichever "
@@ -585,13 +598,19 @@ class FindTool : public Tool {
         R"json({"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"},"path":{"type":"string","description":"Directory to search in (default: current directory)"},"limit":{"type":"number","description":"Maximum number of results (default: 1000)"}},"required":["pattern"]})json");
   }
 
+  ToolResult execute(const std::string& toolCallId, const Json& args, CancelToken& cancel,
+                     const ToolUpdateCallback& onUpdate) override {
+    return execute(toolCallId, args, cancel, onUpdate, ToolExecutionContext{});
+  }
+
   ToolResult execute(const std::string&, const Json& args, CancelToken& cancel,
-                     const ToolUpdateCallback&) override {
+                     const ToolUpdateCallback&, const ToolExecutionContext& context) override {
     detail::checkCancelled(cancel);
     const std::string pattern = detail::requireString(args, "pattern");
     const std::string inputPath = detail::optionalString(args, "path").value_or(".");
     const int64_t limit = detail::effectiveLimit(args, "limit", 1000);
-    const fs::path searchPath = detail::resolveToCwd(inputPath, cwd_);
+    const fs::path effectiveCwd = context.cwd.empty() ? cwd_ : context.cwd;
+    const fs::path searchPath = detail::resolveToCwd(inputPath, effectiveCwd);
     std::error_code ec;
     if (!fs::exists(searchPath, ec)) {
       throw std::runtime_error("Path not found: " + searchPath.string());
@@ -713,6 +732,7 @@ class LsTool : public Tool {
   explicit LsTool(fs::path cwd) : cwd_(std::move(cwd)) {}
 
   std::string name() const override { return "ls"; }
+  std::string promptSnippet() const override { return "List directory contents"; }
   std::string description() const override {
     return "List directory contents. Returns entries sorted alphabetically, with '/' suffix for "
            "directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever "
@@ -723,12 +743,18 @@ class LsTool : public Tool {
         R"json({"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)"},"limit":{"type":"number","description":"Maximum number of entries to return (default: 500)"}}})json");
   }
 
+  ToolResult execute(const std::string& toolCallId, const Json& args, CancelToken& cancel,
+                     const ToolUpdateCallback& onUpdate) override {
+    return execute(toolCallId, args, cancel, onUpdate, ToolExecutionContext{});
+  }
+
   ToolResult execute(const std::string&, const Json& args, CancelToken& cancel,
-                     const ToolUpdateCallback&) override {
+                     const ToolUpdateCallback&, const ToolExecutionContext& context) override {
     detail::checkCancelled(cancel);
     const std::string inputPath = detail::optionalString(args, "path").value_or(".");
     const int64_t limit = detail::effectiveLimit(args, "limit", 500);
-    const fs::path dirPath = detail::resolveToCwd(inputPath, cwd_);
+    const fs::path effectiveCwd = context.cwd.empty() ? cwd_ : context.cwd;
+    const fs::path dirPath = detail::resolveToCwd(inputPath, effectiveCwd);
     std::error_code ec;
     if (!fs::exists(dirPath, ec)) {
       throw std::runtime_error("Path not found: " + dirPath.string());

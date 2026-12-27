@@ -67,6 +67,7 @@ Agent::Agent(AgentOptions options) {
   systemPrompt_ = std::move(options.systemPrompt);
   provider_ = std::move(options.provider);
   model_ = std::move(options.model);
+  cwd_ = std::move(options.cwd);
   if (model_.provider.empty()) model_.provider = provider_.id;
   thinkingLevel_ = options.thinkingLevel;
   tools_ = std::move(options.tools);
@@ -127,6 +128,16 @@ void Agent::setSystemPrompt(std::string systemPrompt) {
 pi::ai::Model Agent::model() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return model_;
+}
+
+std::filesystem::path Agent::cwd() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return cwd_;
+}
+
+void Agent::setCwd(std::filesystem::path cwd) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  cwd_ = std::move(cwd);
 }
 
 pi::ai::ProviderConfig Agent::provider() const {
@@ -619,7 +630,18 @@ Agent::ExecutedToolCall Agent::executePreparedToolCall(const PreparedToolCall& p
     };
   }
   try {
-    executed.result = prepared.tool->execute(prepared.call.toolCallId, prepared.args, cancel, onUpdate);
+    pi::ai::Model model;
+    std::filesystem::path cwd;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      model = model_;
+      cwd = cwd_;
+    }
+    pi::agent::ToolExecutionContext context;
+    context.cwd = cwd;
+    context.model = &model;
+    executed.result = prepared.tool->execute(prepared.call.toolCallId, prepared.args, cancel,
+                                             onUpdate, context);
     executed.isError = executed.result.isError;
   } catch (const std::exception& error) {
     executed.result = ToolResult::error(error.what());

@@ -780,6 +780,13 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
   };
   const bool supportsMidConvoSystemMessages =
       modelCompatBool(model, "supportsMidConvoSystemMessages", false);
+  // Explicit compatibility boundary: pi-cpp's ChatMessage has no per-message
+  // toolsAdded/toolsRemoved declarations, so Kimi-style mid-conversation tool
+  // declarations cannot be represented. Accept the upstream compat flag in model
+  // data but keep the top-level tools list authoritative; full transcript tool
+  // declarations remain a separate medium-term item.
+  [[maybe_unused]] const bool supportsMidConvoToolAdditions =
+      modelCompatBool(model, "supportsMidConvoToolAdditions", false);
   const bool requiresAssistantAfterToolResult =
       modelCompatBool(model, "requiresAssistantAfterToolResult", false);
   const bool requiresThinkingAsText =

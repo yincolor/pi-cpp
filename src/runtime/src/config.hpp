@@ -105,6 +105,12 @@ struct RuntimeConfig {
   std::vector<std::string> promptExcludePatterns;
   std::vector<std::string> extensionExcludePaths;
   std::vector<std::string> extensionExcludePatterns;
+  std::vector<std::string> themes;
+  std::vector<std::string> themeExcludePaths;
+  std::vector<std::string> themeExcludePatterns;
+  std::map<std::string, bool> builtinExtensionToggles;
+  pi::ai::Json keybindings = pi::ai::Json::object();
+  std::vector<std::string> keybindingDiagnostics;
   std::optional<std::vector<std::string>> defaultTools;
   std::string codemodeMode = "on";
   int64_t codemodeInlineBudget = 0;
@@ -166,6 +172,7 @@ bool isProviderDisabled(const RuntimeConfig& config, const std::string& provider
 std::vector<const pi::ai::Model*> availableModels(const RuntimeConfig& config);
 std::vector<const pi::ai::Model*> availableAllModels(const RuntimeConfig& config);
 bool isBuiltinToolName(const std::string& name);
+bool builtinExtensionEnabled(const RuntimeConfig& config, const std::string& name);
 bool toolPatternMatches(const std::string& pattern, const std::string& name);
 std::vector<std::string> filterToolNames(const RuntimeConfig& config,
                                          const std::vector<std::string>& availableNames);

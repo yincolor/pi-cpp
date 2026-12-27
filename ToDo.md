@@ -571,7 +571,7 @@
   `stripFrontmatter`/`formatReadLineRange`/`formatSize`/`withFileMutationQueue`、8 个 `is*ToolResult`/
   `isToolCallEventType`、`resizeImage`/`convertToPng`/`formatDimensionNote`、`Theme`（简化）/
   `createEventBus`/`ProjectTrustStore`（持久化）。仍为近似：`AgentSession` session resume/extension
-  bindings 细节、内建工具固定主会话 cwd；此前缺失的 `DefaultPackageManager.resolve`、
+  bindings 细节（内建工具 cwd 已按 session/上下文传递）；SDK 子路径模块/别名及 isModelType 等值导出已补齐（pi-ai models/providers/utils、pi-durable 全子路径、pi-codemode/pi-mcp、@mariozechner/* 别名）；此前缺失的 `DefaultPackageManager.resolve`、
   完整 `createMcpExtension` 资源/管理器与 codemode 实际执行已补齐（codemode 现为独立 worker 执行）；
   核心已内置独立 `codemode` 工具（worker、store、settings、提示词段），MCP 默认 exposure 已改为
   `codemode` 并自动激活。
