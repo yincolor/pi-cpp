@@ -151,7 +151,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 
 | 能力 | pi 1.11 | pi-rust | pi-cpp 当前 |
 | --- | --- | --- | --- |
-| 构建/依赖 | Node/npm | Cargo + 大量 crate | ✅ C++17/CMake + vendored asio/reproc/simdjson/quickjs/ftxui/ts-strip/node-js（+ Linux 下 mtgrep/fnd；可选 OpenSSL/PNG/JPEG/WebP）；无 JS 依赖 |
+| 构建/依赖 | Node/npm | Cargo + 大量 crate | ✅ C++17/CMake + FetchContent simdjson/asio/ftxui/quickjs-ng（`cmake/`，SHA256 锁定；quickjs-ng 为上游原版）+ vendored reproc/ts-strip/node-js（+ Linux 下 mtgrep/fnd；可选 OpenSSL/PNG/JPEG/WebP）；无 JS 依赖 |
 | 测试 | 大型 vitest + 真实 fixtures | 大规模测试 + 每日 parity | 🟡 ctest 12/12（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc）；`portable` 标签覆盖 9 项跨平台测试；`compare_rpc.py` 默认场景 6 records 0 diff；mock_http_test、npm runtime smoke、examples、导出审计；新增 `.github/workflows/ci.yml`（Linux/macOS 全量、Windows MSVC portable），远端首次运行待推送；无真实 provider 全量 wire fixture |
 | 跨平台 | Linux/macOS/Windows/Termux 完整 | 完整 | 🟡 代码按跨平台编写；GitHub Actions CI workflow 已添加（Windows MSVC 构建 + portable ctest、macOS/ Linux 全量 ctest、MSVC NOMINMAX/WIN32 定义、测试 env helper/MCP CLI 可移植修复）；仅 Linux 本地实测，Windows/macOS 实机与远端 CI 待运行；Windows 无 PowerShell/Node 子进程（用 WSL/Git Bash）；mtgrep/fnd 仅 Linux |
 | 分发/安装/更新 | npm/安装脚本/Nix/更新 | 安装脚本/Homebrew/更新 | 🟡 CMake install + `scripts/install.sh` + `pi-cpp update`（配置命令/本地 packages）；无预编译发布包/Homebrew/npm 配方/内置远程自更新 |
@@ -259,7 +259,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   before_provider_request、before_provider_headers）；`docs/extension-events.md`。
 - **TUI Phase 5 最小可用**：`src/runtime/src/tui.{hpp,cpp}` 通过子进程桥接 `--mode rpc`，
   流式消息/工具/状态、slash 建议与复用、输入历史、扩展 UI 模态、Esc/Ctrl-C abort/退出；
-  FTXUI 已 vendored 并链接；`test_tui_bridge`；`docs/tui.md`。
+  FTXUI 由 FetchContent 引入（`cmake/ftxui.cmake` + `cmake/patches/ftxui` overlay）并链接；`test_tui_bridge`；`docs/tui.md`。
 - **TUI 完善批次**：本地选择器（`/model`、`/thinking`、`/session` 信息面板、`/resume` 会话列表 + `--resume`、`/tree` 只读树）、Markdown 基础渲染（标题/列表/引用/围栏代码/行内粗体与代码）、多行输入（Enter 发送、Ctrl+J/Shift+Enter 换行）、扩展 UI select 分页滚动、子进程 stderr 管道捕获与 `stderr:` 通知、对话区按时间顺序滚动；`test_tui_bridge` 覆盖；`docs/tui.md`。
 - **统一项目 trust 门控**：项目 `.pi/extensions`、`.pi`/`.pi-cpp` `skills`/`prompts`、
   祖先 `.agents/skills`（排除 `~/.agents/skills`）及 native packages 均仅在受信任时加载；未信任时

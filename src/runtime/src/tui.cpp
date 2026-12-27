@@ -1,0 +1,3795 @@
+#include "tui.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "auth_cli.hpp"
+#include "ecosystem_cli.hpp"
+#include "pi/ai/image.hpp"
+#include "pi/ai/json.hpp"
+#include "pi/session/prompt_history.hpp"
+#include "prompt_history_store.hpp"
+#include "session_resolve.hpp"
+#include "stdio_json.hpp"
+
+#ifdef PI_CPP_HAVE_FTXUI
+#include "ftxui/component/app.hpp"
+#include "ftxui/component/component.hpp"
+#include "ftxui/component/component_options.hpp"
+#include "ftxui/component/event.hpp"
+#include "ftxui/dom/elements.hpp"
+#endif
+
+namespace pi::runtime::detail {
+
+namespace fs = std::filesystem;
+using pi::ai::Json;
+
+namespace {
+
+std::string contentText(const Json& content) {
+  if (content.isString()) return content.asString();
+  std::string text;
+  if (!content.isArray()) return text;
+  for (const auto& block : content.asArray()) {
+    if (!block.isObject()) continue;
+    const std::string type = block.stringOr("type");
+    if (type == "text") {
+      text += block.stringOr("text");
+    } else if (type == "image") {
+      const std::string mime = block.stringOr("mimeType");
+      if (!text.empty() && text.back() != '\n') text += "\n";
+      text += "[image";
+      if (!mime.empty()) text += ": " + mime;
+      if (block.has("width") && block.has("height")) {
+        text += " " + std::to_string(block.intOr("width", 0)) + "x" +
+                std::to_string(block.intOr("height", 0));
+      }
+      text += "]";
+    }
+  }
+  return text;
+}
+
+std::string messageText(const Json& message) {
+  if (!message.isObject()) return "";
+  if (const Json* content = message.find("content")) return contentText(*content);
+  return "";
+}
+
+std::string truncateText(const std::string& text, size_t maxChars) {
+  if (text.size() <= maxChars) return text;
+  return text.substr(0, maxChars) + "\n...[" + std::to_string(text.size() - maxChars) +
+         " more characters truncated in TUI]";
+}
+
+std::string trim(const std::string& value) {
+  size_t begin = 0;
+  while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin]))) ++begin;
+  size_t end = value.size();
+  while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) --end;
+  return value.substr(begin, end - begin);
+}
+
+std::string base64Encode(const std::string& input) {
+  static const char* table =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((input.size() + 2) / 3) * 4);
+  size_t index = 0;
+  while (index + 2 < input.size()) {
+    const unsigned int value =
+        (static_cast<unsigned char>(input[index]) << 16) |
+        (static_cast<unsigned char>(input[index + 1]) << 8) |
+        static_cast<unsigned char>(input[index + 2]);
+    out.push_back(table[(value >> 18) & 63]);
+    out.push_back(table[(value >> 12) & 63]);
+    out.push_back(table[(value >> 6) & 63]);
+    out.push_back(table[value & 63]);
+    index += 3;
+  }
+  if (index < input.size()) {
+    unsigned int value = static_cast<unsigned char>(input[index]) << 16;
+    if (index + 1 < input.size()) {
+      value |= static_cast<unsigned char>(input[index + 1]) << 8;
+    }
+    out.push_back(table[(value >> 18) & 63]);
+    out.push_back(table[(value >> 12) & 63]);
+    out.push_back(index + 1 < input.size() ? table[(value >> 6) & 63] : '=');
+    out.push_back('=');
+  }
+  return out;
+}
+
+std::string oneLinePreview(const std::string& text, size_t maxChars) {
+  std::string value;
+  for (char c : text) {
+    if (c == '\n' || c == '\r' || c == '\t') {
+      if (!value.empty() && value.back() != ' ') value.push_back(' ');
+    } else {
+      value.push_back(c);
+    }
+  }
+  value = trim(value);
+  if (value.size() > maxChars) value = value.substr(0, maxChars) + "...";
+  return value;
+}
+
+fs::path defaultConfigDirForTui() {
+  const char* overrideDir = std::getenv("PI_CPP_AGENT_DIR");
+  if (overrideDir && *overrideDir) return fs::path(overrideDir);
+#ifdef _WIN32
+  const char* appData = std::getenv("APPDATA");
+  if (appData && *appData) return fs::path(appData) / ".pi-cpp";
+#elif defined(__APPLE__)
+  const char* home = std::getenv("HOME");
+  if (home && *home) return fs::path(home) / "Library" / "Application Support" / "pi-cpp";
+#else
+  const char* xdg = std::getenv("XDG_CONFIG_HOME");
+  if (xdg && *xdg) return fs::path(xdg) / "pi-cpp";
+  const char* home = std::getenv("HOME");
+  if (home && *home) return fs::path(home) / ".config" / ".pi-cpp";
+#endif
+  return fs::path(".pi-cpp");
+}
+
+fs::path resolveExecutable(const std::string& executablePath) {
+#ifndef _WIN32
+  std::error_code ec;
+  const fs::path self = fs::read_symlink("/proc/self/exe", ec);
+  if (!ec) return self;
+#endif
+  fs::path path(executablePath);
+  if (path.is_relative()) {
+    const fs::path candidate = fs::path(".") / path;
+    std::error_code ec;
+    if (fs::is_regular_file(candidate, ec)) return fs::absolute(candidate, ec);
+  }
+  return path;
+}
+
+std::vector<std::string> buildRpcArgs(const CliOptions& options) {
+  std::vector<std::string> args;
+  args.push_back("--mode");
+  args.push_back("rpc");
+  auto add = [&](const std::string& flag, const std::string& value) {
+    if (value.empty()) return;
+    args.push_back(flag);
+    args.push_back(value);
+  };
+  add("--agent-dir", options.agentDir);
+  add("--provider", options.provider);
+  add("--model", options.model);
+  add("--thinking", options.thinking);
+  add("--api-key", options.apiKey);
+  add("--system-prompt", options.systemPrompt);
+  for (const auto& value : options.appendSystemPrompt) add("--append-system-prompt", value);
+  for (const auto& value : options.skillPaths) add("--skill", value);
+  for (const auto& value : options.promptTemplatePaths) add("--prompt-template", value);
+  add("--session", options.sessionPath);
+  add("--session-id", options.sessionId);
+  add("--session-dir", options.sessionDir);
+  add("--name", options.sessionName);
+  if (options.continueRecent) args.push_back("--continue");
+  if (!options.forkSession.empty()) {
+    args.push_back("--fork");
+    args.push_back(options.forkSession);
+  }
+  if (options.noSession) args.push_back("--no-session");
+  if (options.noExtensions) args.push_back("--no-extensions");
+  if (options.noMcp) args.push_back("--no-mcp");
+  if (options.noSkills) args.push_back("--no-skills");
+  if (options.noPromptTemplates) args.push_back("--no-prompt-templates");
+  if (options.noContextFiles) args.push_back("--no-context-files");
+  if (options.projectTrustOverride.has_value()) {
+    args.push_back(*options.projectTrustOverride ? "--approve" : "--no-approve");
+  }
+  if (!options.toolPatterns.empty()) {
+    std::string joined;
+    for (size_t i = 0; i < options.toolPatterns.size(); ++i) {
+      if (i) joined += ",";
+      joined += options.toolPatterns[i];
+    }
+    args.push_back("--tools");
+    args.push_back(joined);
+  }
+  if (!options.excludeToolPatterns.empty()) {
+    std::string joined;
+    for (size_t i = 0; i < options.excludeToolPatterns.size(); ++i) {
+      if (i) joined += ",";
+      joined += options.excludeToolPatterns[i];
+    }
+    args.push_back("--exclude-tools");
+    args.push_back(joined);
+  }
+  if (options.noTools) args.push_back("--no-tools");
+  if (options.noBuiltinTools) args.push_back("--no-builtin-tools");
+  if (!options.modelPatterns.empty()) {
+    std::string joined;
+    for (size_t i = 0; i < options.modelPatterns.size(); ++i) {
+      if (i) joined += ",";
+      joined += options.modelPatterns[i];
+    }
+    args.push_back("--models");
+    args.push_back(joined);
+  }
+  add("--max-turns", options.maxTurnsInput);
+  add("--max-cost", options.maxCostInput);
+  add("--output-schema", options.outputSchema);
+  return args;
+}
+
+}  // namespace
+
+#ifdef PI_CPP_HAVE_FTXUI
+
+namespace {
+
+using namespace ftxui;
+
+constexpr int kSelectPageSize = 8;
+constexpr int kSelectorPageSize = 10;
+
+enum class NativeImageProtocol { HalfBlock, Kitty, Iterm2 };
+
+NativeImageProtocol detectNativeImageProtocol() {
+  auto env = [](const char* name) {
+    const char* value = std::getenv(name);
+    return value ? std::string(value) : std::string();
+  };
+  std::string override = env("PI_TUI_IMAGE_PROTOCOL");
+  for (char& c : override) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (override == "halfblock" || override == "half" || override == "none" || override == "off") {
+    return NativeImageProtocol::HalfBlock;
+  }
+  if (override == "kitty") return NativeImageProtocol::Kitty;
+  if (override == "iterm2" || override == "iterm") return NativeImageProtocol::Iterm2;
+  const std::string term = env("TERM");
+  const std::string termProgram = env("TERM_PROGRAM");
+  const std::string lcTerminal = env("LC_TERMINAL");
+  if (!env("KITTY_WINDOW_ID").empty() || term.find("kitty") != std::string::npos ||
+      env("TERM") == "xterm-ghostty" || !env("WEZTERM_EXECUTABLE").empty()) {
+    return NativeImageProtocol::Kitty;
+  }
+  if (termProgram == "iTerm.app" || lcTerminal == "iTerm2" ||
+      termProgram == "WezTerm" || termProgram == "ghostty") {
+    return NativeImageProtocol::Iterm2;
+  }
+  return NativeImageProtocol::HalfBlock;
+}
+
+bool isEnterEvent(const Event& event) {
+  return event == Event::CtrlM;
+}
+
+std::string keyDataFromEvent(const Event& event) {
+  if (event == Event::Escape) return "\x1b";
+  if (event == Event::ArrowUp) return "\x1b[A";
+  if (event == Event::ArrowDown) return "\x1b[B";
+  if (event == Event::ArrowRight) return "\x1b[C";
+  if (event == Event::ArrowLeft) return "\x1b[D";
+  if (isEnterEvent(event) || event == Event::Return) return "\r";
+  if (event == Event::Tab) return "\t";
+  if (event == Event::Backspace) return "\x7f";
+  const std::string input = event.input();
+  return input;
+}
+
+
+bool isNewlineEvent(const Event& event) {
+  return event == Event::Return || event == Event::Special("\x1b\r");
+}
+
+Element inlineMarkdown(const std::string& line) {
+  Elements parts;
+  std::string buffer;
+  auto flush = [&]() {
+    if (!buffer.empty()) {
+      parts.push_back(text(buffer));
+      buffer.clear();
+    }
+  };
+  size_t index = 0;
+  while (index < line.size()) {
+    if (line.compare(index, 2, "**") == 0) {
+      const size_t end = line.find("**", index + 2);
+      if (end != std::string::npos) {
+        flush();
+        parts.push_back(text(line.substr(index + 2, end - index - 2)) | bold);
+        index = end + 2;
+        continue;
+      }
+    }
+    if (line[index] == '`') {
+      const size_t end = line.find('`', index + 1);
+      if (end != std::string::npos) {
+        flush();
+        parts.push_back(text(line.substr(index + 1, end - index - 1)) |
+                        color(Color::Yellow));
+        index = end + 1;
+        continue;
+      }
+    }
+    buffer.push_back(line[index++]);
+  }
+  flush();
+  if (parts.empty()) return text("");
+  if (parts.size() == 1) return parts.front();
+  return hbox(std::move(parts));
+}
+
+Elements markdownElements(const std::string& markdown) {
+  Elements out;
+  std::istringstream stream(markdown);
+  std::string line;
+  bool inCode = false;
+  while (std::getline(stream, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const std::string trimmed = trim(line);
+    if (trimmed.rfind("```", 0) == 0) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) {
+      out.push_back(text(line) | color(Color::GrayLight));
+      continue;
+    }
+    if (trimmed.empty()) {
+      out.push_back(text(""));
+      continue;
+    }
+    size_t hashes = 0;
+    while (hashes < line.size() && line[hashes] == '#') ++hashes;
+    if (hashes > 0 && hashes < line.size() && line[hashes] == ' ') {
+      out.push_back(text(trim(line.substr(hashes))) | bold | color(Color::Cyan));
+      continue;
+    }
+    if (line.rfind("> ", 0) == 0) {
+      out.push_back(text("│ " + line.substr(2)) | color(Color::GrayDark));
+      continue;
+    }
+    if ((line.rfind("- ", 0) == 0 || line.rfind("* ", 0) == 0) &&
+        line.size() > 2) {
+      out.push_back(hbox({text(" • ") | color(Color::Cyan),
+                          inlineMarkdown(line.substr(2))}));
+      continue;
+    }
+    if (line.find("**") != std::string::npos ||
+        line.find('`') != std::string::npos) {
+      out.push_back(inlineMarkdown(line));
+    } else {
+      out.push_back(paragraph(line));
+    }
+  }
+  if (out.empty()) out.push_back(text(""));
+  return out;
+}
+
+struct TranscriptItem {
+  std::string role;  // "user" | "assistant" | "tool" | "error" | "system" | "custom"
+  std::string text;
+  std::string thinking;
+  std::string toolName;
+  std::string toolCallId;
+  std::string customType;
+  Json raw = Json();
+  std::vector<Json> images;
+  bool streaming = false;
+  bool isError = false;
+  bool toolHasResult = false;
+};
+
+struct PendingUi {
+  bool active = false;
+  std::string id;
+  std::string method;
+  std::string title;
+  std::string message;
+  std::vector<std::string> options;
+  int selected = 0;
+  int scrollOffset = 0;
+  bool inputModal = false;
+  std::string savedDraft;
+};
+
+struct SelectorItem {
+  std::string label;
+  std::string value;
+  std::string secondary;
+  bool disabled = false;
+};
+
+struct Selector {
+  bool active = false;
+  bool readOnly = false;
+  std::string kind;
+  std::string title;
+  std::vector<SelectorItem> items;
+  int selected = 0;
+  int scrollOffset = 0;
+};
+
+struct LoginPrompt {
+  bool active = true;
+  bool select = false;
+  bool secret = false;
+  bool fresh = true;
+  std::string title;
+  std::string message;
+  std::vector<AuthSelectOption> options;
+  int selected = 0;
+  bool done = false;
+  bool cancelled = false;
+  std::string value;
+};
+
+struct LoginState {
+  bool active = false;
+  bool cancelRequested = false;
+  std::string provider;
+  std::string status;
+  std::vector<std::string> lines;
+  std::shared_ptr<LoginPrompt> prompt;
+};
+
+std::string formatDecimal(double value) {
+  std::ostringstream stream;
+  stream.setf(std::ios::fixed);
+  stream.precision(2);
+  stream << value;
+  return stream.str();
+}
+
+std::string imagePlaceholderText(const Json& block, int width = 0, int height = 0) {
+  const std::string mime = block.stringOr("mimeType");
+  if (width <= 0) width = block.intOr("width", 0);
+  if (height <= 0) height = block.intOr("height", 0);
+  std::string text = "[image";
+  if (!mime.empty()) text += ": " + mime;
+  if (width > 0 && height > 0) {
+    text += " " + std::to_string(width) + "x" + std::to_string(height);
+  }
+  text += "]";
+  return text;
+}
+
+void extractImageBlocks(const Json* content, std::vector<Json>* images) {
+  if (!content || !content->isArray() || !images) return;
+  for (const auto& block : content->asArray()) {
+    if (!block.isObject()) continue;
+    if (block.stringOr("type") == "image") images->push_back(block);
+  }
+}
+
+std::string formatClassifierResult(const Json& result) {
+  const Json* answers = result.find("answers");
+  if (!answers || !answers->isObject()) return "";
+  std::string out = "Classification";
+  const std::string provider = result.stringOr("provider");
+  const std::string model = result.stringOr("model");
+  if (!model.empty()) {
+    out += " (" + (provider.empty() ? std::string() : provider + "/") + model + ")";
+  }
+  out += ":";
+  for (const auto& entry : answers->asObject()) {
+    if (!entry.second.isObject()) continue;
+    const Json& answer = entry.second;
+    const std::string type = answer.stringOr("type");
+    out += "\n  " + entry.first + ": ";
+    if (type == "choice") {
+      out += "choice=" + answer.stringOr("choice");
+      if (const Json* probabilities = answer.find("probabilities");
+          probabilities && probabilities->isObject()) {
+        out += " [";
+        bool first = true;
+        for (const auto& probability : probabilities->asObject()) {
+          if (!first) out += ", ";
+          first = false;
+          out += probability.first + "=" + formatDecimal(probability.second.asDouble());
+        }
+        out += "]";
+      }
+      if (const Json* confidence = answer.find("confidence");
+          confidence && confidence->isNumber()) {
+        out += " confidence=" + formatDecimal(confidence->asDouble());
+      }
+    } else if (type == "score") {
+      out += "score=" + formatDecimal(answer.doubleOr("score", 0.0));
+      if (const Json* confidence = answer.find("confidence");
+          confidence && confidence->isNumber()) {
+        out += " confidence=" + formatDecimal(confidence->asDouble());
+      }
+    } else {
+      out += "probability=" + formatDecimal(answer.doubleOr("probability", 0.0));
+    }
+  }
+  const std::string error = result.stringOr("errorMessage");
+  if (!error.empty()) out += "\n  error: " + error;
+  return out;
+}
+
+std::string toolResultDisplayText(const Json& result, const std::string& toolName,
+                                  std::vector<Json>* images) {
+  std::string displayText;
+  if (result.isString()) {
+    displayText = result.asString();
+  } else if (result.isObject()) {
+    const Json* content = result.find("content");
+    if (content && content->isArray()) {
+      for (const auto& block : content->asArray()) {
+        if (!block.isObject()) continue;
+        const std::string type = block.stringOr("type");
+        if (type == "text") {
+          if (!displayText.empty() && displayText.back() != '\n') displayText += "\n";
+          displayText += block.stringOr("text");
+        } else if (type == "image") {
+          if (images) images->push_back(block);
+          if (!displayText.empty() && displayText.back() != '\n') displayText += "\n";
+          displayText += imagePlaceholderText(block);
+        }
+      }
+    } else if (content && content->isString()) {
+      displayText = content->asString();
+    }
+    if (toolName == "classify") {
+      const Json* candidate = nullptr;
+      Json parsed;
+      if (const Json* details = result.find("details");
+          details && details->isObject() && details->find("answers")) {
+        candidate = details;
+      } else {
+        std::string parseError;
+        Json maybe = Json::parse(trim(displayText), &parseError);
+        if (parseError.empty() && maybe.isObject() && maybe.find("answers")) {
+          parsed = std::move(maybe);
+          candidate = &parsed;
+        }
+      }
+      if (candidate) {
+        const std::string formatted = formatClassifierResult(*candidate);
+        if (!formatted.empty()) displayText = formatted;
+      }
+    }
+    if (displayText.empty()) {
+      if (const Json* details = result.find("details"); details && !details->isNull()) {
+        displayText = details->dump();
+      } else {
+        displayText = result.dump();
+      }
+    }
+  }
+  return displayText;
+}
+
+void ensurePendingVisible(PendingUi& pending) {
+  if (pending.selected < pending.scrollOffset) pending.scrollOffset = pending.selected;
+  if (pending.selected >= pending.scrollOffset + kSelectPageSize) {
+    pending.scrollOffset = pending.selected - kSelectPageSize + 1;
+  }
+  const int maxOffset =
+      std::max(0, static_cast<int>(pending.options.size()) - kSelectPageSize);
+  if (pending.scrollOffset > maxOffset) pending.scrollOffset = maxOffset;
+  if (pending.scrollOffset < 0) pending.scrollOffset = 0;
+}
+
+void ensureSelectorVisible(Selector& selector) {
+  if (selector.selected < selector.scrollOffset) selector.scrollOffset = selector.selected;
+  if (selector.selected >= selector.scrollOffset + kSelectorPageSize) {
+    selector.scrollOffset = selector.selected - kSelectorPageSize + 1;
+  }
+  const int maxOffset =
+      std::max(0, static_cast<int>(selector.items.size()) - kSelectorPageSize);
+  if (selector.scrollOffset > maxOffset) selector.scrollOffset = maxOffset;
+  if (selector.scrollOffset < 0) selector.scrollOffset = 0;
+}
+
+struct SlashEntry {
+  std::string name;
+  std::string description;
+};
+
+struct TuiState {
+  std::vector<TranscriptItem> items;
+  std::string provider;
+  std::string model;
+  std::string thinking = "off";
+  std::string sessionId;
+  std::string sessionName;
+  std::string sessionFile;
+  bool streaming = false;
+  bool compacting = false;
+  bool childExited = false;
+  std::string notice;
+  bool noticeError = false;
+  std::string extensionStatus;
+  std::vector<std::string> widgetLines;
+  std::vector<std::string> footerLines;
+  std::vector<std::string> headerLines;
+  std::map<std::string, Json> renderCache;
+  std::map<std::string, std::string> markdownCache;
+  bool customActive = false;
+  int64_t customId = 0;
+  bool customOverlay = false;
+  std::vector<std::string> customLines;
+  bool terminalInputEnabled = false;
+  bool customEditorEnabled = false;
+  bool editorDirty = false;
+  std::vector<std::string> editorLines;
+  bool toolsExpanded = false;
+  bool showImages = true;
+  int64_t imageWidthCells = 60;
+  bool workingVisible = true;
+  std::string workingMessage;
+  std::vector<std::string> workingFrames;
+  int workingIntervalMs = 0;
+  std::string hiddenThinkingLabel;
+  std::string title;
+  std::map<std::string, size_t> activeTools;
+  std::vector<SlashEntry> commands;
+  PendingUi pendingUi;
+  Selector selector;
+  LoginState login;
+  bool branchSummarySkipPrompt = false;
+  std::string treeLeafId;
+  std::map<std::string, std::string> treeEntryKinds;
+  std::string pendingTreeEntryId;
+  std::string treeReturnSelection;
+  bool summaryCustomActive = false;
+  std::string summaryCustomEntryId;
+  std::string editorTextToApply;
+  std::vector<Json> trustOptions;
+  Json settingsData;
+  int settingsSelectedIndex = 0;
+  int assistantItemIndex = -1;
+  double cost = 0.0;
+  bool costKnown = false;
+  size_t messageCount = 0;
+};
+
+std::vector<SlashEntry> builtinSlashCommands() {
+  return {
+      {"help", "Show available slash commands"},
+      {"status", "Show current session/model/status"},
+      {"model", "Select model or /model provider/model"},
+      {"thinking", "Select thinking level or /thinking <level>"},
+      {"session", "Show session info and stats"},
+      {"settings", "Show effective runtime settings"},
+      {"resume", "Resume another session"},
+      {"tree", "Inspect / switch session tree branches"},
+      {"fork", "Fork from a user message"},
+      {"clone", "Clone the current session branch"},
+      {"compact", "Compact the conversation with optional instructions"},
+      {"new", "Start a new session: /new [name]"},
+      {"name", "Rename current session: /name <name>"},
+      {"export", "Export session: /export [html|md|jsonl] [path]"},
+      {"copy", "Copy the last assistant message"},
+      {"trust", "Review or save project trust decision"},
+      {"share", "Export current session HTML: /share [--gist] [--output <file>]"},
+      {"bug", "Create a local redacted bug report: /bug [message] [--json] [--output <file>]"},
+      {"mcp", "Show connected MCP servers and tools"},
+      {"login", "Sign in to a provider: /login [provider] [--api-key]"},
+      {"logout", "Remove stored credentials: /logout <provider>"},
+      {"reload", "Reload settings, resources, extensions, MCP and packages"},
+      {"quit", "Exit the TUI (alias: /exit)"},
+  };
+}
+
+}  // namespace
+
+int runTui(const CliOptions& options, const std::string& executablePath) {
+  const fs::path exe = resolveExecutable(executablePath);
+  JsonlProcess child("rpc", exe.string(), buildRpcArgs(options), {}, fs::path(), true);
+  std::string startError;
+  if (!child.start(&startError)) {
+    std::cerr << "pi-cpp: failed to start RPC child for TUI: " << startError << "\n";
+    return 1;
+  }
+
+  TuiState state;
+  std::recursive_mutex stateMutex;
+  std::atomic<bool> stopReader{false};
+  std::mutex writeMutex;
+  int nextRequestId = 1;
+
+  const fs::path configDir = options.agentDir.empty() ? defaultConfigDirForTui()
+                                                       : fs::path(options.agentDir);
+  const fs::path historyPath = configDir / "prompt-history.jsonl";
+  pi::session::PromptHistory history;
+  detail::loadPromptHistoryFile(historyPath, &history, 1000, nullptr);
+
+  App screen = App::Fullscreen();
+  screen.ForceHandleCtrlC(false);
+  screen.ForceHandleCtrlZ(false);
+  const NativeImageProtocol nativeImageProtocol = detectNativeImageProtocol();
+
+  auto wake = [&screen]() { screen.PostEvent(Event::Custom); };
+
+  auto sendRaw = [&](const Json& record) {
+    std::lock_guard<std::mutex> lock(writeMutex);
+    try {
+      child.writeLine(record.dump(), JsonlProcess::Clock::now() + std::chrono::seconds(5), nullptr);
+    } catch (const std::exception& error) {
+      std::lock_guard<std::recursive_mutex> stateLock(stateMutex);
+      state.notice = std::string("Failed to write to RPC process: ") + error.what();
+      state.noticeError = true;
+    }
+  };
+
+  struct SyncPending {
+    bool done = false;
+    Json response = Json();
+  };
+  std::mutex syncMutex;
+  std::condition_variable syncCv;
+  std::map<std::string, std::shared_ptr<SyncPending>> syncPending;
+  std::atomic<int> nextSyncId{1};
+  auto requestSync = [&](const std::string& type, const Json& params, int timeoutMs = 300) -> Json {
+    const std::string id = "tuisync_" + std::to_string(nextSyncId.fetch_add(1));
+    auto pending = std::make_shared<SyncPending>();
+    {
+      std::lock_guard<std::mutex> lock(syncMutex);
+      syncPending[id] = pending;
+    }
+    Json request = params.isObject() ? params : Json::object();
+    if (!request.isObject()) request = Json::object();
+    request.set("id", id);
+    request.set("type", type);
+    sendRaw(request);
+    std::unique_lock<std::mutex> lock(syncMutex);
+    syncCv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                    [&]() { return pending->done || stopReader.load(); });
+    syncPending.erase(id);
+    if (!pending->done) return Json();
+    return pending->response;
+  };
+
+  auto addNoticeLocked = [&](const std::string& message, bool isError) {
+    state.notice = message;
+    state.noticeError = isError;
+  };
+
+  auto addItemLocked = [&](TranscriptItem item) -> int {
+    if (state.items.size() >= 500) {
+      state.items.erase(state.items.begin(), state.items.begin() + 100);
+      state.activeTools.clear();
+      state.assistantItemIndex = -1;
+    }
+    state.items.push_back(std::move(item));
+    return static_cast<int>(state.items.size()) - 1;
+  };
+
+  auto sendSimpleRequest = [&](const std::string& id, const std::string& type) {
+    Json request = Json::object();
+    request.set("id", id);
+    request.set("type", type);
+    sendRaw(request);
+  };
+
+  std::condition_variable_any loginCv;
+  std::thread loginThread;
+  std::function<void(const std::string&, bool, bool)> startLogin;
+
+  auto appendLoginLine = [&](const std::string& line) {
+    state.login.lines.push_back(line);
+    if (state.login.lines.size() > 24) {
+      state.login.lines.erase(state.login.lines.begin(),
+                              state.login.lines.begin() + 8);
+    }
+  };
+
+  auto promptLoginText = [&](const std::string& message, bool secret, bool trimValue,
+                             const std::function<bool()>& cancelled, std::string* value,
+                             std::string* error) -> bool {
+    auto prompt = std::make_shared<LoginPrompt>();
+    prompt->select = false;
+    prompt->secret = secret;
+    prompt->fresh = true;
+    prompt->title = secret ? "Login Secret" : "Login Input";
+    prompt->message = message;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      if (state.login.cancelRequested) {
+        if (error) *error = "Login cancelled";
+        return false;
+      }
+      state.login.prompt = prompt;
+    }
+    wake();
+    std::string submitted;
+    bool wasCancelled = false;
+    {
+      std::unique_lock<std::recursive_mutex> lock(stateMutex);
+      while (!prompt->done) {
+        if (state.login.cancelRequested || (cancelled && cancelled())) {
+          prompt->done = true;
+          prompt->cancelled = true;
+          prompt->active = false;
+          wasCancelled = true;
+          break;
+        }
+        loginCv.wait_for(lock, std::chrono::milliseconds(100));
+      }
+      if (!wasCancelled) {
+        wasCancelled = prompt->cancelled;
+        submitted = prompt->value;
+      }
+      if (state.login.prompt == prompt) state.login.prompt.reset();
+    }
+    wake();
+    if (wasCancelled) {
+      if (error) *error = "Login cancelled";
+      return false;
+    }
+    if (value) *value = trimValue ? trim(submitted) : submitted;
+    return true;
+  };
+
+  auto promptLoginSelect = [&](const OAuthPrompt& oauthPrompt,
+                               const std::function<bool()>& cancelled, std::string* value,
+                               std::string* error) -> bool {
+    if (oauthPrompt.options.empty()) {
+      if (error) *error = "No login methods available";
+      return false;
+    }
+    if (oauthPrompt.options.size() == 1) {
+      *value = oauthPrompt.options[0].id;
+      return true;
+    }
+    auto prompt = std::make_shared<LoginPrompt>();
+    prompt->select = true;
+    prompt->fresh = false;
+    prompt->title = "Login Method";
+    prompt->message = oauthPrompt.message;
+    prompt->options = oauthPrompt.options;
+    if (!oauthPrompt.defaultOption.empty()) {
+      for (size_t i = 0; i < prompt->options.size(); ++i) {
+        if (prompt->options[i].id == oauthPrompt.defaultOption) {
+          prompt->selected = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      if (state.login.cancelRequested) {
+        if (error) *error = "Login cancelled";
+        return false;
+      }
+      state.login.prompt = prompt;
+    }
+    wake();
+    bool wasCancelled = false;
+    std::string selectedValue;
+    {
+      std::unique_lock<std::recursive_mutex> lock(stateMutex);
+      while (!prompt->done) {
+        if (state.login.cancelRequested || (cancelled && cancelled())) {
+          prompt->done = true;
+          prompt->cancelled = true;
+          prompt->active = false;
+          wasCancelled = true;
+          break;
+        }
+        loginCv.wait_for(lock, std::chrono::milliseconds(100));
+      }
+      if (!wasCancelled) {
+        wasCancelled = prompt->cancelled;
+        selectedValue = prompt->value;
+      }
+      if (state.login.prompt == prompt) state.login.prompt.reset();
+    }
+    wake();
+    if (wasCancelled) {
+      if (error) *error = "Login cancelled";
+      return false;
+    }
+    if (value) *value = selectedValue;
+    return true;
+  };
+
+  startLogin = [&](const std::string& requestedProvider, bool apiKey, bool noBrowser) {
+    if (requestedProvider.empty()) return;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      if (state.login.active) {
+        addNoticeLocked("Login already in progress.", true);
+        return;
+      }
+      state.login.active = true;
+      state.login.cancelRequested = false;
+      state.login.provider = requestedProvider;
+      state.login.status = "Logging in to " + requestedProvider + "...";
+      state.login.lines.clear();
+      state.login.prompt.reset();
+      state.notice.clear();
+      state.noticeError = false;
+    }
+    if (!apiKey) {
+      if (const char* env = std::getenv("PI_CPP_OAUTH_NO_BROWSER");
+          env && *env && std::string(env) != "0") {
+        noBrowser = true;
+      }
+    }
+    if (loginThread.joinable()) loginThread.join();
+    wake();
+    loginThread = std::thread([&, requestedProvider, apiKey, noBrowser]() {
+      AuthLoginUi ui;
+      ui.noBrowser = noBrowser;
+      ui.isCancelled = [&]() {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        return state.login.cancelRequested;
+      };
+      ui.info = [&](const std::string& message) {
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          std::istringstream stream(message);
+          std::string line;
+          bool any = false;
+          while (std::getline(stream, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            appendLoginLine(line);
+            any = true;
+          }
+          if (!any) appendLoginLine(message);
+          if (!message.empty()) state.login.status = message;
+        }
+        wake();
+      };
+      ui.readInput = [&](const std::string& prompt, bool secret,
+                         const std::function<bool()>& cancelled, std::string* value,
+                         std::string* error) -> bool {
+        return promptLoginText(prompt, secret, secret, cancelled, value, error);
+      };
+      ui.oauthPrompt = [&](const OAuthPrompt& prompt,
+                           const std::function<bool()>& cancelled, std::string* value,
+                           std::string* error) -> bool {
+        if (prompt.type == OAuthPrompt::Type::Select) {
+          return promptLoginSelect(prompt, cancelled, value, error);
+        }
+        std::string text = prompt.message;
+        if (!prompt.placeholder.empty()) text += " (" + prompt.placeholder + ")";
+        text += ": ";
+        return promptLoginText(text, prompt.type == OAuthPrompt::Type::Secret, true,
+                               cancelled, value, error);
+      };
+      ui.notify = [&](const OAuthNotify& event) {
+        bool shouldOpen = false;
+        std::string openUrl;
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          switch (event.type) {
+            case OAuthNotify::Type::Info:
+              appendLoginLine(event.message);
+              for (const auto& link : event.links) {
+                appendLoginLine((link.label.empty() ? "More information" : link.label) + ": " +
+                                link.url);
+              }
+              state.login.status = event.message;
+              break;
+            case OAuthNotify::Type::AuthUrl:
+              appendLoginLine("Open this URL to sign in:");
+              appendLoginLine(event.url);
+              if (!event.instructions.empty()) appendLoginLine(event.instructions);
+              state.login.status = "Waiting for browser sign-in...";
+              if (!noBrowser) {
+                shouldOpen = true;
+                openUrl = event.url;
+              }
+              break;
+            case OAuthNotify::Type::DeviceCode:
+              appendLoginLine("Open " + event.verificationUri + " and enter code: " +
+                              event.userCode);
+              appendLoginLine("Waiting for authentication...");
+              state.login.status = "Waiting for authentication...";
+              if (!noBrowser && event.openBrowserOnConfirm) {
+                shouldOpen = true;
+                openUrl = event.verificationUri;
+              }
+              break;
+            case OAuthNotify::Type::Progress:
+              appendLoginLine(event.message);
+              state.login.status = event.message;
+              break;
+          }
+        }
+        if (shouldOpen && !openUrl.empty()) openAuthBrowser(openUrl);
+        wake();
+      };
+      std::string error;
+      const int code = runAuthLoginInteractive(requestedProvider, configDir.string(), apiKey, ui,
+                                               &error);
+      const bool success = code == 0;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        if (state.login.prompt) {
+          state.login.prompt->active = false;
+          state.login.prompt->done = true;
+        }
+        state.login.prompt.reset();
+        state.login.active = false;
+        state.login.cancelRequested = false;
+        state.login.lines.clear();
+        if (success) {
+          addNoticeLocked("Logged in to " + requestedProvider + ".", false);
+        } else {
+          addNoticeLocked(error.empty() ? "Login failed" : error, true);
+        }
+      }
+      wake();
+      if (success) {
+        Json request = Json::object();
+        request.set("id", "login_reload");
+        request.set("type", "reload");
+        sendRaw(request);
+        sendSimpleRequest("login_state", "get_state");
+      }
+    });
+  };
+
+  auto applyStateDataLocked = [&](const Json& data) {
+    const Json* model = data.find("model");
+    if (model && model->isObject()) {
+      state.model = model->stringOr("id");
+      state.provider = model->stringOr("provider");
+    } else if (model && model->isString()) {
+      state.model = model->asString();
+      state.provider = data.stringOr("provider");
+    }
+    if (const Json* thinking = data.find("thinkingLevel");
+        thinking && thinking->isString()) {
+      state.thinking = thinking->asString();
+    }
+    state.sessionId = data.stringOr("sessionId");
+    state.sessionName = data.stringOr("sessionName");
+    state.sessionFile = data.stringOr("sessionFile");
+    state.streaming = data.boolOr("isStreaming", false);
+  };
+
+  auto refreshSessionLocked = [&]() {
+    state.activeTools.clear();
+    state.assistantItemIndex = -1;
+    sendSimpleRequest("sync_state", "get_state");
+    sendSimpleRequest("sync_messages", "get_messages");
+    sendSimpleRequest("sync_commands", "get_commands");
+  };
+
+  auto settingText = [](const Json* value) -> std::string {
+    if (!value) return "";
+    if (value->isString()) return value->asString();
+    if (value->isBool()) return value->asBool() ? "true" : "false";
+    if (value->isNumber()) {
+      const double d = value->asDouble();
+      if (d == static_cast<double>(static_cast<int64_t>(d))) {
+        return std::to_string(static_cast<int64_t>(d));
+      }
+      return std::to_string(d);
+    }
+    if (value->isArray()) {
+      std::string out;
+      for (const auto& item : value->asArray()) {
+        if (!out.empty()) out += ",";
+        out += item.isString() ? item.asString() : item.dump();
+      }
+      return out;
+    }
+    if (value->isNull()) return "none";
+    return value->dump();
+  };
+  auto buildSettingsSelector = [&](const Json& data) {
+    Selector selector;
+    selector.active = true;
+    selector.kind = "settings";
+    selector.title = "Effective Settings";
+    auto addEditable = [&](const std::string& label, const std::string& action,
+                           const std::string& hint) {
+      SelectorItem item;
+      item.label = label;
+      item.value = action;
+      item.secondary = hint;
+      selector.items.push_back(std::move(item));
+    };
+    auto addReadOnly = [&](const std::string& label, const Json* value) {
+      if (!value) return;
+      SelectorItem item;
+      item.label = label + ": " + settingText(value);
+      item.disabled = true;
+      item.secondary = "read-only";
+      selector.items.push_back(std::move(item));
+    };
+    std::string modelText;
+    if (const Json* model = data.find("model")) {
+      if (model->isObject()) {
+        const std::string provider = model->stringOr("provider");
+        const std::string id = model->stringOr("id");
+        modelText = provider.empty() ? id : provider + "/" + id;
+      } else if (model->isString()) {
+        modelText = model->asString();
+      }
+    }
+    addEditable("Model: " + modelText, "open:model", "Enter to change");
+    addEditable("Thinking level: " + data.stringOr("thinkingLevel", "off"), "open:thinking",
+                "Enter to change");
+    addEditable(std::string("Auto-compact: ") + (data.boolOr("autoCompaction", false) ? "true" : "false"),
+                "edit:compaction.enabled", "Enter to toggle");
+    addEditable(std::string("Auto-retry: ") + (data.boolOr("autoRetry", true) ? "true" : "false"),
+                "edit:retry.enabled", "Enter to toggle");
+    addEditable("Steering mode: " + data.stringOr("steeringMode", "one-at-a-time"),
+                "cycle:steeringMode", "Enter to cycle");
+    addEditable("Follow-up mode: " + data.stringOr("followUpMode", "one-at-a-time"),
+                "cycle:followUpMode", "Enter to cycle");
+    addEditable("Transport: " + data.stringOr("transport", "auto"), "cycle:transport",
+                "Enter to cycle");
+    addEditable(std::string("Show images: ") + (data.boolOr("showImages", true) ? "true" : "false"),
+                "edit:terminal.showImages", "Enter to toggle");
+    addEditable("Image width (cells): " + settingText(data.find("imageWidthCells")),
+                "cycle:imageWidthCells", "Enter to cycle");
+    addReadOnly("cwd", data.find("cwd"));
+    addReadOnly("agentDir", data.find("agentDir"));
+    addReadOnly("sessionDir", data.find("sessionDir"));
+    addReadOnly("httpProxy", data.find("httpProxy"));
+    addReadOnly("httpIdleTimeoutMs", data.find("httpIdleTimeoutMs"));
+    addReadOnly("websocketConnectTimeoutMs", data.find("websocketConnectTimeoutMs"));
+    addReadOnly("shellPath", data.find("shellPath"));
+    addReadOnly("projectTrusted", data.find("projectTrusted"));
+    addReadOnly("enabledModels", data.find("enabledModels"));
+    addReadOnly("disabledProviders", data.find("disabledProviders"));
+    addReadOnly("mcpServers", data.find("mcpServerCount"));
+    addReadOnly("mcpTools", data.find("mcpToolCount"));
+    addReadOnly("skills", data.find("skillCount"));
+    addReadOnly("promptTemplates", data.find("promptTemplateCount"));
+    addReadOnly("trustDiagnostics", data.find("trustDiagnostics"));
+    if (!selector.items.empty()) {
+      const int maxIndex = static_cast<int>(selector.items.size()) - 1;
+      selector.selected = std::max(0, std::min(state.settingsSelectedIndex, maxIndex));
+    }
+    ensureSelectorVisible(selector);
+    return selector;
+  };
+
+  auto applyTrustStatusLocked = [&](const Json& data, bool startup) {
+    state.trustOptions.clear();
+    const Json* options = data.find("options");
+    if (options && options->isArray()) {
+      for (const auto& option : options->asArray()) {
+        if (option.isObject()) state.trustOptions.push_back(option);
+      }
+    }
+    if (state.trustOptions.empty()) {
+      if (!startup) addNoticeLocked("No project trust options available.", true);
+      return;
+    }
+    const bool projectTrusted = data.boolOr("projectTrusted", false);
+    const bool hasResources = data.boolOr("hasTrustRequiringProjectResources", false);
+    const Json* saved = data.find("savedDecision");
+    const bool hasSaved = saved && !saved->isNull();
+    if (startup) {
+      if (projectTrusted || !hasResources) return;
+      if (hasSaved) {
+        addNoticeLocked("This project is not trusted. Project resources and packages are ignored. Use /trust to save a trust decision, then restart pi-cpp.",
+                        false);
+        return;
+      }
+    }
+    std::string savedPath;
+    int savedDecision = -1;
+    if (saved && saved->isObject()) {
+      savedPath = saved->stringOr("path");
+      if (const Json* decision = saved->find("decision"); decision && decision->isBool()) {
+        savedDecision = decision->asBool() ? 1 : 0;
+      }
+    }
+    Selector selector;
+    selector.active = true;
+    selector.kind = "trust";
+    selector.title = "Project Trust";
+    int selectedIndex = 0;
+    for (size_t i = 0; i < state.trustOptions.size(); ++i) {
+      const Json& option = state.trustOptions[i];
+      SelectorItem item;
+      item.label = option.stringOr("label");
+      item.value = std::to_string(i);
+      const bool savedMatch = !savedPath.empty() && option.stringOr("savedPath") == savedPath &&
+                              savedDecision >= 0 &&
+                              option.boolOr("trusted", false) == (savedDecision == 1);
+      if (savedMatch) {
+        item.secondary = "saved";
+        selectedIndex = static_cast<int>(i);
+      }
+      selector.items.push_back(std::move(item));
+    }
+    selector.selected = selectedIndex;
+    ensureSelectorVisible(selector);
+    state.selector = std::move(selector);
+    std::string summary = "Project: " + data.stringOr("cwd") + "\nCurrent session: " +
+                          (data.boolOr("projectTrusted", false) ? "trusted" : "untrusted") +
+                          "; Saved decision: ";
+    if (savedPath.empty()) summary += "none";
+    else {
+      summary += std::string(savedDecision == 1 ? "trusted" : "untrusted") + " (" + savedPath +
+                 ")";
+    }
+    if (startup && !state.notice.empty()) summary = state.notice + "\n" + summary;
+    state.notice = summary;
+    state.noticeError = startup ? state.noticeError : false;
+  };
+
+  std::function<void(const Json&)> handleRecord = nullptr;
+  handleRecord = [&](const Json& record) {
+    if (!record.isObject()) return;
+    const std::string type = record.stringOr("type");
+    if (type == "response") {
+      const std::string rid = record.stringOr("id");
+      if (rid.rfind("tuisync_", 0) == 0) {
+        std::lock_guard<std::mutex> lock(syncMutex);
+        auto it = syncPending.find(rid);
+        if (it != syncPending.end()) {
+          it->second->response = record;
+          it->second->done = true;
+          syncCv.notify_all();
+        }
+        return;
+      }
+    }
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    if (type == "response") {
+      const std::string id = record.stringOr("id");
+      const bool success = record.boolOr("success", false);
+      const Json* data = record.find("data");
+      if (!success) {
+        std::string error = record.stringOr("error", "RPC command failed");
+        addNoticeLocked(error, true);
+        return;
+      }
+      if ((id.rfind("init_state", 0) == 0 || id.rfind("sync_state", 0) == 0 ||
+           id.rfind("state_refresh", 0) == 0) &&
+          data && data->isObject()) {
+        applyStateDataLocked(*data);
+      } else if ((id.rfind("init_messages", 0) == 0 ||
+                  id.rfind("sync_messages", 0) == 0) &&
+                 data && data->isObject()) {
+        state.items.clear();
+        state.cost = 0.0;
+        state.costKnown = false;
+        if (const Json* messages = data->find("messages"); messages && messages->isArray()) {
+          for (const auto& message : messages->asArray()) {
+            if (!message.isObject()) continue;
+            const std::string role = message.stringOr("role");
+            if (role == "system") continue;
+            if (role == "assistant" || role == "toolResult") {
+              if (const Json* usage = message.find("usage"); usage && usage->isObject()) {
+                if (const Json* cost = usage->find("cost"); cost && cost->isObject()) {
+                  state.cost += cost->doubleOr("total", 0.0);
+                  state.costKnown = true;
+                }
+              }
+            }
+            TranscriptItem item;
+            item.role = role == "user" ? "user"
+                                        : (role == "toolResult" ? "tool"
+                                           : (role == "custom" ? "custom" : "assistant"));
+            item.text = messageText(message);
+            item.raw = message;
+            if (role == "toolResult") {
+              item.toolName = message.stringOr("toolName");
+              item.toolHasResult = true;
+              std::vector<Json> images;
+              item.text = toolResultDisplayText(message, item.toolName, &images);
+              item.images = std::move(images);
+            } else {
+              extractImageBlocks(message.find("content"), &item.images);
+            }
+            if (role == "custom") item.customType = message.stringOr("customType");
+            if (role == "assistant") {
+              if (const Json* content = message.find("content"); content && content->isArray()) {
+                for (const auto& block : content->asArray()) {
+                  if (!block.isObject()) continue;
+                  if (block.stringOr("type") == "toolCall") {
+                    item.text += std::string("\n→ ") + block.stringOr("name") + " " +
+                                 (block.find("arguments") ? block.find("arguments")->dump() : "{}");
+                  }
+                }
+              }
+            }
+            if (!item.text.empty()) addItemLocked(std::move(item));
+          }
+        }
+      } else if ((id.rfind("init_ui_settings", 0) == 0 ||
+                  id.rfind("sync_ui_settings", 0) == 0) &&
+                 data && data->isObject()) {
+        state.showImages = data->boolOr("showImages", state.showImages);
+        state.imageWidthCells = data->intOr("imageWidthCells", state.imageWidthCells);
+        if (state.imageWidthCells < 1) state.imageWidthCells = 1;
+      } else if ((id.rfind("init_commands", 0) == 0 ||
+                  id.rfind("sync_commands", 0) == 0) &&
+                 data && data->isObject()) {
+        state.commands.clear();
+        if (const Json* commands = data->find("commands"); commands && commands->isArray()) {
+          for (const auto& command : commands->asArray()) {
+            if (!command.isObject()) continue;
+            state.commands.push_back({command.stringOr("name"),
+                                      command.stringOr("description")});
+          }
+        }
+      } else if (id == "sel_models" && data && data->isObject()) {
+        Selector selector;
+        selector.active = true;
+        selector.kind = "model";
+        selector.title = "Select Model";
+        if (const Json* models = data->find("models"); models && models->isArray()) {
+          for (const auto& model : models->asArray()) {
+            if (!model.isObject()) continue;
+            const std::string provider = model.stringOr("provider");
+            const std::string modelId = model.stringOr("id");
+            if (modelId.empty()) continue;
+            SelectorItem item;
+            item.label = (provider.empty() ? std::string() : provider + "/") + modelId;
+            const std::string name = model.stringOr("name");
+            if (!name.empty() && name != modelId) item.secondary = name;
+            item.value = provider + "\x1f" + modelId;
+            const bool current = provider == state.provider && modelId == state.model;
+            if (current) selector.selected = static_cast<int>(selector.items.size());
+            selector.items.push_back(std::move(item));
+          }
+        }
+        if (selector.items.empty()) {
+          addNoticeLocked("No models available", true);
+        } else {
+          ensureSelectorVisible(selector);
+          state.selector = std::move(selector);
+          state.notice.clear();
+        }
+      } else if (id == "sel_thinking_levels" && data && data->isObject()) {
+        Selector selector;
+        selector.active = true;
+        selector.kind = "thinking";
+        selector.title = "Thinking Level";
+        if (const Json* levels = data->find("levels"); levels && levels->isArray()) {
+          for (const auto& level : levels->asArray()) {
+            if (!level.isString()) continue;
+            SelectorItem item;
+            item.label = level.asString();
+            item.value = level.asString();
+            if (level.asString() == state.thinking) {
+              selector.selected = static_cast<int>(selector.items.size());
+            }
+            selector.items.push_back(std::move(item));
+          }
+        }
+        if (selector.items.empty()) {
+          addNoticeLocked("No thinking levels available", true);
+        } else {
+          ensureSelectorVisible(selector);
+          state.selector = std::move(selector);
+          state.notice.clear();
+        }
+      } else if (id == "sel_session_stats" && data && data->isObject()) {
+        Selector selector;
+        selector.active = true;
+        selector.readOnly = true;
+        selector.kind = "session";
+        selector.title = "Session Info";
+        auto add = [&](const std::string& label, const std::string& value) {
+          selector.items.push_back({label + ": " + value, "", ""});
+        };
+        add("Session ID", data->stringOr("sessionId"));
+        if (!state.sessionName.empty()) add("Session Name", state.sessionName);
+        const std::string file = data->stringOr("sessionFile");
+        add("Session File", file.empty() ? "(not persisted)" : file);
+        add("Total Messages", std::to_string(data->intOr("totalMessages", 0)));
+        add("User Messages", std::to_string(data->intOr("userMessages", 0)));
+        add("Assistant Messages", std::to_string(data->intOr("assistantMessages", 0)));
+        add("Tool Calls", std::to_string(data->intOr("toolCalls", 0)));
+        add("Tool Results", std::to_string(data->intOr("toolResults", 0)));
+        if (const Json* tokens = data->find("tokens"); tokens && tokens->isObject()) {
+          add("Tokens", "input " + std::to_string(tokens->intOr("input", 0)) + ", output " +
+                             std::to_string(tokens->intOr("output", 0)) + ", cacheRead " +
+                             std::to_string(tokens->intOr("cacheRead", 0)) + ", cacheWrite " +
+                             std::to_string(tokens->intOr("cacheWrite", 0)) + ", total " +
+                             std::to_string(tokens->intOr("total", 0)));
+        }
+        std::ostringstream cost;
+        cost << "$" << data->doubleOr("cost", 0.0);
+        add("Cost", cost.str());
+        ensureSelectorVisible(selector);
+        state.selector = std::move(selector);
+        state.notice.clear();
+      } else if (id == "sel_tree" && data && data->isObject()) {
+        Selector selector;
+        selector.active = true;
+        selector.kind = "tree";
+        selector.title = "Session Tree";
+        const std::string leafId = data->stringOr("leafId");
+        state.treeLeafId = leafId;
+        state.branchSummarySkipPrompt = data->boolOr("branchSummarySkipPrompt", false);
+        state.treeEntryKinds.clear();
+        std::function<void(const Json&, int)> walk = [&](const Json& nodes, int depth) {
+          if (!nodes.isArray()) return;
+          for (const auto& node : nodes.asArray()) {
+            if (!node.isObject()) continue;
+            const Json* entry = node.find("entry");
+            if (!entry || !entry->isObject()) continue;
+            const std::string entryId = entry->stringOr("id");
+            const std::string entryType = entry->stringOr("type");
+            std::string treeKind = entryType;
+            std::string summary;
+            if (const Json* message = entry->find("message"); message && message->isObject()) {
+              const std::string role = message->stringOr("role");
+              treeKind = "message:" + role;
+              std::string textValue = messageText(*message);
+              textValue = trim(textValue);
+              for (char& c : textValue) {
+                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+              }
+              if (textValue.size() > 80) textValue = textValue.substr(0, 80) + "...";
+              summary = (role.empty() ? std::string("message") : role) +
+                        (textValue.empty() ? std::string() : ": " + textValue);
+            } else if (const Json* label = node.find("label"); label && label->isString()) {
+              summary = entryType + " [" + label->asString() + "]";
+            } else if (const Json* summaryValue = entry->find("summary");
+                       summaryValue && summaryValue->isString()) {
+              summary = entryType + ": " + summaryValue->asString();
+            } else {
+              summary = entryType.empty() ? entryId : entryType;
+            }
+            std::string indent(static_cast<size_t>(depth) * 2, ' ');
+            const bool isLeaf = !leafId.empty() && entryId == leafId;
+            state.treeEntryKinds[entryId] = treeKind;
+            SelectorItem item;
+            item.label = (isLeaf ? "* " : "  ") + indent + summary;
+            item.value = entryId;
+            if (isLeaf) selector.selected = static_cast<int>(selector.items.size());
+            selector.items.push_back(std::move(item));
+            if (const Json* children = node.find("children"); children && children->isArray()) {
+              walk(*children, depth + 1);
+            }
+          }
+        };
+        if (const Json* tree = data->find("tree"); tree && tree->isArray()) walk(*tree, 0);
+        if (!state.treeReturnSelection.empty()) {
+          for (size_t i = 0; i < selector.items.size(); ++i) {
+            if (selector.items[i].value == state.treeReturnSelection) {
+              selector.selected = static_cast<int>(i);
+              break;
+            }
+          }
+          state.treeReturnSelection.clear();
+        }
+        if (selector.items.empty()) {
+          addNoticeLocked("Session tree is empty", false);
+        } else {
+          ensureSelectorVisible(selector);
+          state.selector = std::move(selector);
+          state.notice.clear();
+        }
+      } else if (id == "sel_set_model" && data && data->isObject()) {
+        const Json* model = data->find("model");
+        if (model && model->isObject()) {
+          state.provider = model->stringOr("provider");
+          state.model = model->stringOr("id");
+        } else {
+          state.provider = data->stringOr("provider");
+          state.model = data->stringOr("id");
+        }
+        addNoticeLocked("Model: " + state.provider + "/" + state.model, false);
+      } else if (id == "sel_set_thinking") {
+        addNoticeLocked("Thinking level: " + state.thinking, false);
+      } else if (id == "sel_mcp" && data && data->isObject()) {
+        Selector selector;
+        selector.active = true;
+        selector.readOnly = true;
+        selector.kind = "mcp";
+        selector.title = "MCP Servers";
+        const Json* servers = data->find("servers");
+        if (servers && servers->isArray()) {
+          for (const auto& server : servers->asArray()) {
+            if (!server.isObject()) continue;
+            const std::string name = server.stringOr("name");
+            const std::string transport = server.stringOr("transport");
+            const std::string endpoint = server.stringOr("endpoint");
+            selector.items.push_back(
+                {(name.empty() ? std::string("server") : name) + "  [" + transport + "]" +
+                     (endpoint.empty() ? std::string() : " " + endpoint),
+                 "", ""});
+            if (const Json* tools = server.find("tools"); tools && tools->isArray()) {
+              for (const auto& tool : tools->asArray()) {
+                if (tool.isString()) selector.items.push_back({"  tool: " + tool.asString(), "", ""});
+              }
+            }
+          }
+        }
+        if (selector.items.empty()) {
+          addNoticeLocked("No MCP servers connected.", false);
+        } else {
+          ensureSelectorVisible(selector);
+          state.selector = std::move(selector);
+          state.notice.clear();
+        }
+      } else if (id == "sel_fork" && data && data->isObject()) {
+        Selector selector;
+        selector.active = true;
+        selector.kind = "fork";
+        selector.title = "Fork from User Message";
+        if (const Json* messages = data->find("messages"); messages && messages->isArray()) {
+          for (const auto& message : messages->asArray()) {
+            if (!message.isObject()) continue;
+            const std::string text = message.stringOr("text");
+            const std::string entryId = message.stringOr("entryId");
+            if (entryId.empty()) continue;
+            selector.items.push_back({oneLinePreview(text, 100), entryId, ""});
+          }
+        }
+        if (selector.items.empty()) {
+          addNoticeLocked("No user messages to fork from.", true);
+        } else {
+          ensureSelectorVisible(selector);
+          state.selector = std::move(selector);
+          state.notice.clear();
+        }
+      } else if (id == "sel_copy" && data && data->isObject()) {
+        const std::string text = data->stringOr("text");
+        if (text.empty()) {
+          addNoticeLocked("No assistant message to copy.", true);
+        } else {
+          // OSC 52 clipboard escape; supported by most modern terminals.
+          const std::string sequence = "\x1b]52;c;" + base64Encode(text) + "\x07";
+          std::cout << sequence << std::flush;
+          addNoticeLocked("Copied last assistant message to clipboard.", false);
+        }
+      } else if (id == "sel_fork_apply") {
+        refreshSessionLocked();
+        addNoticeLocked("Session forked.", false);
+      } else if (id == "sel_clone") {
+        refreshSessionLocked();
+        addNoticeLocked("Session cloned.", false);
+      } else if ((id == "sel_trust_status" || id == "init_trust_status") && data &&
+                 data->isObject()) {
+        applyTrustStatusLocked(*data, id == "init_trust_status");
+      } else if (id == "sel_setting_update" && data && data->isObject()) {
+        state.settingsData = *data;
+        state.selector = buildSettingsSelector(*data);
+        addNoticeLocked("Settings updated.", false);
+      } else if (id == "sel_set_trust" && data && data->isObject()) {
+        const bool trusted = data->boolOr("trusted", false);
+        addNoticeLocked("Saved trust decision: " + std::string(trusted ? "trusted" : "untrusted") +
+                            ". Restart pi-cpp for this to take effect.",
+                        false);
+      } else if (id == "sel_share_session" && data && data->isObject()) {
+        const std::string url = data->stringOr("url");
+        const std::string path = data->stringOr("path");
+        if (!url.empty()) addNoticeLocked("Share URL: " + url, false);
+        else addNoticeLocked("Session HTML exported: " + path, false);
+      } else if (id == "sel_switch_leaf") {
+        const bool cancelled = data && data->isObject() && data->boolOr("cancelled", false);
+        const bool aborted = data && data->isObject() && data->boolOr("aborted", false);
+        if (cancelled) {
+          addNoticeLocked(aborted ? "Branch summarization cancelled."
+                                  : "Navigation cancelled.",
+                          false);
+        } else {
+          const std::string editorText =
+              data && data->isObject() ? data->stringOr("editorText") : std::string();
+          const bool hadSummary =
+              data && data->isObject() && data->find("summaryEntry") != nullptr;
+          if (!editorText.empty()) state.editorTextToApply = editorText;
+          refreshSessionLocked();
+          addNoticeLocked(hadSummary ? "Navigated with branch summary." : "Switched branch.",
+                          false);
+        }
+      } else if (id == "sel_switch_session") {
+        refreshSessionLocked();
+        addNoticeLocked("Session resumed.", false);
+      } else if (id.rfind("prompt_", 0) == 0 && data && data->isObject()) {
+        const std::string disposition = data->stringOr("disposition");
+        if (disposition == "handled") {
+          if (const Json* commands = data->find("commands"); commands && commands->isArray()) {
+            std::string lines;
+            for (const auto& command : commands->asArray()) {
+              std::string name;
+              std::string desc;
+              if (command.isString()) {
+                name = command.asString();
+              } else if (command.isObject()) {
+                name = command.stringOr("name");
+                desc = command.stringOr("description");
+              } else {
+                continue;
+              }
+              if (name.empty()) continue;
+              if (!lines.empty()) lines += "\n";
+              lines += "/" + name + (desc.empty() ? "" : "  " + desc);
+            }
+            addNoticeLocked(lines.empty() ? "OK" : lines, false);
+          } else if (data->stringOr("path").size() && data->stringOr("format").size()) {
+            addNoticeLocked("Exported " + data->stringOr("format") + ": " +
+                                data->stringOr("path"),
+                            false);
+          } else if (data->has("cwd") && data->has("autoCompaction")) {
+            state.settingsData = *data;
+            state.settingsSelectedIndex = 0;
+            state.selector = buildSettingsSelector(*data);
+            state.notice = "Enter edits; changes are saved to settings.json.";
+            state.noticeError = false;
+          } else if (data->stringOr("message").size()) {
+            addNoticeLocked(data->stringOr("message"), false);
+          } else if (data->stringOr("model").size()) {
+            addNoticeLocked("Model: " + data->stringOr("provider") + "/" + data->stringOr("model"),
+                            false);
+          } else if (data->stringOr("thinkingLevel").size()) {
+            addNoticeLocked("Thinking level: " + data->stringOr("thinkingLevel"), false);
+          } else if (data->stringOr("name").size()) {
+            addNoticeLocked("Session name: " + data->stringOr("name"), false);
+          } else if (data->stringOr("summary").size()) {
+            addNoticeLocked("Compacted conversation.", false);
+          }
+        } else if (disposition == "queued") {
+          addNoticeLocked("Queued.", false);
+        }
+      } else if (id.rfind("ui_", 0) == 0) {
+        // fire-and-forget extension UI response ignored
+      }
+      return;
+    }
+    if (type == "thinking_level_changed") {
+      state.thinking = record.stringOr("level");
+      return;
+    }
+    if (type == "session_start") {
+      const std::string reason = record.stringOr("reason");
+      if (reason != "startup") {
+        refreshSessionLocked();
+      }
+      return;
+    }
+    if (type == "message_start") {
+      const Json* message = record.find("message");
+      if (!message || !message->isObject()) return;
+      const std::string role = message->stringOr("role");
+      if (role == "system") return;
+      TranscriptItem item;
+      item.role = role == "user" ? "user" : (role == "custom" ? "custom" : "assistant");
+      item.text = messageText(*message);
+      item.raw = *message;
+      item.customType = message->stringOr("customType");
+      item.streaming = role == "assistant";
+      const int index = addItemLocked(std::move(item));
+      if (role == "assistant") state.assistantItemIndex = index;
+      return;
+    }
+    if (type == "message_update") {
+      const Json* inner = record.find("assistantMessageEvent");
+      if (!inner || !inner->isObject() || state.assistantItemIndex < 0 ||
+          state.assistantItemIndex >= static_cast<int>(state.items.size())) {
+        return;
+      }
+      TranscriptItem& item = state.items[static_cast<size_t>(state.assistantItemIndex)];
+      const std::string innerType = inner->stringOr("type");
+      if (innerType == "text_delta") {
+        item.text += inner->stringOr("delta");
+      } else if (innerType == "thinking_delta") {
+        item.thinking += inner->stringOr("delta");
+      }
+      return;
+    }
+    if (type == "message_end") {
+      const Json* message = record.find("message");
+      if (!message || !message->isObject()) return;
+      const std::string role = message->stringOr("role");
+      if (role != "assistant") return;
+      if (state.assistantItemIndex < 0 ||
+          state.assistantItemIndex >= static_cast<int>(state.items.size())) {
+        return;
+      }
+      TranscriptItem& item = state.items[static_cast<size_t>(state.assistantItemIndex)];
+      item.streaming = false;
+      item.text = messageText(*message);
+      item.images.clear();
+      extractImageBlocks(message->find("content"), &item.images);
+      if (const Json* content = message->find("content"); content && content->isArray()) {
+        for (const auto& block : content->asArray()) {
+          if (!block.isObject()) continue;
+          if (block.stringOr("type") == "toolCall") {
+            const Json* args = block.find("arguments");
+            item.text += "\n→ " + block.stringOr("name") + " " + (args ? args->dump() : "{}");
+          }
+        }
+      }
+      const std::string stopReason = message->stringOr("stopReason");
+      if (stopReason == "error" || stopReason == "aborted") {
+        const std::string error = message->stringOr("errorMessage");
+        item.isError = true;
+        if (!error.empty()) item.text = error;
+        else if (item.text.empty()) item.text = "Request " + stopReason;
+      }
+      if (const Json* usage = message->find("usage"); usage && usage->isObject()) {
+        const Json* cost = usage->find("cost");
+        if (cost && cost->isObject()) {
+          state.cost += cost->doubleOr("total", 0.0);
+          state.costKnown = true;
+        }
+      }
+      state.assistantItemIndex = -1;
+      return;
+    }
+    if (type == "tool_execution_start") {
+      TranscriptItem item;
+      item.role = "tool";
+      item.toolName = record.stringOr("toolName");
+      item.toolCallId = record.stringOr("toolCallId");
+      if (const Json* args = record.find("args"); args) item.text = args->dump();
+      item.raw = record;
+      const int index = addItemLocked(std::move(item));
+      state.activeTools[record.stringOr("toolCallId")] = static_cast<size_t>(index);
+      return;
+    }
+    if (type == "tool_execution_end") {
+      const std::string callId = record.stringOr("toolCallId");
+      auto it = state.activeTools.find(callId);
+      if (it == state.activeTools.end() || it->second >= state.items.size()) return;
+      TranscriptItem& item = state.items[it->second];
+      std::string resultText;
+      std::vector<Json> images;
+      if (const Json* result = record.find("result"); result) {
+        resultText = toolResultDisplayText(*result, item.toolName, &images);
+      } else {
+        resultText = record.stringOr("result");
+      }
+      item.text = truncateText(resultText, 4000);
+      item.images = std::move(images);
+      item.raw = record;
+      item.isError = record.boolOr("isError", false);
+      item.toolHasResult = true;
+      state.activeTools.erase(it);
+      return;
+    }
+    if (type == "agent_start") {
+      state.streaming = true;
+      state.notice.clear();
+      return;
+    }
+    if (type == "agent_end") {
+      const std::string error = record.stringOr("errorMessage");
+      if (!error.empty()) {
+        addNoticeLocked(error, true);
+        TranscriptItem item;
+        item.role = "error";
+        item.isError = true;
+        item.text = error;
+        addItemLocked(std::move(item));
+      }
+      return;
+    }
+    if (type == "agent_settled") {
+      state.streaming = false;
+      state.compacting = false;
+      state.assistantItemIndex = -1;
+      return;
+    }
+    if (type == "compaction_start") {
+      state.compacting = true;
+      addNoticeLocked("Compacting conversation...", false);
+      return;
+    }
+    if (type == "compaction_end") {
+      state.compacting = false;
+      const std::string error = record.stringOr("errorMessage");
+      if (record.boolOr("aborted", false)) addNoticeLocked("Compaction aborted.", false);
+      else if (!error.empty()) addNoticeLocked(error, true);
+      else addNoticeLocked("Compaction complete.", false);
+      return;
+    }
+    if (type == "auto_retry_start") {
+      addNoticeLocked("Retrying request (attempt " +
+                          std::to_string(record.intOr("attempt", 0)) + ")...",
+                      false);
+      return;
+    }
+    if (type == "auto_retry_end") {
+      if (record.boolOr("success", false)) addNoticeLocked("Retry succeeded.", false);
+      return;
+    }
+    if (type == "session_info_changed") {
+      state.sessionName = record.stringOr("name");
+      return;
+    }
+    if (type == "extension_error") {
+      addNoticeLocked(record.stringOr("error", "Extension error"), true);
+      return;
+    }
+    if (type == "extension_ui_request") {
+      const std::string method = record.stringOr("method");
+      const std::string requestId = record.stringOr("id");
+      if (method == "notify") {
+        addNoticeLocked(record.stringOr("message", record.stringOr("notifyType", "notification")),
+                        record.stringOr("notifyType") == "error");
+      } else if (method == "setStatus") {
+        state.extensionStatus = record.stringOr("statusText");
+      } else if (method == "setWidget") {
+        state.widgetLines.clear();
+        if (const Json* lines = record.find("widgetLines"); lines && lines->isArray()) {
+          for (const auto& line : lines->asArray()) {
+            if (line.isString()) state.widgetLines.push_back(line.asString());
+          }
+        }
+      } else if (method == "setTitle") {
+        state.title = record.stringOr("title");
+      } else if (method == "setEditorText") {
+        // Handled by the UI thread through the shared draft variable below.
+        state.pendingUi.savedDraft = record.stringOr("text");
+        state.pendingUi.method = "__set_editor_text";
+      } else if (method == "confirm" || method == "select" || method == "input" ||
+                 method == "editor") {
+        PendingUi pending;
+        pending.active = true;
+        pending.id = requestId;
+        pending.method = method;
+        pending.title = record.stringOr("title");
+        pending.message = record.stringOr("message");
+        if (const Json* opt = record.find("options"); opt && opt->isArray()) {
+          for (const auto& value : opt->asArray()) {
+            if (value.isString()) pending.options.push_back(value.asString());
+          }
+        }
+        state.pendingUi = std::move(pending);
+      } else if (method == "custom") {
+        state.customActive = true;
+        state.customId = record.intOr("customId", 0);
+        state.customOverlay = record.boolOr("overlay", false);
+        state.customLines.clear();
+        if (const Json* lines = record.find("lines"); lines && lines->isArray()) {
+          for (const auto& line : lines->asArray()) {
+            if (line.isString()) state.customLines.push_back(line.asString());
+          }
+        }
+      } else if (method == "customClose") {
+        if (!state.customActive || record.intOr("customId", 0) == state.customId) {
+          state.customActive = false;
+          state.customLines.clear();
+        }
+      } else if (method == "setWorkingMessage") {
+        if (const Json* message = record.find("message"); message && message->isString()) {
+          state.workingMessage = message->asString();
+        } else state.workingMessage.clear();
+      } else if (method == "setWorkingVisible") {
+        state.workingVisible = record.boolOr("visible", true);
+      } else if (method == "setWorkingIndicator") {
+        state.workingFrames.clear();
+        if (const Json* options = record.find("options"); options && options->isObject()) {
+          if (const Json* frames = options->find("frames"); frames && frames->isArray()) {
+            for (const auto& frame : frames->asArray()) {
+              if (frame.isString()) state.workingFrames.push_back(frame.asString());
+            }
+          }
+          state.workingIntervalMs = static_cast<int>(options->intOr("intervalMs", 0));
+        }
+      } else if (method == "setHiddenThinkingLabel") {
+        if (const Json* label = record.find("label"); label && label->isString()) {
+          state.hiddenThinkingLabel = label->asString();
+        } else state.hiddenThinkingLabel.clear();
+      } else if (method == "setFooter" || method == "setHeader") {
+        std::vector<std::string> lines;
+        if (const Json* arr = record.find("lines"); arr && arr->isArray()) {
+          for (const auto& line : arr->asArray()) {
+            if (line.isString()) lines.push_back(line.asString());
+          }
+        }
+        if (method == "setFooter") state.footerLines = std::move(lines);
+        else state.headerLines = std::move(lines);
+      } else if (method == "terminalInput") {
+        state.terminalInputEnabled = record.boolOr("enabled", true);
+      } else if (method == "setEditorComponent") {
+        state.customEditorEnabled = record.boolOr("enabled", false);
+        state.editorDirty = true;
+        state.editorLines.clear();
+      } else if (method == "setToolsExpanded") {
+        state.toolsExpanded = record.boolOr("expanded", false);
+      } else if (method == "pasteToEditor") {
+        if (const Json* text = record.find("text"); text && text->isString()) {
+          state.pendingUi.savedDraft = text->asString();
+          state.pendingUi.method = "__append_editor_text";
+        }
+      } else if (method == "editorRender") {
+        // The editor component paints itself in the input area when enabled.
+      } else if (method == "editorEvent") {
+        const std::string kind = record.stringOr("kind");
+        state.pendingUi.savedDraft = record.stringOr("value");
+        if (kind == "submit") state.pendingUi.method = "__editor_submit";
+        else if (kind == "change") state.pendingUi.method = "__editor_change";
+        else if (kind == "escape") state.pendingUi.method = "__editor_escape";
+      }
+      return;
+    }
+  };
+
+  std::string input;
+  int inputCursor = 0;
+  int transcriptScroll = 0;
+  bool inputModal = false;
+  std::string modalDraft;
+  std::string modalPrefill;
+
+  auto setInput = [&](const std::string& value) {
+    input = value;
+    inputCursor = static_cast<int>(input.size());
+  };
+
+  auto insertNewline = [&]() {
+    const int position = std::max(0, std::min(inputCursor, static_cast<int>(input.size())));
+    input.insert(input.begin() + position, '\n');
+    inputCursor = position + 1;
+  };
+
+  auto sendPrompt = [&](const std::string& text) {
+    if (text.empty()) return;
+    transcriptScroll = 0;
+    Json command = Json::object();
+    command.set("id", "prompt_" + std::to_string(++nextRequestId));
+    command.set("type", "prompt");
+    command.set("message", text);
+    bool isStreaming = false;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      isStreaming = state.streaming;
+    }
+    if (isStreaming && text[0] != '/') command.set("streamingBehavior", "steer");
+    sendRaw(command);
+  };
+
+  auto sendUi = [&](const std::string& id, const Json& responseFields) {
+    Json response = responseFields;
+    response.set("type", "extension_ui_response");
+    response.set("id", id);
+    sendRaw(response);
+  };
+
+  auto navigateHistory = [&](bool older) {
+    if (older) history.previous(input);
+    else history.next(input);
+    inputCursor = static_cast<int>(input.size());
+  };
+
+  auto openResumeSelector = [&]() {
+    std::error_code ec;
+    const fs::path cwdPath = fs::current_path(ec);
+    const std::string cwd = ec ? std::string(".") : cwdPath.string();
+    const auto sessions = detail::listSessions(cwd, options.sessionDir, configDir.string());
+    if (sessions.empty()) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("No sessions found for " + cwd, true);
+      return;
+    }
+    Selector selector;
+    selector.active = true;
+    selector.kind = "resume";
+    selector.title = "Resume Session";
+    std::string currentFile;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      currentFile = state.sessionFile;
+    }
+    std::error_code normEc;
+    const std::string normalizedCurrent = currentFile.empty()
+                                              ? std::string()
+                                              : fs::weakly_canonical(fs::path(currentFile), normEc)
+                                                    .string();
+    for (size_t index = 0; index < sessions.size(); ++index) {
+      const auto& session = sessions[index];
+      std::string label = session.id;
+      if (!session.timestamp.empty()) label += "  " + session.timestamp;
+      std::error_code pathEc;
+      const std::string normalized =
+          fs::weakly_canonical(session.path, pathEc).string();
+      const bool current = !normalizedCurrent.empty() && normalized == normalizedCurrent;
+      if (current) label += "  (current)";
+      SelectorItem item;
+      item.label = label;
+      item.value = session.path.string();
+      item.secondary = session.cwd;
+      if (current) selector.selected = static_cast<int>(index);
+      selector.items.push_back(std::move(item));
+    }
+    ensureSelectorVisible(selector);
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    state.selector = std::move(selector);
+    state.notice.clear();
+  };
+
+  auto openBranchSummaryChoice = [&](const std::string& entryId) {
+    Selector choice;
+    choice.active = true;
+    choice.kind = "branch_summary_choice";
+    choice.title = "Summarize branch?";
+    choice.items = {
+        {"No summary", "none", "Switch without summarizing"},
+        {"Summarize", "summarize", "Summarize the abandoned branch"},
+        {"Summarize with custom prompt", "custom", "Add custom focus instructions"},
+    };
+    ensureSelectorVisible(choice);
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    state.pendingTreeEntryId = entryId;
+    state.selector = std::move(choice);
+    state.notice.clear();
+  };
+
+  auto sendSwitchLeaf = [&](const std::string& entryId, bool summarize,
+                            const std::string& customInstructions) {
+    Json request = Json::object();
+    request.set("id", "sel_switch_leaf");
+    request.set("type", "switch_leaf");
+    request.set("entryId", entryId);
+    request.set("summarize", summarize);
+    if (!customInstructions.empty()) request.set("customInstructions", customInstructions);
+    sendRaw(request);
+  };
+
+  auto activateSelector = [&](const Selector& selector) {
+    if (selector.items.empty()) return;
+    const int index = std::max(0, std::min(selector.selected,
+                                           static_cast<int>(selector.items.size()) - 1));
+    const SelectorItem item = selector.items[static_cast<size_t>(index)];
+    if (selector.readOnly) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      state.selector = Selector{};
+      return;
+    }
+    if (selector.kind == "login") {
+      const std::string provider = item.value;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.selector = Selector{};
+      }
+      if (startLogin) startLogin(provider, false, false);
+      return;
+    }
+    if (selector.kind == "history") {
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.selector = Selector{};
+      }
+      setInput(item.value);
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Prompt history: selected.", false);
+      }
+      return;
+    }
+    if (selector.kind == "fork") {
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.selector = Selector{};
+        addNoticeLocked("Forking session...", false);
+      }
+      Json request = Json::object();
+      request.set("id", "sel_fork_apply");
+      request.set("type", "fork");
+      request.set("entryId", item.value);
+      sendRaw(request);
+      return;
+    }
+    if (selector.kind == "tree") {
+      const std::string entryId = item.value;
+      bool noOp = false;
+      bool skipPrompt = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.selector = Selector{};
+        const auto kindIt = state.treeEntryKinds.find(entryId);
+        const std::string entryKind =
+            kindIt == state.treeEntryKinds.end() ? std::string() : kindIt->second;
+        if (!state.treeLeafId.empty() && entryId == state.treeLeafId &&
+            entryKind != "message:user" && entryKind != "custom_message") {
+          noOp = true;
+        }
+        skipPrompt = state.branchSummarySkipPrompt;
+        state.pendingTreeEntryId = entryId;
+        state.notice.clear();
+        if (noOp) {
+          addNoticeLocked("Already at this point.", false);
+        } else if (skipPrompt) {
+          addNoticeLocked("Switching branch...", false);
+        }
+      }
+      if (noOp) return;
+      if (skipPrompt) sendSwitchLeaf(entryId, false, "");
+      else openBranchSummaryChoice(entryId);
+      return;
+    }
+    if (selector.kind == "branch_summary_choice") {
+      std::string entryId;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        entryId = state.pendingTreeEntryId;
+        state.selector = Selector{};
+        state.notice.clear();
+        if (item.value == "none") addNoticeLocked("Switching branch...", false);
+        else if (item.value == "summarize") addNoticeLocked("Summarizing branch...", false);
+        else if (item.value == "custom") {
+          state.summaryCustomActive = true;
+          state.summaryCustomEntryId = entryId;
+        }
+      }
+      if (item.value == "none") {
+        sendSwitchLeaf(entryId, false, "");
+      } else if (item.value == "summarize") {
+        sendSwitchLeaf(entryId, true, "");
+      } else if (item.value == "custom") {
+        setInput("");
+      }
+      return;
+    }
+    if (selector.kind == "settings") {
+      if (item.disabled || item.value.empty()) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Read-only setting.", false);
+        return;
+      }
+      if (item.value == "open:model" || item.value == "open:thinking") {
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.settingsSelectedIndex = index;
+          state.selector = Selector{};
+          addNoticeLocked(item.value == "open:model" ? "Loading models..." : "Loading thinking levels...", false);
+        }
+        if (item.value == "open:model") {
+          sendSimpleRequest("sel_models", "get_available_models");
+        } else {
+          sendSimpleRequest("sel_thinking_levels", "get_available_thinking_levels");
+        }
+        return;
+      }
+      Json patch = Json::object();
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.settingsSelectedIndex = index;
+        const Json& data = state.settingsData;
+        if (item.value == "edit:compaction.enabled") {
+          Json section = Json::object();
+          section.set("enabled", !data.boolOr("autoCompaction", false));
+          patch.set("compaction", std::move(section));
+        } else if (item.value == "edit:retry.enabled") {
+          Json section = Json::object();
+          section.set("enabled", !data.boolOr("autoRetry", true));
+          patch.set("retry", std::move(section));
+        } else if (item.value == "edit:terminal.showImages") {
+          Json section = Json::object();
+          section.set("showImages", !data.boolOr("showImages", true));
+          patch.set("terminal", std::move(section));
+        } else if (item.value == "cycle:steeringMode") {
+          const std::string current = data.stringOr("steeringMode", "one-at-a-time");
+          patch.set("steeringMode", current == "all" ? "one-at-a-time" : "all");
+        } else if (item.value == "cycle:followUpMode") {
+          const std::string current = data.stringOr("followUpMode", "one-at-a-time");
+          patch.set("followUpMode", current == "all" ? "one-at-a-time" : "all");
+        } else if (item.value == "cycle:transport") {
+          const std::string current = data.stringOr("transport", "auto");
+          const std::vector<std::string> values = {"sse", "websocket", "websocket-cached", "auto"};
+          size_t next = 0;
+          for (size_t i = 0; i < values.size(); ++i) {
+            if (values[i] == current) {
+              next = (i + 1) % values.size();
+              break;
+            }
+          }
+          patch.set("transport", values[next]);
+        } else if (item.value == "cycle:imageWidthCells") {
+          const int64_t current = data.intOr("imageWidthCells", 60);
+          const int64_t values[] = {40, 60, 80, 100, 120};
+          int64_t next = values[0];
+          for (size_t i = 0; i < 5; ++i) {
+            if (values[i] == current) {
+              next = values[(i + 1) % 5];
+              break;
+            }
+          }
+          Json section = Json::object();
+          section.set("imageWidthCells", next);
+          patch.set("terminal", std::move(section));
+        } else {
+          addNoticeLocked("Unsupported setting.", true);
+          return;
+        }
+        state.selector = Selector{};
+        addNoticeLocked("Saving setting...", false);
+      }
+      Json request = Json::object();
+      request.set("id", "sel_setting_update");
+      request.set("type", "update_settings");
+      request.set("patch", std::move(patch));
+      sendRaw(request);
+      return;
+    }
+    if (selector.kind == "trust") {
+      bool trusted = false;
+      Json updates = Json::array();
+      bool found = false;
+      try {
+        const size_t index = static_cast<size_t>(std::stoul(item.value));
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        if (index < state.trustOptions.size()) {
+          const Json& option = state.trustOptions[index];
+          trusted = option.boolOr("trusted", false);
+          if (const Json* value = option.find("updates"); value && value->isArray()) {
+            updates = *value;
+          } else {
+            updates = Json::array();
+          }
+          found = true;
+        }
+        state.selector = Selector{};
+        state.notice.clear();
+        if (found) addNoticeLocked("Saving trust decision...", false);
+        else addNoticeLocked("Invalid trust selection.", true);
+      } catch (const std::exception&) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.selector = Selector{};
+        addNoticeLocked("Invalid trust selection.", true);
+        return;
+      }
+      if (!found) return;
+      Json request = Json::object();
+      request.set("id", "sel_set_trust");
+      request.set("type", "set_project_trust");
+      request.set("trusted", trusted);
+      request.set("updates", std::move(updates));
+      sendRaw(request);
+      return;
+    }
+    if (selector.kind == "model") {
+      const size_t separator = item.value.find('\x1f');
+      const std::string provider =
+          separator == std::string::npos ? std::string() : item.value.substr(0, separator);
+      const std::string modelId = separator == std::string::npos
+                                      ? item.value
+                                      : item.value.substr(separator + 1);
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.selector = Selector{};
+        state.provider = provider;
+        state.model = modelId;
+        addNoticeLocked("Model: " + provider + "/" + modelId, false);
+      }
+      Json request = Json::object();
+      request.set("id", "sel_set_model");
+      request.set("type", "set_model");
+      request.set("provider", provider);
+      request.set("modelId", modelId);
+      sendRaw(request);
+      return;
+    }
+    if (selector.kind == "thinking") {
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.selector = Selector{};
+        state.thinking = item.value;
+        addNoticeLocked("Thinking level: " + item.value, false);
+      }
+      Json request = Json::object();
+      request.set("id", "sel_set_thinking");
+      request.set("type", "set_thinking_level");
+      request.set("level", item.value);
+      sendRaw(request);
+      return;
+    }
+    if (selector.kind == "resume") {
+      std::string currentFile;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        currentFile = state.sessionFile;
+        state.selector = Selector{};
+      }
+      std::error_code normEc;
+      const std::string target = fs::weakly_canonical(fs::path(item.value), normEc).string();
+      const std::string current =
+          currentFile.empty() ? std::string()
+                              : fs::weakly_canonical(fs::path(currentFile), normEc).string();
+      if (!current.empty() && target == current) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Already in this session.", false);
+        return;
+      }
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Switching session...", false);
+      }
+      Json request = Json::object();
+      request.set("id", "sel_switch_session");
+      request.set("type", "switch_session");
+      request.set("sessionPath", item.value);
+      sendRaw(request);
+      return;
+    }
+  };
+
+  auto submitInput = [&]() {
+    PendingUi pending;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      pending = state.pendingUi;
+    }
+    if (pending.active && (pending.method == "input" || pending.method == "editor")) {
+      Json response = Json::object();
+      response.set("value", input);
+      response.set("cancelled", false);
+      sendUi(pending.id, response);
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.pendingUi = PendingUi{};
+      }
+      setInput(modalDraft);
+      inputModal = false;
+      return;
+    }
+    const std::string text = trim(input);
+    if (text.empty()) return;
+    if (text == "/quit" || text == "/exit") {
+      screen.Exit();
+      return;
+    }
+    setInput("");
+    history.add(text);
+    if (text == "/help") {
+      std::string lines;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        for (const auto& command : builtinSlashCommands()) {
+          if (!lines.empty()) lines += "\n";
+          lines += "/" + command.name + (command.description.empty() ? "" : "  " + command.description);
+        }
+        for (const auto& command : state.commands) {
+          if (command.name.empty()) continue;
+          if (!lines.empty()) lines += "\n";
+          lines += "/" + command.name + (command.description.empty() ? "" : "  " + command.description);
+        }
+        addNoticeLocked(lines.empty() ? "OK" : lines, false);
+      }
+      return;
+    }
+    if (text == "/model") {
+      sendSimpleRequest("sel_models", "get_available_models");
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Loading models...", false);
+      return;
+    }
+    if (text == "/thinking") {
+      sendSimpleRequest("sel_thinking_levels", "get_available_thinking_levels");
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Loading thinking levels...", false);
+      return;
+    }
+    if (text == "/resume" || text == "/sessions") {
+      openResumeSelector();
+      return;
+    }
+    if (text == "/session") {
+      sendSimpleRequest("sel_session_stats", "get_session_stats");
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Loading session info...", false);
+      return;
+    }
+    if (text == "/tree") {
+      sendSimpleRequest("sel_tree", "get_tree");
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Loading session tree...", false);
+      return;
+    }
+    if (text == "/settings") {
+      sendPrompt("/settings");
+      return;
+    }
+    if (text == "/mcp") {
+      sendSimpleRequest("sel_mcp", "get_mcp_status");
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Loading MCP status...", false);
+      return;
+    }
+    if (text == "/copy") {
+      sendSimpleRequest("sel_copy", "get_last_assistant_text");
+      return;
+    }
+    if (text == "/fork") {
+      sendSimpleRequest("sel_fork", "get_fork_messages");
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Loading user messages...", false);
+      return;
+    }
+    if (text == "/clone") {
+      Json request = Json::object();
+      request.set("id", "sel_clone");
+      request.set("type", "clone");
+      sendRaw(request);
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Cloning session...", false);
+      return;
+    }
+    if (text == "/login" || text.rfind("/login ", 0) == 0) {
+      std::istringstream tokens(text);
+      std::string commandToken;
+      tokens >> commandToken;
+      std::string provider;
+      bool apiKey = false;
+      bool noBrowser = false;
+      bool badUsage = false;
+      std::string token;
+      while (tokens >> token) {
+        if (token == "--api-key") {
+          apiKey = true;
+        } else if (token == "--no-browser") {
+          noBrowser = true;
+        } else if (!token.empty() && token[0] == '-') {
+          badUsage = true;
+        } else if (provider.empty()) {
+          provider = token;
+        } else {
+          badUsage = true;
+        }
+      }
+      if (badUsage || (apiKey && noBrowser)) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Usage: /login [provider] [--api-key] [--no-browser]", true);
+        return;
+      }
+      if (provider.empty()) {
+        std::string listError;
+        const std::vector<std::string> providers =
+            authLoginProviders(configDir.string(), &listError);
+        if (!listError.empty() || providers.empty()) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          addNoticeLocked(listError.empty() ? "No login providers available." : listError, true);
+          return;
+        }
+        Selector selector;
+        selector.active = true;
+        selector.kind = "login";
+        selector.title = "Select Provider to Log In";
+        for (const auto& id : providers) {
+          selector.items.push_back({id, id, ""});
+        }
+        ensureSelectorVisible(selector);
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.selector = std::move(selector);
+        state.notice.clear();
+        return;
+      }
+      startLogin(provider, apiKey, noBrowser);
+      return;
+    }
+    if (text == "/trust") {
+      sendSimpleRequest("sel_trust_status", "get_trust_status");
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Loading project trust status...", false);
+      return;
+    }
+    if (text.rfind("/trust ", 0) == 0) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Usage: /trust", true);
+      return;
+    }
+    if (text == "/share" || text.rfind("/share ", 0) == 0) {
+      std::istringstream tokens(text);
+      std::string commandToken;
+      tokens >> commandToken;
+      bool gist = false;
+      std::string outputPath;
+      bool badUsage = false;
+      std::string token;
+      while (tokens >> token) {
+        if (token == "--gist") {
+          gist = true;
+        } else if (token == "--output" || token == "-o") {
+          if (!(tokens >> token) || token.empty()) {
+            badUsage = true;
+            break;
+          }
+          outputPath = token;
+        } else if (!token.empty() && token[0] == '-') {
+          badUsage = true;
+        } else {
+          badUsage = true;
+        }
+      }
+      if (badUsage) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Usage: /share [--gist] [--output <file>]", true);
+        return;
+      }
+      Json request = Json::object();
+      request.set("id", "sel_share_session");
+      request.set("type", "share_session");
+      request.set("gist", gist);
+      if (!outputPath.empty()) request.set("output", outputPath);
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Sharing session...", false);
+      }
+      sendRaw(request);
+      return;
+    }
+    if (text == "/bug" || text.rfind("/bug ", 0) == 0) {
+      std::istringstream tokens(text);
+      std::string commandToken;
+      tokens >> commandToken;
+      bool jsonOutput = false;
+      std::string outputPath;
+      std::string hint;
+      bool badUsage = false;
+      std::string token;
+      while (tokens >> token) {
+        if (token == "--json") {
+          jsonOutput = true;
+        } else if (token == "--output" || token == "-o") {
+          if (!(tokens >> token) || token.empty()) {
+            badUsage = true;
+            break;
+          }
+          outputPath = token;
+        } else if (!token.empty() && token[0] == '-') {
+          badUsage = true;
+        } else {
+          if (!hint.empty()) hint += " ";
+          hint += token;
+        }
+      }
+      if (badUsage) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Usage: /bug [message] [--json] [--output <file>]", true);
+        return;
+      }
+      std::error_code cwdEc;
+      const fs::path cwdPath = fs::current_path(cwdEc);
+      const std::string cwd = cwdEc ? std::string(".") : cwdPath.string();
+      if (outputPath.empty()) {
+        const int64_t stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+        outputPath = (cwdPath / ("pi-cpp-bug-report-" + std::to_string(stamp) +
+                                 (jsonOutput ? ".json" : ".md")))
+                         .string();
+      }
+      BugReportResult result =
+          buildBugReport(hint, cwd, configDir.string(), outputPath, jsonOutput);
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      if (result.ok) {
+        addNoticeLocked("Bug report written to: " + result.path, false);
+      } else {
+        addNoticeLocked(result.error.empty() ? "Failed to create bug report" : result.error,
+                        true);
+      }
+      return;
+    }
+    if (text == "/logout" || text.rfind("/logout ", 0) == 0) {
+      sendPrompt(text);
+      return;
+    }
+    if (text == "/export" || text.rfind("/export ", 0) == 0) {
+      sendPrompt(text);
+      return;
+    }
+    sendPrompt(text);
+  };
+
+  std::function<bool(const Event&)> onEvent = nullptr;
+  onEvent = [&](const Event& event) -> bool {
+    if (event.is_mouse()) {
+      Event mouseEvent = event;
+      const Mouse mouse = mouseEvent.mouse();
+      if (mouse.button == Mouse::WheelUp || mouse.button == Mouse::WheelDown) {
+        const int delta = mouse.button == Mouse::WheelUp ? 3 : -3;
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        if (state.selector.active) {
+          const int maxIndex = state.selector.items.empty()
+                                   ? 0
+                                   : static_cast<int>(state.selector.items.size()) - 1;
+          state.selector.selected =
+              std::max(0, std::min(maxIndex, state.selector.selected + (delta > 0 ? -1 : 1)));
+          ensureSelectorVisible(state.selector);
+        } else if (!state.pendingUi.active && !state.login.active) {
+          transcriptScroll = std::max(0, transcriptScroll + delta);
+        }
+        return true;
+      }
+    }
+    if (event == Event::PageUp) {
+      bool modal = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        modal = state.selector.active || state.pendingUi.active || state.login.active;
+      }
+      if (!modal) {
+        transcriptScroll += 8;
+        return true;
+      }
+    }
+    if (event == Event::PageDown) {
+      bool modal = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        modal = state.selector.active || state.pendingUi.active || state.login.active;
+      }
+      if (!modal) {
+        transcriptScroll = std::max(0, transcriptScroll - 8);
+        return true;
+      }
+    }
+    bool customActive = false;
+    int64_t customId = 0;
+    bool terminalEnabled = false;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      customActive = state.customActive;
+      customId = state.customId;
+      terminalEnabled = state.terminalInputEnabled;
+    }
+    if (customActive) {
+      if (event == Event::Escape) {
+        Json request = Json::object();
+        request.set("id", "custom_cancel");
+        request.set("type", "custom_ui_cancel");
+        request.set("customId", customId);
+        sendRaw(request);
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.customActive = false;
+        state.customLines.clear();
+        return true;
+      }
+      const std::string data = keyDataFromEvent(event);
+      if (!data.empty()) {
+        Json request = Json::object();
+        request.set("id", "custom_input");
+        request.set("type", "custom_ui_input");
+        request.set("customId", customId);
+        request.set("data", data);
+        sendRaw(request);
+      }
+      return true;
+    }
+    if (terminalEnabled) {
+      const std::string data = keyDataFromEvent(event);
+      if (!data.empty()) {
+        Json request = Json::object();
+        request.set("data", data);
+        Json response = requestSync("terminal_input", request, 150);
+        if (response.isObject()) {
+          const Json* respData = response.find("data");
+          if (respData && respData->isObject()) {
+            const Json* verdict = respData->find("data");
+            if (verdict && verdict->isObject() && verdict->boolOr("consume", false)) return true;
+            if (verdict && verdict->isObject()) {
+              const std::string transformed = verdict->stringOr("data");
+              if (!transformed.empty() && transformed != data) {
+                if (transformed == "\r") { submitInput(); return true; }
+                if (transformed == "\x7f") {
+                  if (!input.empty()) { input.pop_back(); inputCursor = static_cast<int>(input.size()); }
+                  return true;
+                }
+                if (transformed[0] >= 32 && transformed[0] < 127) {
+                  input += transformed;
+                  inputCursor = static_cast<int>(input.size());
+                  return true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    // Handle pending extension UI modal first.
+    PendingUi pendingCopy;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      pendingCopy = state.pendingUi;
+    }
+    if (pendingCopy.active) {
+      if (pendingCopy.method == "confirm") {
+        if (event == Event::Character('y') || event == Event::Character('Y')) {
+          Json response = Json::object();
+          response.set("confirmed", true);
+          response.set("cancelled", false);
+          sendUi(pendingCopy.id, response);
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.pendingUi = PendingUi{};
+          return true;
+        }
+        if (event == Event::Character('n') || event == Event::Character('N')) {
+          Json response = Json::object();
+          response.set("confirmed", false);
+          response.set("cancelled", false);
+          sendUi(pendingCopy.id, response);
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.pendingUi = PendingUi{};
+          return true;
+        }
+        if (event == Event::Escape) {
+          Json response = Json::object();
+          response.set("confirmed", false);
+          response.set("cancelled", true);
+          sendUi(pendingCopy.id, response);
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.pendingUi = PendingUi{};
+          return true;
+        }
+        return true;
+      }
+      if (pendingCopy.method == "select") {
+        if (event == Event::ArrowUp) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (state.pendingUi.active && state.pendingUi.selected > 0) {
+            --state.pendingUi.selected;
+            ensurePendingVisible(state.pendingUi);
+          }
+          return true;
+        }
+        if (event == Event::ArrowDown) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (state.pendingUi.active &&
+              state.pendingUi.selected + 1 < static_cast<int>(state.pendingUi.options.size())) {
+            ++state.pendingUi.selected;
+            ensurePendingVisible(state.pendingUi);
+          }
+          return true;
+        }
+        if (isEnterEvent(event) || event == Event::Return) {
+          int selected = pendingCopy.selected;
+          std::string value = selected >= 0 &&
+                                      selected < static_cast<int>(pendingCopy.options.size())
+                                  ? pendingCopy.options[static_cast<size_t>(selected)]
+                                  : std::string();
+          Json response = Json::object();
+          response.set("value", value);
+          response.set("cancelled", false);
+          sendUi(pendingCopy.id, response);
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.pendingUi = PendingUi{};
+          return true;
+        }
+        if (event == Event::Escape) {
+          Json response = Json::object();
+          response.set("value", nullptr);
+          response.set("cancelled", true);
+          sendUi(pendingCopy.id, response);
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.pendingUi = PendingUi{};
+          return true;
+        }
+        return true;
+      }
+      if (pendingCopy.method == "input" || pendingCopy.method == "editor") {
+        if (event == Event::Escape) {
+          Json response = Json::object();
+          response.set("value", nullptr);
+          response.set("cancelled", true);
+          sendUi(pendingCopy.id, response);
+          {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            state.pendingUi = PendingUi{};
+          }
+          setInput(modalDraft);
+          inputModal = false;
+          return true;
+        }
+        if (isEnterEvent(event)) {
+          submitInput();
+          return true;
+        }
+        if (isNewlineEvent(event)) {
+          insertNewline();
+          return true;
+        }
+        // Let the Input component edit the modal text.
+        return false;
+      }
+    }
+
+    // Local selector overlay.
+    Selector selectorCopy;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      selectorCopy = state.selector;
+    }
+    if (selectorCopy.active) {
+      if (event == Event::Escape) {
+        bool reopenTree = false;
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (state.selector.kind == "branch_summary_choice") {
+            reopenTree = true;
+            state.treeReturnSelection = state.pendingTreeEntryId;
+          }
+          state.selector = Selector{};
+        }
+        if (reopenTree) sendSimpleRequest("sel_tree", "get_tree");
+        return true;
+      }
+      if (event == Event::ArrowUp) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        if (state.selector.active && state.selector.selected > 0) {
+          --state.selector.selected;
+          ensureSelectorVisible(state.selector);
+        }
+        return true;
+      }
+      if (event == Event::ArrowDown) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        if (state.selector.active &&
+            state.selector.selected + 1 < static_cast<int>(state.selector.items.size())) {
+          ++state.selector.selected;
+          ensureSelectorVisible(state.selector);
+        }
+        return true;
+      }
+      if (event == Event::PageUp || event == Event::Home) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        if (state.selector.active) {
+          state.selector.selected = std::max(0, state.selector.selected - kSelectorPageSize);
+          ensureSelectorVisible(state.selector);
+        }
+        return true;
+      }
+      if (event == Event::PageDown || event == Event::End) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        if (state.selector.active && !state.selector.items.empty()) {
+          state.selector.selected = std::min(
+              static_cast<int>(state.selector.items.size()) - 1,
+              state.selector.selected + kSelectorPageSize);
+          ensureSelectorVisible(state.selector);
+        }
+        return true;
+      }
+      if (isEnterEvent(event)) {
+        Selector current;
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          current = state.selector;
+        }
+        activateSelector(current);
+        return true;
+      }
+      if (event == Event::CtrlC) return false;
+      return true;
+    }
+
+    bool customEditor = false;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      customEditor = state.customEditorEnabled;
+    }
+    if (customEditor) {
+      const std::string data = keyDataFromEvent(event);
+      if (!data.empty()) {
+        Json request = Json::object();
+        request.set("data", data);
+        requestSync("editor_input", request, 150);
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.editorDirty = true;
+      }
+      return true;
+    }
+
+    std::shared_ptr<LoginPrompt> loginPrompt;
+    bool loginActive = false;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      loginActive = state.login.active;
+      loginPrompt = state.login.prompt;
+    }
+    if (loginPrompt && loginPrompt->active) {
+      if (loginPrompt->select) {
+        if (event == Event::ArrowUp) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (loginPrompt->active && loginPrompt->selected > 0) --loginPrompt->selected;
+          return true;
+        }
+        if (event == Event::ArrowDown) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (loginPrompt->active &&
+              loginPrompt->selected + 1 < static_cast<int>(loginPrompt->options.size())) {
+            ++loginPrompt->selected;
+          }
+          return true;
+        }
+        if (isEnterEvent(event) || event == Event::Return) {
+          std::string value;
+          {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            const int index = std::max(
+                0, std::min(loginPrompt->selected,
+                            static_cast<int>(loginPrompt->options.size()) - 1));
+            if (!loginPrompt->options.empty()) {
+              value = loginPrompt->options[static_cast<size_t>(index)].id;
+            }
+            loginPrompt->value = value;
+            loginPrompt->done = true;
+            loginPrompt->cancelled = false;
+            loginPrompt->active = false;
+          }
+          loginCv.notify_all();
+          return true;
+        }
+        if (event == Event::Escape || event == Event::CtrlC) {
+          {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            loginPrompt->cancelled = true;
+            loginPrompt->done = true;
+            loginPrompt->active = false;
+            state.login.cancelRequested = true;
+          }
+          loginCv.notify_all();
+          return true;
+        }
+        return true;
+      }
+      if (event == Event::Escape || event == Event::CtrlC) {
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          loginPrompt->value.clear();
+          loginPrompt->cancelled = true;
+          loginPrompt->done = true;
+          loginPrompt->active = false;
+          state.login.cancelRequested = true;
+        }
+        setInput("");
+        loginCv.notify_all();
+        return true;
+      }
+      if (isEnterEvent(event)) {
+        const std::string value = loginPrompt->secret ? trim(input) : input;
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          loginPrompt->value = value;
+          loginPrompt->done = true;
+          loginPrompt->cancelled = false;
+          loginPrompt->active = false;
+        }
+        setInput("");
+        loginCv.notify_all();
+        return true;
+      }
+      return false;
+    }
+    if (loginActive) {
+      if (event == Event::Escape || event == Event::CtrlC) {
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.login.cancelRequested = true;
+          if (state.login.prompt) {
+            state.login.prompt->done = true;
+            state.login.prompt->cancelled = true;
+            state.login.prompt->active = false;
+          }
+          addNoticeLocked("Cancelling login...", false);
+        }
+        loginCv.notify_all();
+        return true;
+      }
+      return true;
+    }
+
+    bool summaryCustomActive = false;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      summaryCustomActive = state.summaryCustomActive;
+    }
+    if (summaryCustomActive) {
+      if (event == Event::Escape || event == Event::CtrlC) {
+        std::string entryId;
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.summaryCustomActive = false;
+          entryId = state.summaryCustomEntryId;
+          state.summaryCustomEntryId.clear();
+        }
+        setInput("");
+        openBranchSummaryChoice(entryId);
+        return true;
+      }
+      if (isEnterEvent(event)) {
+        const std::string instructions = input;
+        std::string entryId;
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.summaryCustomActive = false;
+          entryId = state.summaryCustomEntryId;
+          state.summaryCustomEntryId.clear();
+          addNoticeLocked("Summarizing branch...", false);
+        }
+        setInput("");
+        sendSwitchLeaf(entryId, true, instructions);
+        return true;
+      }
+      return false;
+    }
+
+    if (event == Event::CtrlR) {
+      Selector selector;
+      selector.active = true;
+      selector.kind = "history";
+      const std::string prefix = input;
+      selector.title = prefix.empty()
+                           ? "Prompt History (Enter select, Esc cancel)"
+                           : ("Prompt History [" + oneLinePreview(prefix, 32) + "] (Enter select, Esc cancel)");
+      const auto& entries = history.entries();
+      for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (it->text.empty()) continue;
+        if (!prefix.empty() && it->text.rfind(prefix, 0) != 0) continue;
+        selector.items.push_back({oneLinePreview(it->text, 100), it->text, ""});
+      }
+      if (selector.items.empty()) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked(prefix.empty() ? "Prompt history is empty."
+                                       : "No prompt history matches prefix.", false);
+      } else {
+        ensureSelectorVisible(selector);
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.selector = std::move(selector);
+        state.notice.clear();
+      }
+      return true;
+    }
+
+    if (isEnterEvent(event)) {
+      submitInput();
+      return true;
+    }
+    if (isNewlineEvent(event)) {
+      insertNewline();
+      return true;
+    }
+    if (event == Event::ArrowUp) {
+      if (input.find('\n') == std::string::npos) {
+        navigateHistory(true);
+        return true;
+      }
+      return false;
+    }
+    if (event == Event::ArrowDown) {
+      if (input.find('\n') == std::string::npos) {
+        navigateHistory(false);
+        return true;
+      }
+      return false;
+    }
+    if (event == Event::Tab) {
+      std::string current = trim(input);
+      if (current.size() > 1 && current[0] == '/' &&
+          current.find(' ') == std::string::npos) {
+        const std::string prefix = current.substr(1);
+        std::vector<SlashEntry> candidates;
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        for (const auto& builtin : builtinSlashCommands()) {
+          if (builtin.name.rfind(prefix, 0) == 0) candidates.push_back(builtin);
+        }
+        for (const auto& command : state.commands) {
+          if (command.name.rfind(prefix, 0) == 0) candidates.push_back(command);
+        }
+        if (!candidates.empty()) {
+          setInput("/" + candidates.front().name);
+          return true;
+        }
+      }
+      return false;
+    }
+    if (event == Event::Escape) {
+      bool streaming = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        streaming = state.streaming || state.compacting;
+      }
+      if (streaming) {
+        Json abort = Json::object();
+        abort.set("id", "ui_abort");
+        abort.set("type", "abort");
+        sendRaw(abort);
+      } else if (!input.empty()) {
+        setInput("");
+      } else {
+        screen.Exit();
+      }
+      return true;
+    }
+    if (event == Event::CtrlC) {
+      bool streaming = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        streaming = state.streaming || state.compacting;
+      }
+      if (streaming) {
+        Json abort = Json::object();
+        abort.set("id", "ui_abort");
+        abort.set("type", "abort");
+        sendRaw(abort);
+      } else {
+        screen.Exit();
+      }
+      return true;
+    }
+    return false;
+  };
+
+  InputOption inputOption;
+  inputOption.multiline = true;
+  inputOption.cursor_position = &inputCursor;
+  inputOption.placeholder =
+      "Message or /command (Enter send, Ctrl+J newline, Esc/Ctrl-C abort/exit)";
+  inputOption.on_enter = [&]() { submitInput(); };
+  Component inputComponent = Input(&input, inputOption);
+  Component rootComponent = CatchEvent(inputComponent, onEvent);
+
+  struct ThumbnailCacheEntry {
+    bool attempted = false;
+    bool ok = false;
+    pi::ai::RasterImage image;
+  };
+  std::map<std::string, ThumbnailCacheEntry> thumbnailCache;
+
+  auto renderer = Renderer(rootComponent, [&]() {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    Screen::ClearRawEscapeSlots();
+    int nextRawImageSlot = 0;
+    if (state.login.prompt && state.login.prompt->fresh) {
+      state.login.prompt->fresh = false;
+      setInput("");
+    }
+    if (!state.editorTextToApply.empty()) {
+      setInput(state.editorTextToApply);
+      state.editorTextToApply.clear();
+    }
+    // Apply editor text requests from extension UI outside modal flow.
+    if (state.pendingUi.method == "__set_editor_text") {
+      setInput(state.pendingUi.savedDraft);
+      state.pendingUi = PendingUi{};
+    } else if (state.pendingUi.method == "__append_editor_text") {
+      input += state.pendingUi.savedDraft;
+      inputCursor = static_cast<int>(input.size());
+      state.pendingUi = PendingUi{};
+    } else if (state.pendingUi.method == "__editor_change") {
+      setInput(state.pendingUi.savedDraft);
+      state.pendingUi = PendingUi{};
+    } else if (state.pendingUi.method == "__editor_escape") {
+      setInput("");
+      state.pendingUi = PendingUi{};
+    } else if (state.pendingUi.method == "__editor_submit") {
+      const std::string text = state.pendingUi.savedDraft;
+      setInput("");
+      state.pendingUi = PendingUi{};
+      if (!text.empty()) sendPrompt(text);
+    }
+    if (state.pendingUi.active && state.pendingUi.method == "editor" && !inputModal) {
+      modalDraft = input;
+      setInput(state.pendingUi.savedDraft);
+      inputModal = true;
+    }
+    auto transformText = [&](const std::string& text, const std::string& messageType) -> std::string {
+      if (text.empty()) return text;
+      const std::string key = messageType + "|" + std::to_string(std::hash<std::string>{}(text)) +
+                              "|" + std::to_string(text.size());
+      auto cached = state.markdownCache.find(key);
+      if (cached != state.markdownCache.end()) return cached->second;
+      Json request = Json::object();
+      request.set("text", text);
+      Json context = Json::object();
+      context.set("messageType", messageType);
+      context.set("isStreaming", false);
+      context.set("availableWidth", 80);
+      request.set("context", std::move(context));
+      std::string result = text;
+      Json response = requestSync("transform_markdown", request, 200);
+      if (response.isObject() && response.boolOr("success", false)) {
+        if (const Json* data = response.find("data"); data && data->isObject()) {
+          result = data->stringOr("text", text);
+        }
+      }
+      if (state.markdownCache.size() > 500) state.markdownCache.clear();
+      state.markdownCache[key] = result;
+      return result;
+    };
+    auto hasExtRenderer = [&](const std::string& type, const Json& params,
+                              const std::string& cacheKey) -> bool {
+      auto cached = state.renderCache.find(cacheKey);
+      Json response = Json();
+      if (cached != state.renderCache.end()) response = cached->second;
+      else {
+        response = requestSync(type, params, 250);
+        if (state.renderCache.size() > 200) state.renderCache.clear();
+        state.renderCache[cacheKey] = response;
+      }
+      if (response.isObject() && response.boolOr("success", false)) {
+        if (const Json* data = response.find("data"); data && data->isObject()) {
+          return data->boolOr("found", false);
+        }
+      }
+      return false;
+    };
+    auto extensionLinesFromCache = [&](const std::string& cacheKey) -> std::vector<std::string> {
+      std::vector<std::string> lines;
+      auto cached = state.renderCache.find(cacheKey);
+      if (cached == state.renderCache.end()) return lines;
+      const Json& response = cached->second;
+      if (response.isObject() && response.boolOr("success", false)) {
+        if (const Json* data = response.find("data"); data && data->isObject()) {
+          if (data->boolOr("found", false)) {
+            if (const Json* arr = data->find("lines"); arr && arr->isArray()) {
+              for (const auto& line : arr->asArray()) {
+                if (line.isString()) lines.push_back(line.asString());
+              }
+            }
+          }
+        }
+      }
+      return lines;
+    };
+    auto appendImageThumbnails = [&](Elements& body, const std::vector<Json>& images) {
+      if (!state.showImages || images.empty()) return;
+      for (const auto& block : images) {
+        if (!block.isObject()) continue;
+        const std::string data = block.stringOr("data");
+        const std::string mime = block.stringOr("mimeType");
+        if (data.empty()) continue;
+        const int cellWidth = static_cast<int>(
+            std::max<int64_t>(1, std::min<int64_t>(state.imageWidthCells, 80)));
+        const std::string sample = data.substr(0, 96);
+        const std::string key = mime + "|" + std::to_string(data.size()) + "|" +
+                                std::to_string(std::hash<std::string>{}(sample)) + "|" +
+                                std::to_string(cellWidth);
+        auto& entry = thumbnailCache[key];
+        if (!entry.attempted) {
+          entry.attempted = true;
+          std::string bytes;
+          if (pi::ai::imageBase64Decode(data, &bytes) && !bytes.empty()) {
+            pi::ai::RasterImage decoded;
+            std::string error;
+            if (pi::ai::decodeImageRgba(bytes, mime, &decoded, &error) && decoded.valid()) {
+              int targetWidth = cellWidth;
+              if (decoded.width < targetWidth) targetWidth = std::max(1, decoded.width);
+              int targetHeight = static_cast<int>(std::max<long>(
+                  2L, std::lround(static_cast<double>(decoded.height) * targetWidth /
+                                   static_cast<double>(decoded.width))));
+              if (targetHeight % 2 != 0) ++targetHeight;
+              entry.image = pi::ai::resizeImageRgba(decoded, targetWidth, targetHeight);
+              entry.ok = entry.image.valid();
+            }
+          }
+          if (thumbnailCache.size() > 32) thumbnailCache.clear();
+        }
+        if (!entry.ok || !entry.image.valid()) continue;
+        const pi::ai::RasterImage& image = entry.image;
+        if (nativeImageProtocol != NativeImageProtocol::HalfBlock && nextRawImageSlot < 64) {
+          const int rows = (image.height + 1) / 2;
+          std::string sequence;
+          if (nativeImageProtocol == NativeImageProtocol::Kitty) {
+            const size_t byteCount = image.pixels.size();
+            const std::string rawPixels(reinterpret_cast<const char*>(image.pixels.data()), byteCount);
+            const std::string encoded = base64Encode(rawPixels);
+            constexpr size_t kChunkBytes = 4096;
+            for (size_t offset = 0; offset < encoded.size(); offset += kChunkBytes) {
+              const bool last = offset + kChunkBytes >= encoded.size();
+              sequence += "\x1b_G";
+              if (offset == 0) {
+                sequence += "f=32,t=d,a=T,s=" + std::to_string(image.width) +
+                            ",v=" + std::to_string(image.height) +
+                            ",c=" + std::to_string(image.width) +
+                            ",r=" + std::to_string(rows) + ",C=1,q=2,";
+              }
+              sequence += std::string("m=") + (last ? "0" : "1") + ";" +
+                          encoded.substr(offset, std::min(kChunkBytes, encoded.size() - offset)) +
+                          "\x1b\\";
+            }
+          } else {
+            sequence = "\0337\033]1337;File=inline=1;preserveAspectRatio=1;width=" +
+                       std::to_string(image.width) + ";" + data + "\007\0338";
+          }
+          const int slot = nextRawImageSlot++;
+          Screen::SetRawEscapeSlot(slot, std::move(sequence));
+          body.push_back(text(Screen::RawEscapeSlotText(slot)));
+          for (int row = 1; row < rows; ++row) {
+            body.push_back(text(std::string(static_cast<size_t>(std::max(1, std::min(image.width, 200))), ' ')));
+          }
+          continue;
+        }
+        auto pixelColor = [&](int x, int y) -> Color {
+          if (y < 0 || y >= image.height || x < 0 || x >= image.width) {
+            return Color::RGB(0, 0, 0);
+          }
+          const uint8_t* pixel =
+              &image.pixels[(static_cast<size_t>(y) * image.width + x) * 4];
+          const int alpha = pixel[3];
+          const uint8_t red = static_cast<uint8_t>((pixel[0] * alpha) / 255);
+          const uint8_t green = static_cast<uint8_t>((pixel[1] * alpha) / 255);
+          const uint8_t blue = static_cast<uint8_t>((pixel[2] * alpha) / 255);
+          return Color::RGB(red, green, blue);
+        };
+        const int rows = (image.height + 1) / 2;
+        for (int row = 0; row < rows; ++row) {
+          Elements line;
+          for (int x = 0; x < image.width; ++x) {
+            const Color top = pixelColor(x, row * 2);
+            const Color bottom = pixelColor(x, row * 2 + 1);
+            line.push_back(text("\u2580") | color(top) | bgcolor(bottom));
+          }
+          body.push_back(hbox(std::move(line)));
+        }
+      }
+    };
+    Elements transcriptElements;
+    for (const auto& item : state.items) {
+      if (item.role == "custom") {
+        const std::string cacheKey = "msg|" + item.customType + "|" +
+                                     std::to_string(std::hash<std::string>{}(item.raw.dump()));
+        Json params = Json::object();
+        params.set("customType", item.customType);
+        params.set("message", item.raw.isObject() ? item.raw : Json::object());
+        Json options = Json::object();
+        options.set("expanded", false);
+        params.set("options", options);
+        params.set("width", 80);
+        hasExtRenderer("render_message", params, cacheKey);
+        std::vector<std::string> lines = extensionLinesFromCache(cacheKey);
+        Elements body;
+        if (!lines.empty()) {
+          for (const auto& line : lines) body.push_back(text(line));
+        } else {
+          body.push_back(paragraph(truncateText(item.text, 4000)));
+        }
+        transcriptElements.push_back(vbox(std::move(body)));
+      } else if (item.role == "user") {
+        const std::string md = transformText(truncateText(item.text, 4000), "user");
+        Elements body;
+        body.push_back(text("You") | bold | color(Color::Cyan));
+        body.push_back(paragraph(md));
+        appendImageThumbnails(body, item.images);
+        transcriptElements.push_back(vbox(std::move(body)));
+      } else if (item.role == "assistant") {
+        Elements body;
+        body.push_back(text(item.streaming ? "Assistant (streaming...)" : "Assistant") | bold |
+                       color(item.isError ? Color::Red : Color::Green));
+        if (!item.thinking.empty()) {
+          const std::string label = state.hiddenThinkingLabel.empty() ? "[thinking] "
+                                                                      : state.hiddenThinkingLabel + " ";
+          body.push_back(paragraph(label + truncateText(item.thinking, 300)) |
+                         color(Color::GrayDark) | dim);
+        }
+        const std::string md = transformText(truncateText(item.text, 8000), "assistant");
+        for (auto& element : markdownElements(md)) {
+          body.push_back(std::move(element));
+        }
+        appendImageThumbnails(body, item.images);
+        transcriptElements.push_back(vbox(std::move(body)));
+      } else if (item.role == "tool") {
+        std::string header = "Tool: " + (item.toolName.empty() ? std::string("tool")
+                                                               : item.toolName);
+        const std::string phase = item.toolHasResult ? "result" : "call";
+        const std::string cacheKey = "tool|" + item.toolName + "|" + phase + "|" +
+                                     std::to_string(std::hash<std::string>{}(item.text));
+        Json payload = Json::object();
+        if (phase == "call") {
+          payload.set("args", Json::object({{"raw", Json(item.text)}}));
+        } else {
+          Json result = Json::object();
+          Json content = Json::array();
+          content.push(Json::object({{"type", Json("text")}, {"text", Json(item.text)}}));
+          result.set("content", std::move(content));
+          result.set("isError", item.isError);
+          result.set("details", Json::object());
+          if (item.raw.isObject()) {
+            if (const Json* details = item.raw.find("details"); details) result.set("details", *details);
+          }
+          payload.set("result", std::move(result));
+        }
+        Json options = Json::object();
+        options.set("expanded", state.toolsExpanded);
+        options.set("isPartial", false);
+        Json context = Json::object();
+        context.set("toolCallId", item.toolCallId);
+        context.set("expanded", state.toolsExpanded);
+        Json params = Json::object();
+        params.set("toolName", item.toolName);
+        params.set("phase", phase);
+        params.set("payload", payload);
+        params.set("options", options);
+        params.set("context", context);
+        params.set("width", 80);
+        hasExtRenderer("render_tool", params, cacheKey);
+        std::vector<std::string> lines = extensionLinesFromCache(cacheKey);
+        Elements toolBody;
+        toolBody.push_back(text(header) | bold | color(item.isError ? Color::Red : Color::Yellow));
+        if (!lines.empty()) {
+          for (const auto& line : lines) toolBody.push_back(text(line));
+        } else {
+          toolBody.push_back(paragraph(truncateText(item.text, 4000)) | dim);
+        }
+        appendImageThumbnails(toolBody, item.images);
+        transcriptElements.push_back(vbox(std::move(toolBody)));
+      } else {
+        transcriptElements.push_back(vbox({text(item.role == "error" ? "Error" : "System") |
+                                               bold | color(Color::Red),
+                                           paragraph(truncateText(item.text, 4000))}));
+        }
+      transcriptElements.push_back(separatorEmpty());
+    }
+    Element transcript = vbox(std::move(transcriptElements));
+    if (state.items.empty()) {
+      transcript = vbox({text("Welcome to pi-cpp. Type a message or /help; /reload reloads resources.") |
+                         dim});
+    }
+    std::string status = state.streaming ? "streaming" : (state.compacting ? "compacting" : "idle");
+    if (state.streaming && !state.workingMessage.empty()) status = state.workingMessage;
+    else if (state.streaming && state.workingVisible && !state.workingFrames.empty()) {
+      static const auto started = std::chrono::steady_clock::now();
+      const int idx = state.workingIntervalMs > 0
+                          ? static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - started).count() /
+                                             std::max(1, state.workingIntervalMs)) %
+                                static_cast<int>(state.workingFrames.size())
+                          : 0;
+      status = state.workingFrames[static_cast<size_t>(idx)];
+    }
+    if (state.childExited) status = "rpc-exited";
+    std::string modelLine = state.provider.empty() && state.model.empty()
+                                ? "(no model)"
+                                : state.provider + "/" + state.model;
+    std::string sessionLabel = state.sessionName.empty() ? state.sessionId : state.sessionName;
+    auto header = hbox({
+        text(" pi-cpp ") | bold | bgcolor(Color::Blue),
+        text(" " + modelLine + " "),
+        text(" thinking:" + state.thinking + " ") | dim,
+        text(sessionLabel.empty() ? "" : " session:" + sessionLabel) | dim,
+        filler(),
+        text(status + " ") | color(state.streaming ? Color::Yellow : Color::Green),
+    });
+
+    Elements inputArea;
+    if (state.customActive) {
+      inputArea.push_back(text(state.customOverlay ? "Extension Overlay (Esc cancel)" : "Extension Panel (Esc cancel)") |
+                           bold | color(Color::Yellow));
+      for (const auto& line : state.customLines) inputArea.push_back(text(line));
+    } else if (state.pendingUi.active) {
+      const PendingUi& pending = state.pendingUi;
+      if (pending.method == "confirm") {
+        inputArea.push_back(text("Confirm: " + pending.title) | bold | color(Color::Yellow));
+        if (!pending.message.empty()) inputArea.push_back(paragraph(pending.message));
+        inputArea.push_back(text("Press y to confirm, n/Esc to cancel") | dim);
+      } else if (pending.method == "select") {
+        inputArea.push_back(text("Select: " + pending.title) | bold | color(Color::Yellow));
+        const int total = static_cast<int>(pending.options.size());
+        const int start = std::max(0, std::min(pending.scrollOffset,
+                                               std::max(0, total - kSelectPageSize)));
+        const int end = std::min(total, start + kSelectPageSize);
+        if (start > 0) {
+          inputArea.push_back(text("   ↑ " + std::to_string(start) + " more") | dim);
+        }
+        for (int i = start; i < end; ++i) {
+          bool selected = i == pending.selected;
+          inputArea.push_back(text((selected ? " > " : "   ") +
+                                   pending.options[static_cast<size_t>(i)]) |
+                              (selected ? bold | color(Color::Yellow) : dim));
+        }
+        if (end < total) {
+          inputArea.push_back(text("   ↓ " + std::to_string(total - end) + " more") | dim);
+        }
+        inputArea.push_back(text("Arrow keys to choose, Enter confirm, Esc cancel") | dim);
+      } else if (pending.method == "input" || pending.method == "editor") {
+        inputArea.push_back(text((pending.method == "editor" ? "Editor: " : "Input: ") +
+                                 pending.title) | bold | color(Color::Yellow));
+        if (!pending.message.empty()) inputArea.push_back(paragraph(pending.message));
+        inputArea.push_back(text("Enter submit, Esc cancel") | dim);
+      }
+    }
+    if (state.login.active) {
+      inputArea.push_back(text("Login: " + state.login.provider) | bold | color(Color::Yellow));
+      if (!state.login.status.empty()) inputArea.push_back(paragraph(state.login.status));
+      for (const auto& line : state.login.lines) inputArea.push_back(paragraph(line) | dim);
+      const auto& loginPrompt = state.login.prompt;
+      if (loginPrompt && loginPrompt->active && !loginPrompt->done) {
+        if (loginPrompt->select) {
+          inputArea.push_back(text(loginPrompt->title) | bold | color(Color::Yellow));
+          if (!loginPrompt->message.empty()) inputArea.push_back(paragraph(loginPrompt->message));
+          const int total = static_cast<int>(loginPrompt->options.size());
+          const int start = std::max(
+              0, std::min(loginPrompt->selected - kSelectPageSize / 2,
+                          std::max(0, total - kSelectPageSize)));
+          const int end = std::min(total, start + kSelectPageSize);
+          if (start > 0) {
+            inputArea.push_back(text("   ↑ " + std::to_string(start) + " more") | dim);
+          }
+          for (int i = start; i < end; ++i) {
+            const bool selected = i == loginPrompt->selected;
+            std::string label = loginPrompt->options[static_cast<size_t>(i)].label;
+            if (label.empty()) label = loginPrompt->options[static_cast<size_t>(i)].id;
+            const std::string description =
+                loginPrompt->options[static_cast<size_t>(i)].description;
+            inputArea.push_back(
+                text((selected ? " > " : "   ") + label +
+                     (description.empty() ? std::string() : " - " + description)) |
+                (selected ? bold | color(Color::Yellow) : dim));
+          }
+          if (end < total) {
+            inputArea.push_back(text("   ↓ " + std::to_string(total - end) + " more") | dim);
+          }
+          inputArea.push_back(text("Arrow keys to choose, Enter confirm, Esc cancel") | dim);
+        } else {
+          inputArea.push_back(text(loginPrompt->title) | bold | color(Color::Yellow));
+          if (!loginPrompt->message.empty()) inputArea.push_back(paragraph(loginPrompt->message));
+          const std::string visible =
+              loginPrompt->secret ? std::string(input.size(), '*') : input;
+          inputArea.push_back(hbox({text(" > ") | bold, text(visible) | flex}));
+          inputArea.push_back(text("Enter submit, Esc cancel") | dim);
+        }
+      } else {
+        inputArea.push_back(text("Working... Esc/Ctrl-C cancel") | dim);
+      }
+    }
+    if (state.summaryCustomActive) {
+      inputArea.push_back(text("Custom summarization instructions") | bold | color(Color::Yellow));
+      inputArea.push_back(hbox({text(" > ") | bold, text(input) | flex}));
+      inputArea.push_back(text("Enter submit, Esc cancel") | dim);
+    }
+    if (inputModal && !state.pendingUi.active) inputModal = false;
+
+    if (state.selector.active) {
+      const Selector& selector = state.selector;
+      inputArea.push_back(text(" " + selector.title + " ") | bold | color(Color::Cyan));
+      const int total = static_cast<int>(selector.items.size());
+      const int start = std::max(0, std::min(selector.scrollOffset,
+                                             std::max(0, total - kSelectorPageSize)));
+      const int end = std::min(total, start + kSelectorPageSize);
+      if (start > 0) {
+        inputArea.push_back(text("   ↑ " + std::to_string(start) + " more") | dim);
+      }
+      for (int i = start; i < end; ++i) {
+        const SelectorItem& item = selector.items[static_cast<size_t>(i)];
+        const bool selected = i == selector.selected;
+        Elements line;
+        line.push_back(text(selected ? " > " : "   ") | bold);
+        line.push_back(text(item.label) |
+                       (item.disabled ? dim
+                                      : (selected ? bold | color(Color::Yellow)
+                                                  : color(Color::White))));
+        if (!item.secondary.empty()) {
+          line.push_back(text("  " + item.secondary) | dim);
+        }
+        inputArea.push_back(hbox(std::move(line)));
+      }
+      if (end < total) {
+        inputArea.push_back(text("   ↓ " + std::to_string(total - end) + " more") | dim);
+      }
+      inputArea.push_back(
+          text(selector.readOnly
+                   ? "Up/Down scroll, Enter/Esc close"
+                   : (selector.kind == "settings"
+                          ? "Up/Down select, Enter edit, Esc close"
+                          : "Up/Down select, Enter confirm, Esc cancel")) |
+          dim);
+    }
+
+    // Slash command suggestions.
+    std::string trimmedInput = trim(input);
+    if (!state.pendingUi.active && !state.selector.active && !state.login.active &&
+        !state.summaryCustomActive && trimmedInput.size() >= 1 && trimmedInput[0] == '/' &&
+        trimmedInput.find(' ') == std::string::npos) {
+      const std::string prefix = trimmedInput.substr(1);
+      Elements suggestions;
+      int shown = 0;
+      for (const auto& builtin : builtinSlashCommands()) {
+        if (builtin.name.rfind(prefix, 0) == 0 && shown < 8) {
+          suggestions.push_back(hbox({text(" /" + builtin.name) | bold | color(Color::Cyan),
+                                      text("  " + builtin.description) | dim}));
+          ++shown;
+        }
+      }
+      for (const auto& command : state.commands) {
+        if (command.name.rfind(prefix, 0) == 0 && shown < 8) {
+          suggestions.push_back(hbox({text(" /" + command.name) | bold | color(Color::Cyan),
+                                      text("  " + command.description) | dim}));
+          ++shown;
+        }
+      }
+      if (!suggestions.empty()) {
+        inputArea.push_back(vbox(std::move(suggestions)) | border);
+      }
+    }
+
+    if (!state.extensionStatus.empty()) {
+      inputArea.push_back(text(state.extensionStatus) | dim);
+    }
+    for (const auto& line : state.widgetLines) {
+      inputArea.push_back(text(line) | dim);
+    }
+    if (!state.notice.empty()) {
+      inputArea.push_back(paragraph(state.notice) |
+                          (state.noticeError ? color(Color::Red) : color(Color::Yellow)));
+    }
+    inputArea.push_back(separator());
+    if (!state.customActive && !state.login.active && !state.summaryCustomActive) {
+      if (state.customEditorEnabled) {
+        if (state.editorDirty) {
+          Json request = Json::object();
+          request.set("width", 80);
+          Json context = Json::object();
+          context.set("text", input);
+          request.set("context", std::move(context));
+          Json response = requestSync("render_editor", request, 200);
+          state.editorLines.clear();
+          if (response.isObject() && response.boolOr("success", false)) {
+            if (const Json* data = response.find("data"); data && data->isObject()) {
+              if (const Json* lines = data->find("lines"); lines && lines->isArray()) {
+                for (const auto& line : lines->asArray()) {
+                  if (line.isString()) state.editorLines.push_back(line.asString());
+                }
+              }
+            }
+          }
+          state.editorDirty = false;
+        }
+        Elements editorView;
+        if (state.editorLines.empty()) {
+          editorView.push_back(text(" > " + input) | dim);
+        } else {
+          for (const auto& line : state.editorLines) editorView.push_back(text(line));
+        }
+        inputArea.push_back(vbox(std::move(editorView)));
+      } else {
+        inputArea.push_back(hbox({text(" > ") | bold, inputComponent->Render() | flex}));
+      }
+    }
+    Elements footerElements;
+    footerElements.push_back(hbox({
+        text(" Enter send | Ctrl+J newline | Ctrl+R history | Esc/Ctrl-C abort/exit | Tab complete | /help") |
+            dim,
+        filler(),
+        state.costKnown ? text(" $" + std::to_string(state.cost).substr(0, 6) + " ") : text(""),
+    }));
+    for (const auto& line : state.footerLines) footerElements.push_back(text(line) | dim);
+    auto footer = vbox(std::move(footerElements));
+
+    int transcriptHeight = 1;
+    {
+      transcript->ComputeRequirement();
+      transcriptHeight = std::max(1, transcript->requirement().min_y);
+    }
+    const int maxTranscriptScroll = std::max(0, transcriptHeight - 1);
+    if (transcriptScroll > maxTranscriptScroll) transcriptScroll = maxTranscriptScroll;
+    Elements layout;
+    for (const auto& line : state.headerLines) layout.push_back(text(line));
+    layout.push_back(header);
+    layout.push_back(separator());
+    if (transcriptScroll <= 0) {
+      layout.push_back(transcript | focusPositionRelative(0, 1) | vscroll_indicator |
+                       yframe | flex);
+    } else {
+      layout.push_back(transcript |
+                       focusPosition(0, std::max(0, transcriptHeight - 1 - transcriptScroll)) |
+                       vscroll_indicator | yframe | flex);
+    }
+    layout.push_back(separator());
+    for (auto& element : inputArea) layout.push_back(std::move(element));
+    layout.push_back(footer);
+    return vbox(std::move(layout)) | border;
+  });
+
+  std::thread reader([&]() {
+    auto drainStderr = [&]() {
+      std::string errLine;
+      try {
+        while (child.readStderrLine(errLine)) {
+          const std::string trimmed = trim(errLine);
+          if (trimmed.empty()) continue;
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          const std::string lower = [&]() {
+            std::string value = trimmed;
+            for (char& c : value) {
+              c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            return value;
+          }();
+          addNoticeLocked("stderr: " + truncateText(trimmed, 500),
+                          lower.find("error") != std::string::npos ||
+                              lower.find("failed") != std::string::npos);
+        }
+      } catch (...) {
+      }
+    };
+    while (!stopReader.load()) {
+      std::string line;
+      bool gotLine = false;
+      try {
+        gotLine = child.readLine(line,
+                                 JsonlProcess::Clock::now() + std::chrono::milliseconds(200),
+                                 nullptr);
+      } catch (const std::exception& error) {
+        drainStderr();
+        if (!stopReader.load()) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.childExited = true;
+          state.streaming = false;
+          state.notice = std::string("RPC process ended: ") + error.what();
+          state.noticeError = true;
+        }
+        wake();
+        break;
+      }
+      drainStderr();
+      if (!gotLine) {
+        wake();
+        continue;
+      }
+      std::string parseError;
+      Json record = Json::parse(line, &parseError);
+      if (!parseError.empty() || !record.isObject()) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.notice = "Invalid RPC record from child: " + parseError;
+        state.noticeError = true;
+        wake();
+        continue;
+      }
+      handleRecord(record);
+      wake();
+    }
+  });
+
+  // Initial RPC requests.
+  {
+    Json request = Json::object();
+    request.set("id", "init_state");
+    request.set("type", "get_state");
+    sendRaw(request);
+    request = Json::object();
+    request.set("id", "init_messages");
+    request.set("type", "get_messages");
+    sendRaw(request);
+    request = Json::object();
+    request.set("id", "init_commands");
+    request.set("type", "get_commands");
+    sendRaw(request);
+    request = Json::object();
+    request.set("id", "init_ui_settings");
+    request.set("type", "get_ui_settings");
+    sendRaw(request);
+    request = Json::object();
+    request.set("id", "init_trust_status");
+    request.set("type", "get_trust_status");
+    sendRaw(request);
+  }
+  if (options.resume) openResumeSelector();
+
+  screen.Loop(renderer);
+  {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    state.login.cancelRequested = true;
+    if (state.login.prompt) {
+      state.login.prompt->done = true;
+      state.login.prompt->cancelled = true;
+      state.login.prompt->active = false;
+    }
+  }
+  loginCv.notify_all();
+  if (loginThread.joinable()) loginThread.join();
+  stopReader.store(true);
+  child.stop();
+  if (reader.joinable()) reader.join();
+  return 0;
+}
+
+#else
+
+int runTui(const CliOptions&, const std::string&) {
+  std::cerr << "pi-cpp: interactive TUI was not compiled (FTXUI unavailable); "
+               "use -p/--print or --mode json|rpc\n";
+  return 2;
+}
+
+#endif
+
+}  // namespace pi::runtime::detail

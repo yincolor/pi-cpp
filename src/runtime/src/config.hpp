@@ -1,0 +1,165 @@
+#pragma once
+
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "pi/agent/types.hpp"
+#include "pi/ai/json.hpp"
+#include "pi/ai/retry.hpp"
+#include "pi/ai/types.hpp"
+#include "pi/session/session.hpp"
+#include "packages_manager.hpp"
+
+namespace pi::runtime::detail {
+
+struct CliOptions {
+  std::string mode = "text";
+  std::string provider;
+  std::string model;
+  std::string agentDir;
+  std::string cwd;
+  bool noSession = false;
+  bool noExtensions = false;
+  bool noMcp = false;
+  std::string extensionRuntime;
+  std::optional<bool> projectTrustOverride;
+  bool print = false;
+  bool noSkills = false;
+  bool noPromptTemplates = false;
+  bool noContextFiles = false;
+  bool exportMode = false;
+  bool listModels = false;
+  std::string exportInput;
+  std::string exportOutput;
+  std::string listModelsSearch;
+  std::string sessionPath;
+  std::string sessionId;
+  std::string sessionDir;
+  std::string sessionName;
+  bool continueRecent = false;
+  bool resume = false;
+  std::string forkSession;
+  std::vector<std::string> fileArgs;
+  std::string apiKey;
+  std::string systemPrompt;
+  std::vector<std::string> appendSystemPrompt;
+  std::string thinking;
+  bool noTools = false;
+  bool noBuiltinTools = false;
+  std::vector<std::string> toolPatterns;
+  std::vector<std::string> excludeToolPatterns;
+  std::vector<std::string> modelPatterns;
+  std::vector<std::string> promptTemplatePaths;
+  std::vector<std::string> skillPaths;
+  bool help = false;
+  bool version = false;
+  std::vector<std::string> positional;
+  std::vector<std::string> extraArgs;
+  std::string maxTurnsInput;
+  std::string maxCostInput;
+  std::string outputSchema;
+};
+
+struct RuntimeConfig {
+  std::string cwd;
+  std::string agentDir;
+  std::string piCppDir;
+  std::string sessionConfigDir;
+  pi::ai::ModelRegistry registry;
+  pi::ai::ProviderConfig provider;
+  pi::ai::Model model;
+  bool hasModel = false;
+  pi::agent::ThinkingLevel thinkingLevel = pi::agent::ThinkingLevel::Off;
+  pi::agent::ThinkingLevel defaultThinkingLevel = pi::agent::ThinkingLevel::Medium;
+  std::vector<std::string> enabledModels;
+  std::vector<std::string> disabledProviders;
+  std::map<std::string, pi::agent::ThinkingLevel> modelThinkingLevels;
+  std::map<std::string, pi::agent::ThinkingLevel> patternThinking;
+  std::map<std::string, int64_t> thinkingBudgets;
+  struct CompactionModelOverride {
+    std::optional<int64_t> reserveTokens;
+    std::optional<int64_t> keepRecentTokens;
+  };
+  std::map<std::string, CompactionModelOverride> compactionModelOverrides;
+  int64_t branchSummaryReserveTokens = 16384;
+  bool branchSummarySkipPrompt = false;
+  std::string shellPath;
+  std::string shellCommandPrefix;
+  bool imageAutoResize = true;
+  bool blockImages = false;
+  bool showImages = true;
+  int64_t imageWidthCells = 60;
+  std::string httpProxy;
+  int64_t httpIdleTimeoutMs = 300000;
+  std::string transport = "auto";
+  int64_t websocketConnectTimeoutMs = 15000;
+  std::vector<std::string> extensionPaths;
+  std::vector<std::string> skillExcludePaths;
+  std::vector<std::string> skillExcludePatterns;
+  std::vector<std::string> promptExcludePaths;
+  std::vector<std::string> promptExcludePatterns;
+  std::vector<std::string> extensionExcludePaths;
+  std::vector<std::string> extensionExcludePatterns;
+  std::optional<std::vector<std::string>> defaultTools;
+  bool noTools = false;
+  bool noBuiltinTools = false;
+  std::vector<std::string> toolPatterns;
+  std::vector<std::string> excludeToolPatterns;
+  pi::agent::QueueMode steeringMode = pi::agent::QueueMode::OneAtATime;
+  pi::agent::QueueMode followUpMode = pi::agent::QueueMode::OneAtATime;
+  std::string sessionId;
+  std::string systemPrompt;
+  std::string systemPromptSource;
+  std::vector<std::string> appendSystemPrompt;
+  struct ContextFile {
+    std::string path;
+    std::string content;
+  };
+  std::vector<ContextFile> contextFiles;
+  bool noSession = false;
+  bool noExtensions = false;
+  bool noMcp = false;
+  std::string extensionRuntime = "auto";
+  bool noSkills = false;
+  bool noPromptTemplates = false;
+  bool noContextFiles = false;
+  bool autoRetry = true;
+  pi::ai::RetryPolicy retry;
+  std::string defaultProjectTrust = "ask";
+  bool projectTrusted = true;
+  std::string sessionDir;
+  std::string sessionName;
+  std::string sessionPath;
+  std::vector<std::string> promptTemplatePaths;
+  std::vector<std::string> skillPaths;
+  pi::session::CompactionSettings compaction;
+  std::string authWritePath;
+  std::string authFallbackPath;
+  std::map<std::string, std::string> authErrors;
+  std::vector<std::string> packageDiagnostics;
+  std::vector<PackageSourceConfig> packages;
+  std::vector<std::string> trustDiagnostics;
+  std::optional<int64_t> maxTurns;
+  std::optional<double> maxCost;
+  std::optional<pi::ai::Json> outputSchema;
+};
+
+CliOptions parseCli(int argc, char** argv);
+RuntimeConfig loadConfig(const CliOptions& options, std::string* error);
+pi::ai::Json modelToJson(const pi::ai::Model& model);
+pi::ai::Json providerModelJson(const pi::ai::ProviderConfig& provider,
+                               const pi::ai::Model& model);
+
+std::vector<pi::agent::ThinkingLevel> availableThinkingLevels(const pi::ai::Model& model);
+pi::agent::ThinkingLevel clampThinkingLevel(const pi::ai::Model& model,
+                                            pi::agent::ThinkingLevel level);
+bool isProviderDisabled(const RuntimeConfig& config, const std::string& providerId);
+std::vector<const pi::ai::Model*> availableModels(const RuntimeConfig& config);
+bool isBuiltinToolName(const std::string& name);
+bool toolPatternMatches(const std::string& pattern, const std::string& name);
+std::vector<std::string> filterToolNames(const RuntimeConfig& config,
+                                         const std::vector<std::string>& availableNames);
+
+}  // namespace pi::runtime::detail

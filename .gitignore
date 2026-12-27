@@ -1,0 +1,11 @@
+# Read-only reference material and user-provided sources
+tmp/
+
+# Build outputs
+build/
+cmake-build-*/
+
+# Python virtual environment for schema/acceptance scripting
+.venv/
+__pycache__/
+*.pyc

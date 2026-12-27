@@ -1,0 +1,6 @@
+{
+  "name": "billion-context",
+  "version": "1.0.0",
+  "description": "Context budgeting workflow skill and prompt template (pi-cpp session enhancements package fixture)",
+  "license": "MIT"
+}

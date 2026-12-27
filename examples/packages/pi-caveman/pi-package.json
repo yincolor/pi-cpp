@@ -1,0 +1,6 @@
+{
+  "name": "pi-caveman",
+  "version": "1.0.0",
+  "description": "Terse caveman-style response directive skill and prompt template",
+  "license": "MIT"
+}

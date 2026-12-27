@@ -3,7 +3,20 @@
 > Goal 见 `Goal.md`（保持不变）；完成历史见 `Done.md`（追加-only）。
 > 基线：构建无告警；`ctest --test-dir build --output-on-failure` 12/12（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc）；`compare_rpc.py` 0 diff。
 
-## 最新状态（2026-12-27 真实 packages 验收 + 扩展 agent_settled + compare_rpc 采样修复）
+## 最新状态（2026-12-27 quickjs 迁移 FetchContent + 上游原版）
+
+- 新增 `cmake/quickjs.cmake`：FetchContent 拉取上游 quickjs-ng v0.16.2（codeload URL + SHA256 锁定），
+  `CMakeLists.txt` 改为 include 该脚本；删除 `third_party/quickjs`（`third_party/` 约 2.3MB）。
+- 移除对 pi-rust 本地 `JS_RequireModule` 的依赖：`src/runtime/src/js/js_module.cpp` 的 ESM
+  `require()` 改用 `compileEsmModule` + `JS_ResolveModule` + `JS_EvalFunction` 同步求值；
+  `importModule` 改用 `runPendingJobs()` 排空微任务（避免上游 `JS_LoadModule` 需要 job 时
+  误跑 worker_threads 定时器导致阻塞）。
+- 验证：现有 `build/` 重配重建 0 warning；`ctest` **12/12 通过**（rpc 109.53s）；
+  `-DFETCHCONTENT_FULLY_DISCONNECTED=ON` 复用 `_deps` 离线配置通过。
+- 文档同步：`docs/install.md`、`docs/ci.md`、`docs/pi-extensions.md`、
+  `docs/plan-quickjs-extensions.md`、`GAPS.md`、`resources/pi_ext_js/LICENSES.md`、`Done.md`。
+
+## 历史状态（2026-12-27 真实 packages 验收 + 扩展 agent_settled + compare_rpc 采样修复）
 
 - 真实 packages 验收（网络可用，隔离临时 agent dir，不污染用户 HOME）：
   - 真实 npm registry：`npm:pi-squeeze@0.4.5`、`npm:billion-context-pi@0.1.83`、

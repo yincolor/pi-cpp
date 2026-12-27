@@ -2644,3 +2644,42 @@
   - 真实 npm/git 远端安装为手动验收，尚未纳入离线自动化回归。
   - 其他 provider 尚无 key，按用户要求只复刻逻辑不实测；DeepSeek 已实机通过。
   - 发布仅保留 CMake；deb/rpm 待上传 GitHub 后用 Debian 12 CI 容器打包。
+
+## 2026-12-27 — 第三方库迁移至 CMake FetchContent
+
+- **完成项**：
+  - 新增 `cmake/simdjson.cmake`（simdjson v5.5.0，SHA256 锁定）、`cmake/asio.cmake`
+    （asio-1-39-0）、`cmake/ftxui.cmake`（FTXUI v7.0.3）；`CMakeLists.txt` 改用脚本引入，
+    移除 `third_party/{simdjson,asio,ftxui}`（约 39MB）。
+  - 保留 FTXUI 本地补丁：5 个修改文件放入 `cmake/patches/ftxui/` overlay，配置时复制覆盖
+    拉取源码（含 Kitty/iTerm2 raw escape slots、bracketed paste、Enter/Ctrl+J/Shift+Enter）。
+  - FetchContent 兼容旧 CMake：`DOWNLOAD_EXTRACT_TIMESTAMP` 仅 CMake >= 3.24 传入，
+    `CMP0169` 以 `cmake_policy(PUSH)` + OLD 包裹旧式 `FetchContent_Populate`，仍保持
+    `cmake_minimum_required(VERSION 3.15)` 与 C++17。
+  - 文档更新：`docs/install.md`、`docs/ci.md`、`docs/tui.md`、`GAPS.md`（首次配置需访问
+    `codeload.github.com`；缓存复用可用 `-DFETCHCONTENT_FULLY_DISCONNECTED=ON`）。
+- **验证**：
+  - 删除 `third_party/{simdjson,asio,ftxui}` 后全新 `cmake -S . -B build-fetch` + 构建成功，
+    0 warning；`ctest` **12/12 通过**（含 TUI rpc 用例）；现有 `build/` 重配重建后
+    `ctest` 再次 **12/12 通过**。
+  - 已验证 `-DFETCHCONTENT_FULLY_DISCONNECTED=ON` 复用 `build/_deps` 离线配置成功。
+
+## 2026-12-27 — quickjs 迁移至 CMake FetchContent（上游原版）
+
+- **完成项**：
+  - 新增 `cmake/quickjs.cmake`：通过 FetchContent 从 `codeload.github.com` 拉取上游
+    quickjs-ng `v0.16.2` tarball（URL + SHA256 锁定），沿用 CMake 3.15 兼容写法
+    （`DOWNLOAD_EXTRACT_TIMESTAMP` 条件传入、`CMP0169` 兼容策略）；`CMakeLists.txt` 改为
+    `include(cmake/quickjs.cmake)`，删除 `third_party/quickjs`（约 5MB，`third_party/`
+    总量降至约 2.3MB）。
+  - 移除 pi-rust 本地 QuickJS 补丁依赖：`src/runtime/src/js/js_module.cpp` 中 ESM `require()`
+    不再调用非上游的 `JS_RequireModule`，改为 `compileEsmModule` + `JS_ResolveModule` +
+    `JS_EvalFunction` 同步链接/求值并读取 `JS_GetModuleNamespace`（含顶层 await 报错）；
+    `importModule` 改为驱动 `runPendingJobs()` 排空微任务，避免上游 `JS_LoadModule` 依赖
+    promise job 时 `runUntilIdle` 误跑 worker_threads interval 造成卡死。
+  - 文档同步：`docs/install.md`、`docs/ci.md`、`docs/pi-extensions.md`、
+    `docs/plan-quickjs-extensions.md`、`GAPS.md`、`resources/pi_ext_js/LICENSES.md`、`ToDo.md`。
+- **验证**：
+  - 删除 `third_party/quickjs` 后现有 `build/` 重新配置并构建成功，0 warning。
+  - `ctest --test-dir build --output-on-failure`：**12/12 通过**（rpc 109.53s）。
+  - `-DFETCHCONTENT_FULLY_DISCONNECTED=ON` 复用 `_deps` 缓存离线配置通过。

@@ -1,0 +1,9 @@
+{
+  "name": "pi-squeeze",
+  "version": "1.0.0",
+  "description": "Squeeze verbose bash tool output via a pi-agent QuickJS extension",
+  "license": "MIT",
+  "resources": {
+    "extensions": ["extensions/pi-squeeze"]
+  }
+}

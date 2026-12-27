@@ -24,26 +24,13 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# Third-party dependencies (vendored under third_party/, no network access)
+# Third-party dependencies
+#   - simdjson / Asio / FTXUI: fetched via CMake FetchContent (see cmake/)
+#   - reproc / ts-strip / node-js / ...: vendored under third_party/
 # ---------------------------------------------------------------------------
 
-# simdjson single-header source
-add_library(pi_simdjson STATIC third_party/simdjson/simdjson.cpp)
-target_include_directories(pi_simdjson PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson)
-target_compile_options(pi_simdjson PRIVATE
-  $<$<CXX_COMPILER_ID:GNU,Clang>:-w>
-  $<$<CXX_COMPILER_ID:MSVC>:/w>
-)
-
-# standalone Asio (no Boost)
-add_library(pi_asio STATIC third_party/asio/src/asio.cpp)
-target_include_directories(pi_asio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/asio/include)
-target_compile_definitions(pi_asio PUBLIC ASIO_STANDALONE ASIO_NO_DEPRECATED ASIO_SEPARATE_COMPILATION)
-target_link_libraries(pi_asio PUBLIC Threads::Threads)
-target_compile_options(pi_asio PRIVATE
-  $<$<CXX_COMPILER_ID:GNU,Clang>:-w>
-  $<$<CXX_COMPILER_ID:MSVC>:/w>
-)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/simdjson.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/asio.cmake)
 
 # reproc (C) + reproc++ (C++)
 set(REPROC++ ON CACHE BOOL "" FORCE)
@@ -57,12 +44,7 @@ set(REPROC_OBJECT_LIBRARIES OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/reproc EXCLUDE_FROM_ALL)
 
 # quickjs-ng (MIT) - embedded JavaScript engine for pi-agent extensions
-set(QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
-set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(QJS_BUILD_WERROR OFF CACHE BOOL "" FORCE)
-set(QJS_BUILD_CLI_STATIC OFF CACHE BOOL "" FORCE)
-set(QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE)
-add_subdirectory(third_party/quickjs EXCLUDE_FROM_ALL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/quickjs.cmake)
 
 # ts-strip: C++17 TypeScript type stripper (pi-cpp-js type translation)
 add_subdirectory(third_party/ts-strip)
@@ -326,16 +308,11 @@ target_include_directories(pi-cpp-session PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(pi-cpp-session PUBLIC pi-cpp-agent)
 
 # ---------------------------------------------------------------------------
-# TUI (Phase 5) - FTXUI vendored; built only when TUI target is enabled/linked
+# TUI (Phase 5) - FTXUI fetched via FetchContent; built only when enabled
 # ---------------------------------------------------------------------------
 option(PI_CPP_ENABLE_TUI "Enable FTXUI sources for the interactive TUI" ON)
-if(PI_CPP_ENABLE_TUI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ftxui/CMakeLists.txt")
-  set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  set(FTXUI_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-  set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
-  add_subdirectory(third_party/ftxui EXCLUDE_FROM_ALL)
-  set(PI_CPP_HAVE_FTXUI TRUE)
-  message(STATUS "FTXUI TUI sources enabled (Phase 5)")
+if(PI_CPP_ENABLE_TUI)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ftxui.cmake)
 else()
   set(PI_CPP_HAVE_FTXUI FALSE)
 endif()

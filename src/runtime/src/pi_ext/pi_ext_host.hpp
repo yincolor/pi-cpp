@@ -1,0 +1,145 @@
+#pragma once
+
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "pi/agent/types.hpp"
+#include "pi/ai/json.hpp"
+
+namespace pi::runtime::js {
+class JsLoop;
+class JsRuntime;
+}  // namespace pi::runtime::js
+
+namespace pi::runtime::detail {
+class NodeBackend;
+}  // namespace pi::runtime::detail
+
+namespace pi::runtime::detail {
+
+// QuickJS pi-agent extension host (M2). Loads TypeScript/JavaScript pi
+// extensions from <cwd>/.pi/extensions, <agentDir>/extensions, explicit paths
+// and packages using package.json "pi.extensions" / index.{ts,js}.
+class PiExtHost {
+ public:
+  struct Core;
+  using UiHandler = std::function<pi::ai::Json(const std::string& method,
+                                               const pi::ai::Json& params)>;
+  using HostBridge = std::function<pi::ai::Json(const std::string& op,
+                                                const pi::ai::Json& params)>;
+
+  struct CommandInfo {
+    std::string name;
+    std::string baseName;
+    std::string description;
+    std::string argumentHint;
+    std::string extensionName;
+    std::string manifestPath;
+    std::string scope;
+  };
+
+  PiExtHost(std::string cwd, std::string agentDir, bool enabled,
+            const std::set<std::string>& reservedToolNames = {},
+            const std::vector<std::string>& extraPaths = {},
+            const std::vector<std::string>& excludedPaths = {},
+            const std::vector<std::string>& excludePatterns = {},
+            bool projectTrusted = true,
+            const std::string& extensionRuntime = "auto");
+  ~PiExtHost();
+
+  PiExtHost(const PiExtHost&) = delete;
+  PiExtHost& operator=(const PiExtHost&) = delete;
+
+  std::vector<pi::agent::ToolPtr> tools() const;
+  const std::map<std::string, std::string>& toolExposures() const { return toolExposures_; }
+  size_t loadedCount() const { return loadedCount_; }
+  size_t wrapperCount() const { return 0; }
+  bool usingNodeBackend() const { return nodeBackend_ != nullptr; }
+
+  pi::agent::BeforeToolCallHook beforeToolCallHook() const;
+  pi::agent::AfterToolCallHook afterToolCallHook() const;
+
+  void setUiHandler(UiHandler handler);
+  // Host bridge for advanced M2-B ops (session changes, sendMessage, compact,
+  // executeTool, model/thinking changes, provider registration, ...).
+  void setHostBridge(HostBridge bridge);
+  // Merges top-level keys into the host snapshot visible to extension context
+  // (session, model, thinkingLevel, contextUsage, systemPrompt, tools, ...).
+  void updateHostSnapshot(const pi::ai::Json& patch);
+  pi::ai::Json hostSnapshot() const;
+  // Synchronously runs a hook event (e.g. input, before_provider_request,
+  // before_provider_headers, after_provider_response) through extension
+  // handlers and returns the combined JSON result (null when no handler
+  // produced a value). Thread-safe.
+  pi::ai::Json runHook(const std::string& eventName, const pi::ai::Json& event) const;
+  // M2-B remaining: routes a request for a virtual model registered via
+  // pi.registerVirtualModel(). Returns the extension's route result.
+  pi::ai::Json routeVirtualModel(const pi::ai::Json& request) const;
+  std::vector<pi::ai::Json> registeredProviders() const;
+  std::vector<pi::ai::Json> registeredVirtualModels() const;
+  std::vector<pi::ai::Json> registeredMcpServers() const;
+
+  // Dispatches an upstream-style extension event (`session_start`, `tool_call`,
+  // agent events, ...). Runs asynchronously on the JS loop thread.
+  void emitEvent(const std::string& eventName, const pi::ai::Json& payload);
+
+  const std::vector<CommandInfo>& commands() const { return commandInfos_; }
+  bool hasCommand(const std::string& invocationName) const;
+  pi::ai::Json executeCommand(const std::string& invocationName, const std::string& args,
+                              const std::string& rawInput, const pi::ai::Json& context,
+                              pi::agent::CancelToken* cancel = nullptr);
+
+  // M2-C rendering/UI extension callbacks (safe to call from any non-JS thread).
+  pi::ai::Json renderCustomMessage(const std::string& customType, const pi::ai::Json& message,
+                                   const pi::ai::Json& options = pi::ai::Json(),
+                                   int width = 80) const;
+  pi::ai::Json renderCustomEntry(const std::string& customType, const pi::ai::Json& entry,
+                                 const pi::ai::Json& options = pi::ai::Json(),
+                                 int width = 80) const;
+  pi::ai::Json renderTool(const std::string& toolName, const std::string& phase,
+                          const pi::ai::Json& payload, const pi::ai::Json& options = pi::ai::Json(),
+                          const pi::ai::Json& context = pi::ai::Json(), int width = 80) const;
+  std::string transformMarkdown(const std::string& text, const pi::ai::Json& context) const;
+  pi::ai::Json autocompleteGet(const pi::ai::Json& lines, int cursorLine, int cursorCol,
+                               bool force = false) const;
+  pi::ai::Json autocompleteApply(const pi::ai::Json& lines, int cursorLine, int cursorCol,
+                                 const pi::ai::Json& item, const std::string& prefix) const;
+  pi::ai::Json terminalInput(const std::string& data) const;
+  bool customInput(int64_t customId, const std::string& data) const;
+  bool customCancel(int64_t customId) const;
+  pi::ai::Json renderEditor(int width, const pi::ai::Json& context = pi::ai::Json()) const;
+  bool editorInput(const std::string& data) const;
+
+ private:
+  struct Entry {
+    std::string path;
+    std::string name;
+    std::string scope;
+    bool project = false;
+  };
+
+  std::vector<Entry> discoverEntries(const std::vector<std::string>& extraPaths,
+                                     const std::vector<std::string>& excludedPaths,
+                                     const std::vector<std::string>& excludePatterns,
+                                     bool projectTrusted) const;
+  std::vector<std::string> loadAll(js::JsRuntime& runtime, const std::vector<Entry>& entries);
+  void buildSnapshots();
+
+  std::string cwd_;
+  std::string agentDir_;
+  bool enabled_ = true;
+  std::shared_ptr<Core> core_;
+  std::unique_ptr<js::JsLoop> loop_;
+  std::unique_ptr<NodeBackend> nodeBackend_;
+  std::vector<pi::agent::ToolPtr> tools_;
+  std::map<std::string, std::string> toolExposures_;
+  std::vector<CommandInfo> commandInfos_;
+  size_t loadedCount_ = 0;
+};
+
+}  // namespace pi::runtime::detail

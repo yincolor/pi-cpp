@@ -1,0 +1,507 @@
+.TH MTGREP 1 "2025-12" "mtgrep 0.1.0" "User Commands"
+.SH NAME
+mtgrep \- multi-threaded grep with grep and ripgrep compatible modes
+.SH SYNOPSIS
+.B mtgrep
+[\fIOPTION\fR]... \fIPATTERN\fR [\fIPATH\fR]...
+.br
+.B mtgrep
+\fB\-\-mode=ripgrep\fR [\fIOPTION\fR]... \fIPATTERN\fR [\fIPATH\fR]...
+.br
+.B mtgrep
+\fB\-\-mode=ripgrep\fR \fB\-\-files\fR [\fIOPTION\fR]... [\fIPATH\fR]...
+.SH DESCRIPTION
+.B mtgrep
+is a Linux C11 multi-threaded text search tool.  It provides two external modes
+that share the same traversal, streaming search, matching, output and scheduling
+pipeline.
+.PP
+The default mode follows the common subset of GNU grep 3.12: recursive search
+requires \fB\-r\fR/\fB\-R\fR, stdin is searched when no PATH is provided, ignore
+files are not used, BRE is the default syntax, and \fB\-L\fR means
+files-without-match.
+.PP
+With \fB\-\-mode=ripgrep\fR, behavior follows ripgrep 16.0.0 for the implemented
+subset: PATH defaults to the current directory, hidden entries and
+\fB.gitignore\fR/\fB.ignore\fR/\fB.rgignore\fR are respected, binary files are
+skipped while traversing, \fB\-L\fR means follow symlinks, and \fB\-h\fR is help.
+Options that are not implemented are rejected with a diagnostic and exit status
+2 rather than being ignored silently.
+.PP
+By default the worker count equals the number of available logical CPUs
+(\fB\-j 0\fR is automatic).  Output order between files is not guaranteed, but
+lines within each file are emitted in increasing order and individual records
+are never interleaved.
+.SH COMMON OPTIONS
+.TP
+.BR \-\-mode =\fIgrep|ripgrep\fR
+Select external compatibility mode (default: grep).  May appear before the
+other options.
+.TP
+.BR \-\-help
+Print mode-specific help and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.TP
+.BR \-e ", " \-\-regexp =\fIPATTERN\fR
+Add a search pattern (repeatable; multiple patterns are ORed).
+.TP
+.BR \-f ", " \-\-file =\fIFILE\fR
+Read patterns from FILE, one per line.
+.TP
+.BR \-F ", " \-\-fixed\-strings
+Treat patterns as literal strings instead of regular expressions.
+.TP
+.BR \-i ", " \-\-ignore\-case
+Case-insensitive matching.  In grep mode this follows the locale; in ripgrep
+mode ASCII case folding is used by default.
+.TP
+.BR \-\-no\-ignore\-case
+Disable a previous case-insensitive setting.
+.TP
+.BR \-S ", " \-\-smart\-case
+(ripgrep mode) Use case-insensitive matching unless a pattern contains an ASCII
+uppercase letter.
+.TP
+.B \-\-case\-sensitive
+(ripgrep mode) Force case-sensitive matching for all patterns.
+.TP
+.BR \-v ", " \-\-invert\-match
+Select non-matching lines.
+.TP
+.BR \-w ", " \-\-word\-regexp
+Match whole words only.
+.TP
+.BR \-x ", " \-\-line\-regexp
+Match whole lines only.
+.TP
+.BR \-E ", " \-\-extended\-regexp
+(grep mode) Use POSIX extended regular expressions.
+.TP
+.BR \-G ", " \-\-basic\-regexp
+(grep mode) Use POSIX basic regular expressions (the default).
+.TP
+.BR \-P ", " \-\-pcre2 ", " \-\-perl\-regexp
+Use the PCRE2 regular expression engine.
+.TP
+.BR \-\-unicode ", " \-\-no\-unicode
+(ripgrep mode) Enable or disable Unicode matching semantics.
+.TP
+.BR \-\-engine =\fIENGINE\fR
+(ripgrep mode) Select the regex engine: \fBdefault\fR, \fBauto\fR or
+\fBpcre2\fR.
+.TP
+.BR \-\-auto\-hybrid\-regex
+(ripgrep mode) Use PCRE2 when a pattern needs features unsupported by the
+default engine.
+.TP
+.BR \-\-no\-pcre2\-unicode
+(ripgrep mode) Disable PCRE2 UTF/UCP mode.
+.TP
+.BR \-\-pcre2\-version
+Print linked PCRE2 version information and exit.
+.TP
+.BR \-\-regex\-size\-limit =\fISIZE\fR
+(ripgrep mode) Validate the compiled-regex size limit setting.
+.TP
+.BR \-\-dfa\-size\-limit =\fISIZE\fR
+(ripgrep mode) Validate the DFA cache size limit setting.
+.TP
+.BR \-j ", " \-\-threads =\fINUM\fR
+Number of worker threads; 0 selects the available logical CPUs.
+.SH INPUT, RECURSION AND FILTERING
+.TP
+.BR \-r ", " \-\-recursive
+(grep mode) Search directories recursively.
+.TP
+.BR \-R ", " \-\-dereference\-recursive
+(grep mode) Recursively search and follow symbolic links.
+.TP
+.BR \-\-follow
+(ripgrep mode; also \fB\-L\fR) Follow symbolic links and diagnose loops or
+broken links.
+.TP
+.BR \-\-hidden
+(ripgrep mode) Search hidden files and directories.
+.TP
+.BR \-\-no\-ignore
+(ripgrep mode) Disable all ignore-file filtering.
+.TP
+.BR \-\-no\-require\-git
+(ripgrep mode) Honor \fB.gitignore\fR even outside a Git repository.
+.TP
+.BR \-\-ignore\-file =\fIPATH\fR
+(ripgrep mode) Load additional ignore rules from PATH, resolved relative to the
+current directory.
+.TP
+.BR \-\-no\-ignore\-parent
+(ripgrep mode) Do not consult ignore files in parent directories.
+.TP
+.BR \-\-no\-ignore\-global
+(ripgrep mode) Do not consult the global Git ignore file.
+.TP
+.BR \-\-no\-ignore\-vcs
+(ripgrep mode) Do not honor VCS ignore files.
+.TP
+.BR \-\-no\-ignore\-dot
+(ripgrep mode) Do not honor \fB.ignore\fR files.
+.TP
+.BR \-\-no\-ignore\-exclude
+(ripgrep mode) Do not honor \fB.git/info/exclude\fR.
+.TP
+.BR \-\-no\-ignore\-files
+(ripgrep mode) Do not honor any ignore files.
+.TP
+.BR \-\-no\-ignore\-messages
+(ripgrep mode) Suppress diagnostics about ignore-file problems.
+.TP
+.BR \-u ", " \-\-unrestricted
+(ripgrep mode, repeatable) \fB\-u\fR disables ignores, \fB\-uu\fR also searches
+hidden entries, and \fB\-uuu\fR also searches binary files.
+.TP
+.BR \-g ", " \-\-glob =\fIGLOB\fR
+(ripgrep mode) Include or exclude files matching GLOB; a leading \fB!\fR
+negates the pattern.
+.TP
+.BR \-\-iglob =\fIGLOB\fR
+(ripgrep mode) Case-insensitive glob filter.
+.TP
+.BR \-\-glob\-not =\fIGLOB\fR
+(ripgrep mode; also \fB\-G\fR) Exclude files matching GLOB.
+.TP
+.BR \-\-glob\-case\-insensitive
+(ripgrep mode) Match all globs case-insensitively.
+.TP
+.BR \-\-ignore\-file\-case\-insensitive
+(ripgrep mode) Match ignore-file globs case-insensitively.
+.TP
+.BR \-t ", " \-\-type =\fITYPE\fR
+(ripgrep mode) Include files of TYPE.
+.TP
+.BR \-T ", " \-\-type\-not =\fITYPE\fR
+(ripgrep mode) Exclude files of TYPE.
+.TP
+.BR \-\-type\-add =\fINAME:GLOB[,GLOB...]\fR
+(ripgrep mode) Define or extend a file type.
+.TP
+.BR \-\-type\-clear =\fITYPE\fR
+(ripgrep mode) Remove a built-in or previously defined type.
+.TP
+.BR \-\-type\-list
+(ripgrep mode) List known file types and exit.
+.TP
+.BR \-d ", " \-\-max\-depth =\fINUM\fR
+Limit recursive directory traversal depth.
+.TP
+.BR \-\-max\-filesize =\fISIZE\fR
+Skip files larger than SIZE (supports K/M/G suffixes).
+.TP
+.BR \-\-one\-file\-system
+Do not descend across filesystem boundaries.
+.TP
+.BR \-\-directories =\fIACTION\fR
+(grep mode) Directory handling: \fBread\fR, \fBskip\fR or \fBrecurse\fR.
+.TP
+.BR \-\-devices =\fIACTION\fR
+(grep mode) Device handling: \fBread\fR, \fBskip\fR or \fBrecurse\fR.
+.TP
+.BR \-\-include =\fIGLOB\fR
+(grep mode) Search only files whose base name matches GLOB.
+.TP
+.BR \-\-exclude =\fIGLOB\fR
+(grep mode) Skip files whose base name matches GLOB.
+.TP
+.BR \-\-exclude\-dir =\fIGLOB\fR
+(grep mode) Skip directories whose base name matches GLOB.
+.TP
+.BR \-\-exclude\-from =\fIFILE\fR
+(grep mode) Read exclude globs from FILE.
+.TP
+.BR \-\-files
+(ripgrep mode) List files that would be searched; no pattern is required.
+.TP
+.BR \-\-in =\fIFILE\fR
+(ripgrep mode) Read search paths from FILE, one per line.
+.TP
+.BR \-\-in0 =\fIFILE\fR
+(ripgrep mode) Read NUL-separated search paths from FILE.
+.TP
+.BR \-\-sort =\fIKEY\fR
+(ripgrep mode) Sort files in ascending order by \fBpath\fR, \fBmodified\fR,
+\fBaccessed\fR, \fBcreated\fR or \fBnone\fR.
+.TP
+.BR \-\-sortr =\fIKEY\fR
+(ripgrep mode) Sort files in reverse order by KEY.
+.TP
+.BR \-\-sort\-files
+(ripgrep mode) Sort files by path (alias of \fB\-\-sort=path\fR).
+.TP
+.BR \-\-max\-bytes =\fINUM\fR
+(ripgrep mode) Limit the number of bytes searched in each file.
+.TP
+.BR \-\-pre =\fICOMMAND\fR
+(ripgrep mode) Run COMMAND as a preprocessing filter for searched files.
+.TP
+.BR \-\-pre\-glob =\fIGLOB\fR
+(ripgrep mode) Restrict \fB\-\-pre\fR to files matching GLOB.
+.TP
+.BR \-\-no\-pre
+(ripgrep mode) Disable a previously configured preprocessor.
+.TP
+.BR \-z ", " \-\-search\-zip
+(ripgrep mode) Search compressed files: gzip/xz are built in, bzip2/zstd use
+external tools, and LZ4/Brotli are loaded when available.
+.TP
+.BR \-E ", " \-\-encoding =\fIENC\fR
+(ripgrep mode) Transcode input with iconv; \fBauto\fR detects UTF-8/16/32 BOMs
+and \fBnone\fR disables transcoding.
+.TP
+.BR \-\-mmap ", " \-\-no\-mmap
+(ripgrep mode) Enable or disable the chunked mmap read path.  Streaming
+64KiB reads are the default.
+.SH OUTPUT AND MATCHING
+.TP
+.BR \-n ", " \-\-line\-number
+Show line numbers.  In ripgrep mode line numbers are enabled by default on a
+terminal and disabled when output is piped.
+.TP
+.BR \-\-no\-line\-number
+Disable line-number output.
+.TP
+.BR \-\-column
+Show match column numbers (implies line numbers).
+.TP
+.BR \-b ", " \-\-byte\-offset
+Show byte offsets.
+.TP
+.BR \-o ", " \-\-only\-matching
+Print only the matched portions of selected lines.
+.TP
+.BR \-c ", " \-\-count
+Print per-file selected-line counts.
+.TP
+.BR \-\-count\-matches
+Count individual matches instead of selected lines.
+.TP
+.BR \-l ", " \-\-files\-with\-matches
+List files containing at least one match.
+.TP
+.BR \-L
+In grep mode: list files without matches.  In ripgrep mode: follow symlinks.
+.TP
+.BR \-\-files\-without\-match
+List files with no selected lines.
+.TP
+.BR \-q ", " \-\-quiet ", " \-\-silent
+Suppress normal output and stop at the first match.
+.TP
+.BR \-s ", " \-\-no\-messages
+(grep mode) Suppress error messages about unreadable or missing files.
+.TP
+.BR \-m ", " \-\-max\-count =\fINUM\fR
+Stop after NUM selected lines per file; 0 selects no lines.
+.TP
+.BR \-A ", " \-\-after\-context =\fINUM\fR
+Print NUM lines of trailing context after matches.
+.TP
+.BR \-B ", " \-\-before\-context =\fINUM\fR
+Print NUM lines of leading context before matches.
+.TP
+.BR \-C ", " \-\-context =\fINUM\fR
+Print NUM lines of context before and after matches.
+.TP
+.BR \-H ", " \-\-with\-filename
+Always print file names.
+.TP
+.BR \-h ", " \-\-no\-filename
+In grep mode: suppress file names.  In ripgrep mode: show help.
+.TP
+.BR \-0 ", " \-\-null
+Terminate file-name output with NUL instead of newline.
+.TP
+.BR \-Z
+(grep mode) NUL-terminate file names (grep spelling of \fB\-\-null\fR).
+.TP
+.BR \-a ", " \-\-text
+Search binary files as if they were text.
+.TP
+.BR \-\-binary
+(ripgrep mode) Search binary files and report binary matches with file prefixes.
+.TP
+.BR \-\-binary\-files =\fITYPE\fR
+(grep mode) How to treat binary files: \fBbinary\fR, \fBtext\fR or
+\fBwithout-match\fR.
+.TP
+.BR \-\-color =\fInever|auto|always\fR ", " \-\-colour =\fInever|auto|always\fR
+Colorize output (grep mode defaults to never; ripgrep mode defaults to auto).
+.TP
+.BR \-\-colors =\fISPEC\fR
+(ripgrep mode) Configure path/line/column/match/highlight colors using
+\fBfg\fR, \fBbg\fR, \fBstyle\fR and \fBnone\fR attributes.
+.TP
+.BR \-p ", " \-\-pretty
+(ripgrep mode) Enable color, headings and line numbers when appropriate.
+.TP
+.BR \-\-heading ", " \-\-no\-heading
+Show or suppress a file-path heading before each file's matches.
+.TP
+.BR \-\-include\-zero
+Include zero counts when printing \fB\-c\fR or \fB\-\-count\-matches\fR.
+.TP
+.BR \-\-passthru
+Print all lines, highlighting matches when color is enabled.
+.TP
+.BR \-M ", " \-\-max\-columns =\fINUM\fR
+Omit matching lines wider than NUM columns; line terminators count as part of
+the width.
+.TP
+.BR \-\-max\-columns\-preview
+Print a truncated prefix with a remaining-column count instead of omitting
+overlong lines.
+.TP
+.BR \-\-crlf ", " \-\-no\-crlf
+Enable or disable CRLF line-terminator handling for matching and output.
+.TP
+.BR \-\-context\-separator =\fISTR\fR
+Separator printed between non-contiguous context groups.
+.TP
+.BR \-\-no\-context\-separator
+Suppress context group separators.
+.TP
+.BR \-\-field\-context\-separator =\fISEP\fR
+Separator between file/line fields and context line text.
+.TP
+.BR \-\-field\-match\-separator =\fISEP\fR
+Separator between file/line fields and matching line text.
+.TP
+.BR \-\-path\-separator =\fICHAR\fR
+Replace path separators in printed file names with CHAR.
+.TP
+.BR \-\-group\-separator =\fISEP\fR
+(grep mode) Separator between context groups (alias for context separator).
+.TP
+.BR \-\-no\-group\-separator
+(grep mode) Suppress context group separators.
+.TP
+.BR \-T ", " \-\-initial\-tab
+(grep mode) Tab-align line/byte fields and insert a tab after prefixes.
+.TP
+.BR \-\-label =\fILABEL\fR
+(grep mode) Use LABEL as the file name when searching standard input.
+.TP
+.BR \-\-trim
+(ripgrep mode) Trim leading whitespace from printed lines.
+.TP
+.BR \-\-vimgrep
+(ripgrep mode) Print every match in vimgrep-compatible format.
+.TP
+.BR \-\-replace =\fIREPLACEMENT\fR
+(ripgrep mode; also \fB\-r\fR) Replace matches in printed output; supports
+\fB$1\fR, \fB${name}\fR, \fB$$\fR, \fB\-o\fR and \fB\-\-passthru\fR.
+.TP
+.BR \-\-json
+(ripgrep mode) Emit ripgrep-style JSON Lines begin/match/context/end/summary
+records.
+.TP
+.BR \-\-stats ", " \-\-debug ", " \-\-trace
+Print search statistics, debug information or execution tracing to standard
+error.
+.TP
+.BR \-\-hyperlink\-format =\fIFORMAT\fR
+(ripgrep mode) Emit OSC-8 hyperlinks around printed paths when color is active.
+.TP
+.BR \-\-hostname\-bin =\fICMD\fR
+(ripgrep mode) Command used to obtain the hostname for hyperlink format
+expansion; failures fall back to a default hostname.
+.SH LINE, BUFFERING AND ENCODING OPTIONS
+.TP
+.BR \-\-null\-data
+Use NUL as the line terminator; valid in both modes.
+.TP
+.BR \-U ", " \-\-multiline
+(ripgrep mode) Enable matches spanning multiple lines.
+.TP
+.BR \-\-multiline\-dotall
+(ripgrep mode) Make \fB.\fR match newline characters in multiline mode.
+.TP
+.BR \-\-no\-multiline
+(ripgrep mode) Disable multiline matching.
+.TP
+.BR \-\-block\-buffered ", " \-\-line\-buffered
+Select block-buffered or line-buffered output behavior.  Line buffering flushes
+each output record immediately.
+.TP
+.BR \-\-stop\-on\-nonmatch
+(ripgrep mode) Stop reading a file after a non-matching line that follows a
+matching line.
+.TP
+.BR \-\-no\-config
+(ripgrep mode) Ignore \fBRIPGREP_CONFIG_PATH\fR for this invocation.
+.TP
+.BR \-\-generate =\fIKIND\fR
+(ripgrep mode) Write generated documentation or shell completion text to
+standard output.  KIND is \fBman\fR, \fBcomplete\-bash\fR,
+\fBcomplete\-zsh\fR or \fBcomplete\-fish\fR; the output matches the installed
+files.
+.SH REGULAR EXPRESSIONS
+Grep mode implements POSIX BRE/ERE with GNU extensions, leftmost-longest match
+spans, backreferences and locale/UTF-8 semantics using the built-in engine plus
+glibc GNU regex for locale bracket expressions.  Ripgrep mode implements the
+Rust-regex syntax front end with Unicode properties/case folding and leftmost-
+first matching.  PCRE2 is retained for explicit \fB\-\-pcre2\fR/\fB\-P\fR and
+PCRE-only features or fallbacks.  See TODO.md for the remaining engine
+architecture work.
+.SH ENVIRONMENT
+.TP
+.B MTGREP_SIMD=0|scalar
+Force scalar fallback instead of runtime AVX2 dispatch.
+.TP
+.B MTGREP_NO_MMAP=1
+Disable the mmap fast path and use streaming read() calls (the default).
+.TP
+.B MTGREP_CHUNK_SIZE=N
+Read/mmap chunk size in bytes (default 65536; range 4096..8388608).
+.TP
+.B MTGREP_STATS=1
+Write search statistics to standard error.
+.TP
+.B MTGREP_MAX_CAPTURE_BYTES=N
+Maximum capture buffered for multiline/encoding and in-memory input (default
+256MiB).
+.TP
+.B MTGREP_MAX_DECOMPRESS_BYTES=N
+Maximum total decompressed bytes for \fB\-\-search\-zip\fR (default 256MiB).
+.TP
+.B MTGREP_NO_URING=1
+Reserved; io_uring is currently not implemented.
+.TP
+.B RIPGREP_CONFIG_PATH=FILE
+(ripgrep mode) Read default options from FILE unless \fB\-\-no\-config\fR is
+given.
+.SH EXIT STATUS
+0 if a match was found, 1 if no match was found, and 2 on usage, regular
+expression, root or I/O errors.  Signals terminate with 128+signal after
+cleanup.  EPIPE is handled without hanging or crashing.
+.SH FILES
+.TP
+.I /usr/share/man/man1/mtgrep.1
+Manual page (location depends on installation prefix).
+.TP
+.I /usr/share/bash-completion/completions/mtgrep
+Bash completion.
+.TP
+.I /usr/share/zsh/site-functions/_mtgrep
+Zsh completion (location depends on installation prefix).
+.TP
+.I /usr/share/fish/vendor_completions.d/mtgrep.fish
+Fish completion (location depends on installation prefix).
+.TP
+.I /usr/share/doc/mtgrep
+Installed documentation and benchmark baselines (or
+prefix/share/doc/mtgrep for a custom installation prefix).
+.SH SEE ALSO
+.BR grep (1),
+.BR rg (1)
+.SH LICENSE
+GNU AGPL-3.0.  Portions adapted from fnd v0.5.0 (AGPL-3.0); see NOTICE.

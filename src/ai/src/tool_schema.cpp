@@ -1,0 +1,985 @@
+#include "pi/ai/tool_schema.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace pi::ai {
+
+namespace {
+
+struct ValidationError {
+  std::vector<std::string> path;
+  std::string message;
+};
+
+std::string formatPath(const std::vector<std::string>& path) {
+  if (path.empty()) return "root";
+  std::string out;
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (i > 0) out.push_back('.');
+    out += path[i];
+  }
+  return out;
+}
+
+std::vector<std::string> joinPath(const std::vector<std::string>& base, const std::string& segment) {
+  std::vector<std::string> out = base;
+  out.push_back(segment);
+  return out;
+}
+
+std::string jsonTypeName(const Json& value) {
+  switch (value.type()) {
+    case Json::Type::Null: return "null";
+    case Json::Type::Bool: return "boolean";
+    case Json::Type::Int: return "integer";
+    case Json::Type::Double: return "number";
+    case Json::Type::String: return "string";
+    case Json::Type::Array: return "array";
+    case Json::Type::Object: return "object";
+  }
+  return "unknown";
+}
+
+bool jsonEquals(const Json& a, const Json& b) {
+  if (a.isNumber() && b.isNumber()) return a.asDouble() == b.asDouble();
+  if (a.type() != b.type()) return false;
+  switch (a.type()) {
+    case Json::Type::Null: return true;
+    case Json::Type::Bool: return a.asBool() == b.asBool();
+    case Json::Type::String: return a.asString() == b.asString();
+    case Json::Type::Array: {
+      const auto& av = a.asArray();
+      const auto& bv = b.asArray();
+      if (av.size() != bv.size()) return false;
+      for (size_t i = 0; i < av.size(); ++i) {
+        if (!jsonEquals(av[i], bv[i])) return false;
+      }
+      return true;
+    }
+    case Json::Type::Object: {
+      const auto& ao = a.asObject();
+      const auto& bo = b.asObject();
+      if (ao.size() != bo.size()) return false;
+      for (const auto& kv : ao) {
+        const Json* other = b.find(kv.first);
+        if (!other || !jsonEquals(kv.second, *other)) return false;
+      }
+      return true;
+    }
+    default: break;
+  }
+  return a.asDouble() == b.asDouble();
+}
+
+size_t utf8Length(const std::string& value) {
+  size_t count = 0;
+  for (unsigned char c : value) {
+    if ((c & 0xC0) != 0x80) ++count;
+  }
+  return count;
+}
+
+bool schemaAllowsNull(const Json& schema) {
+  if (!schema.isObject()) return true;
+  if (schema.boolOr("nullable", false)) return true;
+  if (const Json* type = schema.find("type")) {
+    if (type->isString() && type->asString() == "null") return true;
+    if (type->isArray()) {
+      for (const auto& item : type->asArray()) {
+        if (item.isString() && item.asString() == "null") return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::string unescapePointer(const std::string& segment) {
+  std::string out;
+  for (size_t i = 0; i < segment.size(); ++i) {
+    if (segment[i] == '~' && i + 1 < segment.size()) {
+      if (segment[i + 1] == '1') {
+        out.push_back('/');
+        ++i;
+        continue;
+      }
+      if (segment[i + 1] == '0') {
+        out.push_back('~');
+        ++i;
+        continue;
+      }
+    }
+    out.push_back(segment[i]);
+  }
+  return out;
+}
+
+const Json* resolveLocalRef(const Json& root, const std::string& ref) {
+  if (ref.size() < 2 || ref.rfind("#/", 0) != 0) return nullptr;
+  const Json* current = &root;
+  size_t start = 2;
+  while (start <= ref.size()) {
+    const size_t slash = ref.find('/', start);
+    std::string raw = slash == std::string::npos ? ref.substr(start)
+                                                 : ref.substr(start, slash - start);
+    std::string segment = unescapePointer(raw);
+    if (!current->isObject()) return nullptr;
+    current = current->find(segment);
+    if (!current) return nullptr;
+    if (slash == std::string::npos) break;
+    start = slash + 1;
+  }
+  return current;
+}
+
+bool parseNumberString(const std::string& raw, double* out) {
+  std::string trimmed = raw;
+  const size_t begin = trimmed.find_first_not_of(" \t\r\n");
+  if (begin == std::string::npos) return false;
+  const size_t end = trimmed.find_last_not_of(" \t\r\n");
+  trimmed = trimmed.substr(begin, end - begin + 1);
+  if (trimmed.empty()) return false;
+  char* parseEnd = nullptr;
+  const double value = std::strtod(trimmed.c_str(), &parseEnd);
+  if (parseEnd == trimmed.c_str() || *parseEnd != '\0' || !std::isfinite(value)) return false;
+  *out = value;
+  return true;
+}
+
+bool coerceToType(const std::string& type, const Json& value, Json* out) {
+  if (type == "string") {
+    if (value.isNumber()) {
+      if (value.isInt()) {
+        *out = Json(static_cast<int64_t>(value.asInt()));
+      } else {
+        std::ostringstream stream;
+        stream << value.asDouble();
+        *out = Json(stream.str());
+      }
+      if (value.isDouble() && value.asDouble() == static_cast<int64_t>(value.asDouble())) {
+        *out = Json(std::to_string(static_cast<int64_t>(value.asDouble())));
+      }
+      return true;
+    }
+    if (value.isBool()) {
+      *out = Json(value.asBool() ? "true" : "false");
+      return true;
+    }
+    return false;
+  }
+  if (type == "number" || type == "integer") {
+    if (value.isString()) {
+      double parsed = 0;
+      if (!parseNumberString(value.asString(), &parsed)) return false;
+      if (type == "integer" && parsed != std::floor(parsed)) return false;
+      if (parsed == std::floor(parsed) && std::abs(parsed) < 9.0e15) {
+        *out = Json(static_cast<int64_t>(parsed));
+      } else {
+        *out = Json(parsed);
+      }
+      return true;
+    }
+    if (type == "integer" && value.isDouble()) {
+      const double d = value.asDouble();
+      if (d != std::floor(d) || std::abs(d) > 9.0e15) return false;
+      *out = Json(static_cast<int64_t>(d));
+      return true;
+    }
+    return false;
+  }
+  if (type == "boolean") {
+    if (value.isString()) {
+      std::string lower = value.asString();
+      std::transform(lower.begin(), lower.end(), lower.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (lower == "true") {
+        *out = Json(true);
+        return true;
+      }
+      if (lower == "false") {
+        *out = Json(false);
+        return true;
+      }
+      return false;
+    }
+    if (value.isNumber()) {
+      if (value.asDouble() == 0) {
+        *out = Json(false);
+        return true;
+      }
+      if (value.asDouble() == 1) {
+        *out = Json(true);
+        return true;
+      }
+    }
+    return false;
+  }
+  if (type == "array") {
+    Json wrapped = Json::array();
+    wrapped.push(value);
+    *out = std::move(wrapped);
+    return true;
+  }
+  if (type == "object") {
+    if (value.isString()) {
+      std::string parseError;
+      Json parsed = Json::parse(value.asString(), &parseError);
+      if (parseError.empty() && parsed.isObject()) {
+        *out = std::move(parsed);
+        return true;
+      }
+    }
+    return false;
+  }
+  if (type == "null") {
+    if (value.isNull()) {
+      *out = value;
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool validateStringFormat(const std::string& format, const std::string& value) {
+  auto fullMatch = [&](const std::string& pattern) {
+    try {
+      return std::regex_match(value, std::regex(pattern, std::regex::ECMAScript));
+    } catch (const std::regex_error&) {
+      return true;
+    }
+  };
+  if (format == "date-time") {
+    return fullMatch(
+        R"(^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$)");
+  }
+  if (format == "date") return fullMatch(R"(^\d{4}-\d{2}-\d{2}$)");
+  if (format == "time") {
+    return fullMatch(R"(^\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})?$)");
+  }
+  if (format == "email") return fullMatch(R"(^[^@\s]+@[^@\s]+\.[^@\s]+$)");
+  if (format == "uri" || format == "url") {
+    return fullMatch(R"(^[A-Za-z][A-Za-z0-9+.-]*:[^\s]*$)");
+  }
+  if (format == "uuid") {
+    return fullMatch(
+        R"(^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$)");
+  }
+  if (format == "ipv4") {
+    return fullMatch(
+        R"(^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$)");
+  }
+  if (format == "hostname") {
+    return fullMatch(R"(^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$)");
+  }
+  // Unknown formats are ignored, matching permissive JSON Schema validators.
+  return true;
+}
+
+bool validateInternal(const Json& schema, const Json& value, const Json& root, Json* out,
+                      std::vector<ValidationError>* errors, size_t depth) {
+  if (depth > 64) {
+    errors->push_back({{}, "Schema nesting too deep"});
+    return false;
+  }
+  if (schema.isBool()) {
+    if (schema.asBool()) {
+      if (out) *out = value;
+      return true;
+    }
+    errors->push_back({{}, "Value is not allowed"});
+    return false;
+  }
+  if (!schema.isObject()) {
+    if (out) *out = value;
+    return true;
+  }
+
+  if (const Json* ref = schema.find("$ref"); ref && ref->isString()) {
+    const Json* target = resolveLocalRef(root, ref->asString());
+    if (!target) {
+      errors->push_back({{}, "Unresolved reference " + ref->asString()});
+      return false;
+    }
+    const size_t before = errors->size();
+    Json resolved;
+    bool ok = validateInternal(*target, value, root, &resolved, errors, depth + 1);
+    if (!ok) return false;
+    // Validate any sibling keywords besides $ref against the resolved value.
+    if (schema.asObject().size() > 1) {
+      Json stripped = Json::object();
+      for (const auto& kv : schema.asObject()) {
+        if (kv.first != "$ref") stripped.set(kv.first, kv.second);
+      }
+      Json siblingOut;
+      if (!validateInternal(stripped, resolved, root, &siblingOut, errors, depth + 1)) {
+        return false;
+      }
+      resolved = std::move(siblingOut);
+    }
+    if (out) *out = std::move(resolved);
+    return errors->size() == before;
+  }
+
+  const size_t initialErrorCount = errors->size();
+  Json current = value;
+
+  // Combinators first.
+  if (const Json* allOf = schema.find("allOf"); allOf && allOf->isArray()) {
+    for (const auto& branch : allOf->asArray()) {
+      Json next;
+      if (!validateInternal(branch, current, root, &next, errors, depth + 1)) return false;
+      current = std::move(next);
+    }
+  }
+  if (const Json* anyOf = schema.find("anyOf"); anyOf && anyOf->isArray()) {
+    bool matched = false;
+    Json firstMatch;
+    std::vector<ValidationError> lastBranchErrors;
+    for (const auto& branch : anyOf->asArray()) {
+      std::vector<ValidationError> branchErrors;
+      Json candidate;
+      if (validateInternal(branch, current, root, &candidate, &branchErrors, depth + 1)) {
+        if (!matched) firstMatch = std::move(candidate);
+        matched = true;
+        break;
+      }
+      lastBranchErrors = std::move(branchErrors);
+    }
+    if (!matched) {
+      if (!lastBranchErrors.empty()) {
+        errors->insert(errors->end(), lastBranchErrors.begin(), lastBranchErrors.end());
+      } else {
+        errors->push_back({{}, "Value does not match any allowed schema"});
+      }
+      return false;
+    }
+    current = std::move(firstMatch);
+  }
+  if (const Json* oneOf = schema.find("oneOf"); oneOf && oneOf->isArray()) {
+    int matches = 0;
+    Json matchValue;
+    for (const auto& branch : oneOf->asArray()) {
+      std::vector<ValidationError> branchErrors;
+      Json candidate;
+      if (validateInternal(branch, current, root, &candidate, &branchErrors, depth + 1)) {
+        ++matches;
+        if (matches == 1) matchValue = std::move(candidate);
+      }
+    }
+    if (matches != 1) {
+      errors->push_back({{}, matches == 0 ? "Value does not match any allowed schema"
+                                          : "Value matches more than one schema"});
+      return false;
+    }
+    current = std::move(matchValue);
+  }
+
+  if (const Json* notSchema = schema.find("not")) {
+    std::vector<ValidationError> scratch;
+    Json ignored;
+    if (validateInternal(*notSchema, current, root, &ignored, &scratch, depth + 1)) {
+      errors->push_back({{}, "Value must not match disallowed schema"});
+      return false;
+    }
+  }
+
+  if (const Json* ifSchema = schema.find("if")) {
+    std::vector<ValidationError> scratch;
+    Json ignored;
+    const bool condition =
+        validateInternal(*ifSchema, current, root, &ignored, &scratch, depth + 1);
+    const Json* branch = condition ? schema.find("then") : schema.find("else");
+    if (branch) {
+      Json branchOut;
+      if (!validateInternal(*branch, current, root, &branchOut, errors, depth + 1)) {
+        return false;
+      }
+      current = std::move(branchOut);
+    }
+  }
+
+  // Type handling and coercion.
+  std::vector<std::string> allowedTypes;
+  bool hasType = false;
+  bool allowNull = schema.boolOr("nullable", false);
+  if (const Json* type = schema.find("type")) {
+    hasType = true;
+    if (type->isString()) {
+      allowedTypes.push_back(type->asString());
+    } else if (type->isArray()) {
+      for (const auto& item : type->asArray()) {
+        if (item.isString()) allowedTypes.push_back(item.asString());
+      }
+    }
+  }
+  if (allowNull && std::find(allowedTypes.begin(), allowedTypes.end(), "null") == allowedTypes.end()) {
+    allowedTypes.push_back("null");
+  }
+
+  auto matchesType = [&](const Json& candidate, const std::string& type) -> bool {
+    if (type == "null") return candidate.isNull();
+    if (type == "boolean") return candidate.isBool();
+    if (type == "string") return candidate.isString();
+    if (type == "number") return candidate.isNumber();
+    if (type == "integer") {
+      if (candidate.isInt()) return true;
+      if (candidate.isDouble()) {
+        const double d = candidate.asDouble();
+        return d == std::floor(d);
+      }
+      return false;
+    }
+    if (type == "array") return candidate.isArray();
+    if (type == "object") return candidate.isObject();
+    return true;
+  };
+
+  if (current.isNull()) {
+    const bool nullAllowed = !hasType ? true : (std::find(allowedTypes.begin(), allowedTypes.end(), "null") != allowedTypes.end());
+    if (!nullAllowed) {
+      std::string expected;
+      for (size_t i = 0; i < allowedTypes.size(); ++i) {
+        if (i > 0) expected += " or ";
+        expected += allowedTypes[i];
+      }
+      errors->push_back({{}, "Expected " + expected + ", received null"});
+      return false;
+    }
+    if (hasType) {
+      // Check remaining constraints (enum/const) even for null.
+    }
+  } else if (hasType) {
+    bool typeOk = false;
+    for (const auto& type : allowedTypes) {
+      if (matchesType(current, type)) {
+        typeOk = true;
+        break;
+      }
+    }
+    if (!typeOk) {
+      Json coerced;
+      bool coercedOk = false;
+      for (const auto& type : allowedTypes) {
+        std::vector<ValidationError> scratch;
+        if (coerceToType(type, current, &coerced)) {
+          // Re-run child validation in case wrapped array/object still needs checking.
+          coercedOk = true;
+          break;
+        }
+      }
+      if (coercedOk) {
+        current = std::move(coerced);
+        typeOk = false;
+        for (const auto& type : allowedTypes) {
+          if (matchesType(current, type)) {
+            typeOk = true;
+            break;
+          }
+        }
+      }
+      if (!typeOk) {
+        std::string expected;
+        for (size_t i = 0; i < allowedTypes.size(); ++i) {
+          if (i > 0) expected += " or ";
+          expected += allowedTypes[i];
+        }
+        errors->push_back({{}, "Expected " + expected + ", received " + jsonTypeName(current)});
+        return false;
+      }
+    }
+    // Coerce integer double to int representation.
+    if (current.isDouble()) {
+      const bool integerAllowed = std::find(allowedTypes.begin(), allowedTypes.end(), "integer") != allowedTypes.end();
+      const bool numberAllowed = std::find(allowedTypes.begin(), allowedTypes.end(), "number") != allowedTypes.end();
+      const double d = current.asDouble();
+      if (integerAllowed && !numberAllowed && d == std::floor(d) && std::abs(d) < 9.0e15) {
+        current = Json(static_cast<int64_t>(d));
+      }
+    }
+  }
+
+  if (const Json* constValue = schema.find("const")) {
+    if (!jsonEquals(current, *constValue)) {
+      errors->push_back({{}, "Value must equal " + constValue->dump()});
+      return false;
+    }
+  }
+  if (const Json* enumValue = schema.find("enum"); enumValue && enumValue->isArray()) {
+    bool found = false;
+    for (const auto& candidate : enumValue->asArray()) {
+      if (jsonEquals(current, candidate)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      errors->push_back({{}, "Value must be one of " + enumValue->dump()});
+      return false;
+    }
+  }
+
+  if (current.isString()) {
+    const std::string& stringValue = current.asString();
+    const size_t length = utf8Length(stringValue);
+    if (const Json* minLength = schema.find("minLength"); minLength && minLength->isNumber()) {
+      if (length < static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(minLength->asDouble())))) {
+        errors->push_back({{}, "String must be at least " + std::to_string(static_cast<int64_t>(minLength->asDouble())) + " characters"});
+        return false;
+      }
+    }
+    if (const Json* maxLength = schema.find("maxLength"); maxLength && maxLength->isNumber()) {
+      if (length > static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(maxLength->asDouble())))) {
+        errors->push_back({{}, "String must be at most " + std::to_string(static_cast<int64_t>(maxLength->asDouble())) + " characters"});
+        return false;
+      }
+    }
+    if (const Json* pattern = schema.find("pattern"); pattern && pattern->isString()) {
+      try {
+        std::regex regex(pattern->asString(), std::regex::ECMAScript);
+        if (!std::regex_search(stringValue, regex)) {
+          errors->push_back({{}, "String must match pattern " + pattern->asString()});
+          return false;
+        }
+      } catch (const std::regex_error&) {
+        // Invalid schema pattern: ignore, like permissive validators.
+      }
+    }
+    if (const Json* format = schema.find("format"); format && format->isString()) {
+      if (!validateStringFormat(format->asString(), stringValue)) {
+        errors->push_back({{}, "String must match format \"" + format->asString() + "\""});
+        return false;
+      }
+    }
+  } else if (current.isNumber()) {
+    const double number = current.asDouble();
+    if (const Json* minimum = schema.find("minimum"); minimum && minimum->isNumber()) {
+      const double limit = minimum->asDouble();
+      const bool exclusive = [&]() {
+        const Json* ex = schema.find("exclusiveMinimum");
+        return ex && ex->isBool() && ex->asBool();
+      }();
+      if (exclusive ? !(number > limit) : !(number >= limit)) {
+        errors->push_back({{}, "Number must be " + std::string(exclusive ? "greater than " : "at least ") + minimum->dump()});
+        return false;
+      }
+    }
+    if (const Json* exclusiveMin = schema.find("exclusiveMinimum");
+        exclusiveMin && exclusiveMin->isNumber()) {
+      if (!(number > exclusiveMin->asDouble())) {
+        errors->push_back({{}, "Number must be greater than " + exclusiveMin->dump()});
+        return false;
+      }
+    }
+    if (const Json* maximum = schema.find("maximum"); maximum && maximum->isNumber()) {
+      const double limit = maximum->asDouble();
+      const bool exclusive = [&]() {
+        const Json* ex = schema.find("exclusiveMaximum");
+        return ex && ex->isBool() && ex->asBool();
+      }();
+      if (exclusive ? !(number < limit) : !(number <= limit)) {
+        errors->push_back({{}, "Number must be " + std::string(exclusive ? "less than " : "at most ") + maximum->dump()});
+        return false;
+      }
+    }
+    if (const Json* exclusiveMax = schema.find("exclusiveMaximum");
+        exclusiveMax && exclusiveMax->isNumber()) {
+      if (!(number < exclusiveMax->asDouble())) {
+        errors->push_back({{}, "Number must be less than " + exclusiveMax->dump()});
+        return false;
+      }
+    }
+  } else if (current.isArray()) {
+    const auto& array = current.asArray();
+    if (const Json* minItems = schema.find("minItems"); minItems && minItems->isNumber()) {
+      if (array.size() < static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(minItems->asDouble())))) {
+        errors->push_back({{}, "Array must have at least " + std::to_string(static_cast<int64_t>(minItems->asDouble())) + " items"});
+        return false;
+      }
+    }
+    if (const Json* maxItems = schema.find("maxItems"); maxItems && maxItems->isNumber()) {
+      if (array.size() > static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(maxItems->asDouble())))) {
+        errors->push_back({{}, "Array must have at most " + std::to_string(static_cast<int64_t>(maxItems->asDouble())) + " items"});
+        return false;
+      }
+    }
+    if (schema.boolOr("uniqueItems", false)) {
+      for (size_t i = 0; i < array.size(); ++i) {
+        for (size_t j = i + 1; j < array.size(); ++j) {
+          if (jsonEquals(array[i], array[j])) {
+            errors->push_back({{}, "Array items must be unique"});
+            return false;
+          }
+        }
+      }
+    }
+    if (const Json* items = schema.find("items")) {
+      Json outArray = Json::array();
+      for (size_t index = 0; index < array.size(); ++index) {
+        if (items->isArray()) {
+          // Tuple validation.
+          Json itemOut = array[index];
+          if (index < items->asArray().size()) {
+            if (!validateInternal(items->asArray()[index], array[index], root, &itemOut, errors,
+                                  depth + 1)) {
+              return false;
+            }
+          } else if (const Json* additional = schema.find("additionalItems")) {
+            if (!validateInternal(*additional, array[index], root, &itemOut, errors, depth + 1)) {
+              return false;
+            }
+          }
+          outArray.push(std::move(itemOut));
+        } else {
+          auto beforeErrors = errors->size();
+          Json itemOut;
+          if (!validateInternal(*items, array[index], root, &itemOut, errors, depth + 1)) {
+            // Prefix child path with array index if the error came from this item.
+            if (errors->size() > beforeErrors) {
+              for (size_t k = beforeErrors; k < errors->size(); ++k) {
+                auto path = joinPath({}, std::to_string(index));
+                path.insert(path.end(), (*errors)[k].path.begin(), (*errors)[k].path.end());
+                (*errors)[k].path = std::move(path);
+              }
+            }
+            return false;
+          }
+          outArray.push(std::move(itemOut));
+        }
+      }
+      current = std::move(outArray);
+    }
+    if (const Json* contains = schema.find("contains")) {
+      int64_t matches = 0;
+      for (const auto& item : current.asArray()) {
+        std::vector<ValidationError> scratch;
+        Json ignored;
+        if (validateInternal(*contains, item, root, &ignored, &scratch, depth + 1)) ++matches;
+      }
+      int64_t minContains = 1;
+      if (const Json* minValue = schema.find("minContains");
+          minValue && minValue->isNumber()) {
+        minContains = std::max<int64_t>(0, static_cast<int64_t>(minValue->asDouble()));
+      }
+      int64_t maxContains = -1;
+      if (const Json* maxValue = schema.find("maxContains");
+          maxValue && maxValue->isNumber()) {
+        maxContains = std::max<int64_t>(0, static_cast<int64_t>(maxValue->asDouble()));
+      }
+      if (matches < minContains) {
+        errors->push_back({{}, "Array must contain at least " + std::to_string(minContains) +
+                                   (minContains == 1 ? " matching item" : " matching items")});
+        return false;
+      }
+      if (maxContains >= 0 && matches > maxContains) {
+        errors->push_back({{}, "Array must contain at most " + std::to_string(maxContains) +
+                                   (maxContains == 1 ? " matching item" : " matching items")});
+        return false;
+      }
+    }
+  } else if (current.isObject()) {
+    const auto& object = current.asObject();
+    if (const Json* minProps = schema.find("minProperties"); minProps && minProps->isNumber()) {
+      if (object.size() < static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(minProps->asDouble())))) {
+        errors->push_back({{}, "Object must have at least " + std::to_string(static_cast<int64_t>(minProps->asDouble())) + " properties"});
+        return false;
+      }
+    }
+    if (const Json* maxProps = schema.find("maxProperties"); maxProps && maxProps->isNumber()) {
+      if (object.size() > static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(maxProps->asDouble())))) {
+        errors->push_back({{}, "Object must have at most " + std::to_string(static_cast<int64_t>(maxProps->asDouble())) + " properties"});
+        return false;
+      }
+    }
+    const Json* properties = schema.find("properties");
+    if (!properties || !properties->isObject()) properties = nullptr;
+    // Apply property defaults (annotation-as-coercion, matching pi-schema coercion mode).
+    if (properties) {
+      Json withDefaults = current;
+      bool changed = false;
+      for (const auto& prop : properties->asObject()) {
+        if (withDefaults.find(prop.first)) continue;
+        if (!prop.second.isObject()) continue;
+        const Json* defaultValue = prop.second.find("default");
+        if (!defaultValue) continue;
+        Json coerced;
+        std::vector<ValidationError> scratch;
+        if (validateInternal(prop.second, *defaultValue, root, &coerced, &scratch, depth + 2)) {
+          withDefaults.set(prop.first, std::move(coerced));
+        } else {
+          withDefaults.set(prop.first, *defaultValue);
+        }
+        changed = true;
+      }
+      if (changed) {
+        current = std::move(withDefaults);
+        const auto& updatedObject = current.asObject();
+        (void)updatedObject;
+        // Re-enter validation with the defaults materialized so all downstream checks see them.
+        return validateInternal(schema, current, root, out, errors, depth + 1) &&
+               errors->size() == initialErrorCount;
+      }
+    }
+    std::vector<std::string> required;
+    if (const Json* requiredJson = schema.find("required"); requiredJson && requiredJson->isArray()) {
+      for (const auto& item : requiredJson->asArray()) {
+        if (item.isString()) required.push_back(item.asString());
+      }
+    }
+    const Json* additional = schema.find("additionalProperties");
+    for (const auto& name : required) {
+      const Json* value = current.find(name);
+      if (!value) {
+        errors->push_back({joinPath({}, name), "Missing required property"});
+        return false;
+      }
+    }
+    Json outObject = Json::object();
+    for (const auto& kv : object) {
+      const Json* propSchema = properties ? properties->find(kv.first) : nullptr;
+      const bool isRequired =
+          std::find(required.begin(), required.end(), kv.first) != required.end();
+      if (propSchema) {
+        if (kv.second.isNull() && !isRequired && !schemaAllowsNull(*propSchema)) {
+          // pi-schema coercion treats null on an omitted optional property as omission.
+          continue;
+        }
+        const size_t beforeErrors = errors->size();
+        Json propOut;
+        if (!validateInternal(*propSchema, kv.second, root, &propOut, errors, depth + 1)) {
+          if (errors->size() > beforeErrors) {
+            for (size_t k = beforeErrors; k < errors->size(); ++k) {
+              auto path = joinPath({}, kv.first);
+              path.insert(path.end(), (*errors)[k].path.begin(), (*errors)[k].path.end());
+              (*errors)[k].path = std::move(path);
+            }
+          }
+          return false;
+        }
+        outObject.set(kv.first, std::move(propOut));
+      } else {
+        const Json* patternProperties = schema.find("patternProperties");
+        bool patternMatched = false;
+        if (patternProperties && patternProperties->isObject()) {
+          for (const auto& patternKv : patternProperties->asObject()) {
+            try {
+              if (!std::regex_search(kv.first,
+                                     std::regex(patternKv.first, std::regex::ECMAScript))) {
+                continue;
+              }
+            } catch (const std::regex_error&) {
+              continue;
+            }
+            patternMatched = true;
+            const size_t beforeErrors = errors->size();
+            Json propOut;
+            if (!validateInternal(patternKv.second, kv.second, root, &propOut, errors,
+                                  depth + 1)) {
+              if (errors->size() > beforeErrors) {
+                for (size_t k = beforeErrors; k < errors->size(); ++k) {
+                  auto path = joinPath({}, kv.first);
+                  path.insert(path.end(), (*errors)[k].path.begin(), (*errors)[k].path.end());
+                  (*errors)[k].path = std::move(path);
+                }
+              }
+              return false;
+            }
+            outObject.set(kv.first, std::move(propOut));
+          }
+        }
+        if (patternMatched) continue;
+        if (additional && additional->isBool() && !additional->asBool()) {
+          errors->push_back({joinPath({}, kv.first), "Unexpected property"});
+          return false;
+        }
+        if (additional && additional->isObject()) {
+          const size_t beforeErrors = errors->size();
+          Json propOut;
+          if (!validateInternal(*additional, kv.second, root, &propOut, errors, depth + 1)) {
+            if (errors->size() > beforeErrors) {
+              for (size_t k = beforeErrors; k < errors->size(); ++k) {
+                auto path = joinPath({}, kv.first);
+                path.insert(path.end(), (*errors)[k].path.begin(), (*errors)[k].path.end());
+                (*errors)[k].path = std::move(path);
+              }
+            }
+            return false;
+          }
+          outObject.set(kv.first, std::move(propOut));
+        } else {
+          outObject.set(kv.first, kv.second);
+        }
+      }
+    }
+    // propertyNames, dependentRequired, dependentSchemas and legacy dependencies.
+    if (const Json* propertyNames = schema.find("propertyNames")) {
+      for (const auto& kv : outObject.asObject()) {
+        std::vector<ValidationError> scratch;
+        Json ignored;
+        if (!validateInternal(*propertyNames, Json(kv.first), root, &ignored, &scratch,
+                              depth + 1)) {
+          errors->push_back({joinPath({}, kv.first), "Property name is invalid"});
+          return false;
+        }
+      }
+    }
+    auto validateDependentSchemas = [&](const char* keyword) -> bool {
+      const Json* deps = schema.find(keyword);
+      if (!deps || !deps->isObject()) return true;
+      for (const auto& dep : deps->asObject()) {
+        const Json* value = current.find(dep.first);
+        if (!value || value->isNull()) continue;
+        if (dep.second.isArray()) {
+          for (const auto& requiredName : dep.second.asArray()) {
+            if (!requiredName.isString()) continue;
+            if (!current.find(requiredName.asString())) {
+              errors->push_back({joinPath({}, requiredName.asString()),
+                                 "Missing required property"});
+              return false;
+            }
+          }
+        } else {
+          std::vector<ValidationError> depErrors;
+          Json ignored;
+          if (!validateInternal(dep.second, current, root, &ignored, &depErrors, depth + 1)) {
+            if (!depErrors.empty()) errors->insert(errors->end(), depErrors.begin(), depErrors.end());
+            else errors->push_back({{}, "Dependent schema validation failed"});
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    for (const char* keyword : {"dependentRequired", "dependencies"}) {
+      const Json* deps = schema.find(keyword);
+      if (!deps || !deps->isObject()) continue;
+      for (const auto& dep : deps->asObject()) {
+        if (!dep.second.isArray()) continue;
+        const Json* value = current.find(dep.first);
+        if (!value || value->isNull()) continue;
+        for (const auto& requiredName : dep.second.asArray()) {
+          if (!requiredName.isString()) continue;
+          if (!current.find(requiredName.asString())) {
+            errors->push_back({joinPath({}, requiredName.asString()),
+                               "Missing required property"});
+            return false;
+          }
+        }
+      }
+    }
+    if (!validateDependentSchemas("dependentSchemas")) return false;
+    {
+      const Json* deps = schema.find("dependencies");
+      if (deps && deps->isObject()) {
+        for (const auto& dep : deps->asObject()) {
+          if (dep.second.isArray()) continue;
+          const Json* value = current.find(dep.first);
+          if (!value || value->isNull()) continue;
+          std::vector<ValidationError> depErrors;
+          Json ignored;
+          if (!validateInternal(dep.second, current, root, &ignored, &depErrors, depth + 1)) {
+            if (!depErrors.empty()) errors->insert(errors->end(), depErrors.begin(), depErrors.end());
+            else errors->push_back({{}, "Dependent schema validation failed"});
+            return false;
+          }
+        }
+      }
+    }
+    current = std::move(outObject);
+  }
+
+  if (errors->size() != initialErrorCount) return false;
+  if (out) *out = std::move(current);
+  return true;
+}
+
+std::string prettyJson(const Json& value, int indent = 0) {
+  const std::string pad(static_cast<size_t>(indent), ' ');
+  const std::string childPad(static_cast<size_t>(indent + 2), ' ');
+  switch (value.type()) {
+    case Json::Type::Null: return "null";
+    case Json::Type::Bool: return value.asBool() ? "true" : "false";
+    case Json::Type::Int: return std::to_string(value.asInt());
+    case Json::Type::Double: {
+      std::ostringstream stream;
+      stream << value.asDouble();
+      return stream.str();
+    }
+    case Json::Type::String: return value.dump();
+    case Json::Type::Array: {
+      const auto& array = value.asArray();
+      if (array.empty()) return "[]";
+      std::string out = "[\n";
+      for (size_t i = 0; i < array.size(); ++i) {
+        out += childPad + prettyJson(array[i], indent + 2);
+        if (i + 1 < array.size()) out += ",";
+        out += "\n";
+      }
+      return out + pad + "]";
+    }
+    case Json::Type::Object: {
+      const auto& object = value.asObject();
+      if (object.empty()) return "{}";
+      std::string out = "{\n";
+      for (size_t i = 0; i < object.size(); ++i) {
+        out += childPad + Json(object[i].first).dump() + ": " +
+               prettyJson(object[i].second, indent + 2);
+        if (i + 1 < object.size()) out += ",";
+        out += "\n";
+      }
+      return out + pad + "}";
+    }
+  }
+  return "null";
+}
+
+}  // namespace
+
+bool validateJsonSchema(const Json& schema, const Json& value, Json* validated,
+                        std::string* error) {
+  std::vector<ValidationError> errors;
+  Json result;
+  if (!validateInternal(schema, value, schema, &result, &errors, 0)) {
+    if (error) {
+      if (!errors.empty()) {
+        std::string out;
+        for (size_t i = 0; i < errors.size(); ++i) {
+          if (i > 0) out += "\n";
+          out += formatPath(errors[i].path) + ": " + errors[i].message;
+        }
+        *error = out;
+      } else {
+        *error = "Validation failed";
+      }
+    }
+    return false;
+  }
+  if (validated) *validated = std::move(result);
+  return true;
+}
+
+bool validateToolArguments(const std::string& toolName, const Json& schema, const Json& arguments,
+                           Json* validated, std::string* error) {
+  std::vector<ValidationError> errors;
+  Json result;
+  if (!validateInternal(schema, arguments, schema, &result, &errors, 0)) {
+    if (error) {
+      std::string out = "Validation failed for tool \"" + toolName + "\":\n";
+      for (const auto& entry : errors) {
+        out += "  - " + formatPath(entry.path) + ": " + entry.message + "\n";
+      }
+      out += "\nReceived arguments:\n" + prettyJson(arguments);
+      *error = out;
+    }
+    return false;
+  }
+  if (validated) *validated = std::move(result);
+  return true;
+}
+
+}  // namespace pi::ai
