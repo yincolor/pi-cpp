@@ -3949,7 +3949,7 @@ class RpcServer {
           requestHooks.onHeaders = [&](long status,
                                        const std::vector<std::pair<std::string, std::string>>& headers) {
             Json response = Json::object();
-            response.set("status", status);
+            response.set("status", static_cast<int64_t>(status));
             Json headerObj = Json::object();
             for (const auto& header : headers) {
               std::string name = header.first;

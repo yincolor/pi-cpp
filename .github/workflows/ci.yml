@@ -49,6 +49,17 @@ jobs:
         run: |
           set -o pipefail
           ctest --test-dir build --output-on-failure 2>&1 | tee test.log
+      - name: Surface build errors as annotations
+        if: failure()
+        shell: bash
+        run: |
+          for f in configure.log build.log test.log; do
+            if [ -f "$f" ]; then
+              (grep -n -E 'error:|CMake Error|FAILED|fatal|Error:' "$f" | head -40 || true) | while IFS= read -r line; do
+                echo "::error::$f: ${line//%/%25}"
+              done
+            fi
+          done
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -94,6 +105,17 @@ jobs:
         run: |
           set -o pipefail
           ctest --test-dir build --output-on-failure 2>&1 | tee test.log
+      - name: Surface build errors as annotations
+        if: failure()
+        shell: bash
+        run: |
+          for f in configure.log build.log test.log; do
+            if [ -f "$f" ]; then
+              (grep -n -E 'error:|CMake Error|FAILED|fatal|Error:' "$f" | head -40 || true) | while IFS= read -r line; do
+                echo "::error::$f: ${line//%/%25}"
+              done
+            fi
+          done
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -134,7 +156,8 @@ jobs:
           cmake -S . -B build -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$vcpkg/scripts/buildsystems/vcpkg.cmake" `
             -DCMAKE_BUILD_TYPE=Release `
-            -DPython3_EXECUTABLE="$env:pythonLocation/python.exe"
+            -DPython3_EXECUTABLE="$env:pythonLocation/python.exe" 2>&1 | Tee-Object -FilePath configure.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build
         shell: pwsh
         run: |
@@ -154,6 +177,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pi-cpp --version failed" }
           & $exe --help | Select-Object -First 5
           if ($LASTEXITCODE -ne 0) { throw "pi-cpp --help failed" }
+      - name: Surface build errors as annotations
+        if: failure()
+        shell: pwsh
+        run: |
+          foreach ($f in @('configure.log','build.log','test.log')) {
+            if (Test-Path $f) {
+              Get-Content -Path $f | Select-String -Pattern 'error:', 'CMake Error', 'fatal', 'FAILED' | Select-Object -First 40 | ForEach-Object {
+                $line = $_.Line -replace '%','%25'
+                Write-Output "::error::[$f] $line"
+              }
+            }
+          }
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -235,6 +270,17 @@ jobs:
         run: |
           rpm -qip build/pi-cpp-*.rpm
           rpm -qlp build/pi-cpp-*.rpm
+      - name: Surface build errors as annotations
+        if: failure()
+        shell: bash
+        run: |
+          for f in configure.log build.log test.log; do
+            if [ -f "$f" ]; then
+              (grep -n -E 'error:|CMake Error|FAILED|fatal|Error:' "$f" | head -40 || true) | while IFS= read -r line; do
+                echo "::error::$f: ${line//%/%25}"
+              done
+            fi
+          done
       - name: Upload package artifacts
         if: always()
         uses: actions/upload-artifact@v4
