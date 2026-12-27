@@ -25,8 +25,8 @@ CMake 在 Linux 下会尝试启用 mtgrep/fnd 原生搜索后端；缺少 pcre2/
 `libcurl4-openssl-dev`，macOS 通过 Homebrew `curl`/`pkg-config`）；可选 OpenSSL/PNG/JPEG/WebP
 开发包缺失时对应功能降级（完整 ctest 含图片转换/缩略图用例，需安装这些开发包）。
 
-CI 工作流（Linux/macOS 完整 ctest、Windows MSVC portable ctest、Debian 12 打包发布）与跨平台依赖说明见
-`docs/ci.md`（`.github/workflows/ci.yml`）。
+CI 工作流（Linux 完整 ctest、Debian 12 打包发布、Windows MSVC portable ctest）与跨平台依赖说明见
+`docs/ci.md`（`.github/workflows/ci.yml`）；macOS 构建已按需求移出 CI。
 
 ## 分发包（deb/rpm）
 

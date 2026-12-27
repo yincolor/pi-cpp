@@ -79,7 +79,7 @@
 | CLI 子命令 | ✅ auth/mcp/sessions/stats/doctor/completion/extensions/import/usage/run limits/export | 对齐线上订阅额度、Radius 上传 |
 | Packages | ✅ 复用原版 pi-agent 扩展 package 包：settings `packages`（user/project）解析、npm/git/本地目录 source、`packages install/remove|uninstall/update/list` CLI、config 资源注入、`DefaultPackageManager` 最小语义；旧 `pi-package.json` CLI 保留兼容；真实 npm registry（pi-squeeze/billion-context-pi/pi-caveman 安装、pi-caveman 1.0.11→1.0.12 更新、remove）与 GitHub git 远端（clone/update/load/remove）已隔离验收 | 保持本地自动化回归覆盖；远端安装为手动验收 |
 | 预编译发布/安装器/远程自更新 | 🚫 暂不做预编译发布/通用安装器/公共 SDK 发布物（用户 m01357：只做 CMake 构建，后续仅需 deb/rpm 分发） | 等上传 GitHub 仓库后，用 CI Debian 12 容器构建、打包 deb/rpm、测试并提交 Release |
-| 跨平台 CI | ✅ workflow 已添加（Linux/macOS 全量、Windows MSVC portable） | 远端首次运行观察 + 实机 |
+| 跨平台 CI | ✅ GitHub Actions 双端已通过（Linux 全量 + Debian 12 打包、Windows MSVC portable）；macOS CI 已按需求移除 | Windows 实机人工验收与发行版兼容 |
 | 公共 C++ SDK / ABI | 可嵌入 API 已有；公共文档暂不作为当前目标（用户明确发布只做 CMake/deb/rpm） | 暂缓，按后续需求 |
 
 ## 八、补足优先级（建议顺序）
@@ -89,8 +89,8 @@
 2. **真实验收（按可用账号）**：DeepSeek key 已通过 `real_provider_e2e.py`；其他 provider 暂按用户
    条件只复刻逻辑不实测，待有 key/账号后补真实 OAuth/MCP/`update models`。
 3. **扩展 SDK 余项**：按真实包需求评估 `pi-durable` 持久化/extension storage/packages API。
-4. **跨平台/分发**：GitHub Actions 远端首次运行、Windows/macOS 实机；上传 GitHub 后用 Debian 12
-   CI 容器构建 deb/rpm 并提交 Release。
+4. **跨平台/分发**：GitHub Actions Linux/Windows/Debian 12 已通过（macOS CI 已移除），
+   Windows 实机与 tag Release 流程待最终确认；Windows/macOS 安装包不在当前范围。
 
 ## 九、明确不做（不变）
 

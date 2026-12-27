@@ -1,13 +1,12 @@
 # CI 与跨平台构建
 
-pi-cpp 使用 GitHub Actions 运行跨平台构建与测试：`.github/workflows/ci.yml`。
+pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.github/workflows/ci.yml`（macOS 构建已按需求移出 CI）。
 
 ## CI 矩阵
 
 | Job | 运行环境 | 配置 | 测试范围 |
 | --- | --- | --- | --- |
 | `linux` | `ubuntu-latest` | GCC + Ninja + Release，安装 curl/OpenSSL/zlib/zstd/PNG/JPEG/WebP/原生搜索依赖 | 完整 `ctest`（12 项） |
-| `macos` | `macos-latest` | Apple Clang + Ninja + Release，Homebrew `curl`/`openssl@3`/`zstd` | 完整 `ctest`（12 项） |
 | `windows` | `windows-latest` | MSVC（CMake 默认 Visual Studio 生成器 x64）+ vcpkg `curl:x64-windows` + Release | `ctest -L portable`（9 项）与 `--version`/`--help` 冒烟 |
 | `package-debian12` | `debian:12` 容器 | GCC + Ninja + Release，DPKG/RPM 打包工具 | 完整 `ctest`（12 项）+ CPack 生成 deb/rpm + DEB 安装冒烟 + RPM 元数据检查 |
 | `release` | `ubuntu-latest` | 仅 `v*` tag 触发 | 发布 `package-debian12` 产物到 GitHub Release |
@@ -27,7 +26,7 @@ pi-cpp 使用 GitHub Actions 运行跨平台构建与测试：`.github/workflows
   CI 通过 `actions/cache` 缓存 `build/_deps/`，key 由 `cmake/*.cmake` 和 `CMakeLists.txt` 哈希生成；
   每次 job 结束上传 `build/Testing/Temporary` 日志与（Debian 12 job）deb/rpm 产物。
 - Windows 后端仍不启用 POSIX Node 子进程；Windows CI 只运行跨平台单元/协议测试。
-  `tools`（依赖 POSIX shell 脚本）、`pi_ext`、`rpc` 等集成测试在 Linux/macOS CI 覆盖。
+  `tools`（依赖 POSIX shell 脚本）、`pi_ext`、`rpc` 等集成测试在 Linux CI 覆盖。
 
 ## CTest 标签
 
@@ -52,7 +51,7 @@ Windows 多配置生成器需要加 `-C Release`。
   `/bin/sh` 与 `cmd.exe` 下行为一致。
 - `src/runtime/src/mcp_cli.cpp` 的 Windows TUI 输入回退使用标准库
   `std::this_thread::sleep_for`，不再依赖未声明的 `Sleep`。
-- `tests/mock_http_test.py` 的 zstd 解码需要系统/CI 的 libzstd（Linux/macOS CI 已安装；
+- `tests/mock_http_test.py` 的 zstd 解码需要系统/CI 的 libzstd（Linux/`package-debian12` CI 已安装；
   Windows CI 未安装 zstd 时 Codex SSE 自动回退明文请求，测试通过）。
 
 ## 打包与发布
@@ -71,7 +70,7 @@ cd build && cpack -G DEB && cpack -G RPM
 
 ## 已知限制
 
-- Windows 未运行 POSIX 相关集成测试（`tools`/`pi_ext`/`rpc`）；macOS 按全量 ctest 运行，结果以
-  GitHub Actions 实际结果为准。
+- Windows 未运行 POSIX 相关集成测试（`tools`/`pi_ext`/`rpc`）；macOS 构建已按需求移出 CI，
+  代码仍保留 macOS 可移植性分支但不再由 CI 验证。
 - 发布产物仅有 Debian 12 容器构建的 deb/rpm；RPM 在 Debian 12 上生成，跨发行版（如 RHEL/Fedora）
   兼容性需在目标发行版实测。未包含 Homebrew/npm/Windows/macOS 安装包（见 `docs/install.md`）。

@@ -2684,6 +2684,29 @@
   - `ctest --test-dir build --output-on-failure`：**12/12 通过**（rpc 109.53s）。
   - `-DFETCHCONTENT_FULLY_DISCONNECTED=ON` 复用 `_deps` 缓存离线配置通过。
 
+## 2026-12-27 — CI 收敛为 Linux/Windows 双端并端到端全绿
+
+- **完成项**：
+  - 修复 Debian 12 libcurl 7.88 无 WebSocket 支持：`src/ai/src/websocket.cpp` 新增
+    `pi::ai::webSocketSupported()`（检查 `curl_version_info` 的 `ws` 协议），连接失败时
+    Codex 适配器自动回退 SSE；`tests/test_ai_client.cpp` 增加无 WS 环境下的 SSE fallback 断言，
+    `tests/mock_http_test.py` 支持 `/codex-ws/v1/codex/responses` SSE 路由。
+  - 修复 Windows MSVC 链接：`src/runtime/src/pi_ext/pi_ext_host.cpp` 用
+    `GetEnvironmentStringsA`/`FreeEnvironmentStringsA` 替代 `_environ`（`__p__environ` 未解析）；
+    `tests/test_pi_ext_host.cpp` 按平台生成期望值；
+    `tests/test_session.cpp` 规范化 Windows 路径分隔符；`tests/test_ai_client.cpp` 登录缓存测试
+    同步设置 `USERPROFILE`。
+  - 修复 macOS CI 问题（平台字符串、Homebrew 图像库/zstd 路径、libcurl 依赖）后，
+    按用户 m02758 要求从 `.github/workflows/ci.yml` 移除 macOS job，CI 聚焦 Linux/Windows 双端
+    （Debian 12 打包 job 保留）；同步 `docs/ci.md`、`docs/install.md`、`GAPS.md`、`ToDo.md`。
+  - 增强 CI 失败注解：构建失败时从 configure/build/test/package 日志提取断言与报错写入
+    check-run annotations，并上传日志 artifacts。
+- **验证**：
+  - GitHub Actions run `52071170876`（commit `5164434`）：Linux full ctest success；
+    package-debian12（ctest + DEB/RPM + 安装/元数据检查）success；Windows portable ctest +
+    CLI smoke success；release（非 tag）skipped；macOS 已取消/移除。
+  - 本地 `ctest -R 'ai_mock_sse|pi_ext'`、session/ai 相关定向测试通过；YAML 解析通过。
+
 ## 2026-12-27 — GitHub Actions 跨平台修复、Debian 12 deb/rpm 打包与发布流水线
 
 - **完成项**：

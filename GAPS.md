@@ -52,7 +52,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 - 仍缺：**真实账号/provider 实机验收**（已建 opt-in 脚本 `scripts/real_provider_e2e.py`，待真实
   key/账号执行）、部分 provider compat/错误分类、扩展 SDK 细节（flags CLI 解析/shortcuts TUI/
   codemode 执行/pi-durable 持久化/extension storage/packages API/tree label rename）、Node 后端
-  Windows、macOS/Windows 远端 CI 首次运行与实机验收（GitHub Actions workflow 已添加）、预编译发布与
+  Windows 实机验收（GitHub Actions Windows portable CI 已通过；macOS CI 已按需求移除）、预编译发布与
   自研 packages 远程能力；MCP CIMD/step-up/外部登录重连/removeServer 清理/结构化 `mcp list --json`
   已补齐（P0-7），RPC `/share`/`/bug`/`/trust` 与跨平台 CI 已补齐。
 
@@ -152,8 +152,8 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 | 能力 | pi 1.11 | pi-rust | pi-cpp 当前 |
 | --- | --- | --- | --- |
 | 构建/依赖 | Node/npm | Cargo + 大量 crate | ✅ C++17/CMake + FetchContent simdjson/asio/ftxui/quickjs-ng（`cmake/`，SHA256 锁定；quickjs-ng 为上游原版）+ vendored reproc/ts-strip/node-js（+ Linux 下 mtgrep/fnd；可选 OpenSSL/PNG/JPEG/WebP）；无 JS 依赖 |
-| 测试 | 大型 vitest + 真实 fixtures | 大规模测试 + 每日 parity | 🟡 ctest 12/12（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc）；`portable` 标签覆盖 9 项跨平台测试；`compare_rpc.py` 默认场景 6 records 0 diff；mock_http_test、npm runtime smoke、examples、导出审计；新增 `.github/workflows/ci.yml`（Linux/macOS 全量、Windows MSVC portable），远端首次运行待推送；无真实 provider 全量 wire fixture |
-| 跨平台 | Linux/macOS/Windows/Termux 完整 | 完整 | 🟡 代码按跨平台编写；GitHub Actions CI workflow 已添加（Windows MSVC 构建 + portable ctest、macOS/ Linux 全量 ctest、MSVC NOMINMAX/WIN32 定义、测试 env helper/MCP CLI 可移植修复）；仅 Linux 本地实测，Windows/macOS 实机与远端 CI 待运行；Windows 无 PowerShell/Node 子进程（用 WSL/Git Bash）；mtgrep/fnd 仅 Linux |
+| 测试 | 大型 vitest + 真实 fixtures | 大规模测试 + 每日 parity | 🟡 ctest 12/12（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc）；`portable` 标签覆盖 9 项跨平台测试；`compare_rpc.py` 默认场景 6 records 0 diff；mock_http_test、npm runtime smoke、examples、导出审计；`.github/workflows/ci.yml`（Linux 全量 + Debian 12 打包 + Windows MSVC portable）远端已通过；无真实 provider 全量 wire fixture |
+| 跨平台 | Linux/macOS/Windows/Termux 完整 | 完整 | 🟡 代码按跨平台编写；GitHub Actions Linux/Windows/Debian 12 CI 已通过（Windows MSVC portable 9 项、Linux 全量 12 项）；macOS 构建已按需求移出 CI、实机未验收；Windows 无 PowerShell/Node 子进程（用 WSL/Git Bash）；mtgrep/fnd 仅 Linux |
 | 分发/安装/更新 | npm/安装脚本/Nix/更新 | 安装脚本/Homebrew/更新 | 🟡 CMake install + `scripts/install.sh` + `pi-cpp update`（配置命令/本地 packages）；无预编译发布包/Homebrew/npm 配方/内置远程自更新 |
 | 公共 SDK/ABI | TypeScript SDK | 扩展 SDK + C ABI | 🟡 C++ 静态库分层可复用，无稳定公共 SDK/ABI 文档 |
 | 真实 key/账号验收 | — | 持续 parity | ❌ 等待用户执行；当前以 mock/logic 验证为主 |
@@ -187,7 +187,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 
 ### P2：工程化与生态
 - 复用原版 pi-agent packages：settings `packages` 解析、npm/git/本地目录安装与 `pi packages` CLI、`DefaultPackageManager` shim 最小语义。
-- Windows/macOS 实机验证（跨平台 CI workflow 已添加，待远端首次运行）、AGPL 合规说明与可选后端构建说明。
+- Windows 实机验证（GitHub Actions MSVC portable CI 已通过；macOS CI 已按需求移除）、AGPL 合规说明与可选后端构建说明。
 - 预编译发布包/安装器/发布配方、真实网络模型目录刷新、线上订阅额度/Radius 上传。
 - 稳定 C++ AgentSession SDK / 公共头文件 / ABI 文档、扩大 parity fixtures/性能稳定性测试。
 
@@ -203,7 +203,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   （扩展 shim 仅提供最小 `createCodemodeExtension` 兼容面）。
 - ✅ **原版 pi-agent 扩展 package 包**：直接复用（settings `packages` + npm/git/本地目录 + `pi.extensions`）；自研 `pi-package.json` 已废弃（2026-12-27）。
 - 🟡 **MCP 默认 exposure**：当前 direct，上游默认 codemode；后续可评估调整默认行为。
-- 🟡 **跨平台 CI/MSVC/macOS 实机**：GitHub Actions Linux/macOS 全量 + Windows MSVC portable CI 已配置；本机无 Windows/macOS 环境，远端首次运行与实机验收待完成。
+- ✅ **Linux/Windows CI**：GitHub Actions Linux 全量 + Debian 12 打包 + Windows MSVC portable 已远端通过；macOS CI 已按需求移除，Windows 实机人工验收仍待。
 
 ## 五、后续计划（建议顺序）
 
@@ -215,7 +215,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
    summarization retry 事件、JSON Schema 剩余关键字。
 3. **P0-7 MCP 收尾**：CIMD、step-up scope、外部 login 主动重连、removeServer cleanup、结构化 CLI（已完成，见 `Done.md`）。
 4. **TUI 可交付增强**：RPC `/share`/`/bug`/`/trust` 已完成；按用户决定不做 Markdown 表格/链接/斜体与选择器搜索。
-5. **跨平台与发布**：Windows/macOS CI workflow 已添加（远端首次运行待确认）；复用原版 pi-agent packages、预编译发布、公共 SDK 文档与性能/稳定性扩面待做。
+5. **跨平台与发布**：Linux/Windows/Debian 12 CI 与 deb/rpm 打包已通过，macOS CI 已移除；复用原版 pi-agent packages、预编译发布、公共 SDK 文档与性能/稳定性扩面待做。
 
 ## 六、测试与验收现状
 

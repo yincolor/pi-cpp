@@ -3,7 +3,19 @@
 > Goal 见 `Goal.md`（保持不变）；完成历史见 `Done.md`（追加-only）。
 > 基线：构建无告警；`ctest --test-dir build --output-on-failure` 12/12（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc）；`compare_rpc.py` 0 diff。
 
-## 最新状态（2026-12-27 CI 跨平台修复 + Debian 12 deb/rpm 打包与发布流水线）
+## 最新状态（2026-12-27 CI 双端收敛：Linux/Windows/Debian 12 全绿）
+
+- 远端 CI `5164434` 结果：Linux (GCC, full ctest) success；package-debian12（全量 ctest +
+  deb/rpm 打包 + DEB 安装冒烟 + RPM 元数据检查）success；Windows (MSVC, portable ctest) success；
+  release（非 tag）skipped。
+- 按用户 m02758 要求从 `.github/workflows/ci.yml` 移除 macOS job，CI 聚焦 Linux/Windows 双端
+  （Debian 12 打包 job 保留）；`docs/ci.md`、`docs/install.md`、`docs/gap-analysis.md`、`GAPS.md`
+  同步说明 macOS 已移出 CI（代码保留可移植性分支但不再由 CI 验证）。
+- 已修复并验证的跨平台问题：Debian 12 libcurl 7.88 无 WebSocket 时 `pi::ai::webSocketSupported()`
+  检测并自动回退 SSE；Windows 链接错误 `__p__environ` 改用 `GetEnvironmentStringsA`，并适配
+  路径分隔符与 `USERPROFILE` 登录缓存路径。
+
+## 历史状态（2026-12-27 CI 跨平台修复 + Debian 12 deb/rpm 打包与发布流水线）
 
 - 修复 macOS 可移植性：`src/runtime/src/pi_ext/pi_ext_host.cpp` 补 `<vector>`、Linux/Darwin
   分支声明；macOS 内存统计改用 `mach/sysctl`；修正 `host_statistics64` 返回值比较类型；
@@ -18,7 +30,8 @@
 - 新增 `.github/workflows/real-provider.yml`：手动触发真实厂商 key 冒烟（缺 secret 自动 skip）。
 - 文档同步：`docs/ci.md`、`docs/install.md`（Debian12 打包/安装与许可文件说明）。
 - 验证：本地重构构建 0 warning；`cpack -G DEB` 生成 `pi-cpp_0.1.0_amd64.deb`（23MB），
-  含完整无重名第三方许可；GitHub Actions `cccff44` 跨平台结果及新 workflow 待远端确认。
+  含完整无重名第三方许可；GitHub Actions 后续在 `5164434` 上 Linux/Windows/Debian 12 全部通过
+  （macOS CI 随后按需求移除）。
 
 ## 历史状态（2026-12-27 quickjs 迁移 FetchContent + 上游原版）
 

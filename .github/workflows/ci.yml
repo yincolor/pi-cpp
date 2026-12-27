@@ -77,67 +77,6 @@ jobs:
             test.log
           if-no-files-found: ignore
 
-  macos:
-    name: macOS (Clang, full ctest)
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Cache FetchContent dependencies
-        uses: actions/cache@v4
-        with:
-          path: build/_deps
-          key: ${{ runner.os }}-fetchcontent-${{ hashFiles('cmake/*.cmake', 'CMakeLists.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-fetchcontent-
-      - name: Install build dependencies
-        run: brew install ninja curl openssl@3 zstd libpng jpeg-turbo webp
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Configure
-        run: |
-          PREFIXES="$(brew --prefix curl);$(brew --prefix openssl@3);$(brew --prefix zstd);$(brew --prefix libpng);$(brew --prefix jpeg-turbo);$(brew --prefix webp)"
-          set -o pipefail
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$PREFIXES" 2>&1 | tee configure.log
-      - name: Build
-        run: |
-          set -o pipefail
-          cmake --build build --parallel 4 2>&1 | tee build.log
-      - name: Test (all)
-        run: |
-          set -o pipefail
-          ctest --test-dir build --output-on-failure 2>&1 | tee test.log
-      - name: Surface build errors as annotations
-        if: failure()
-        shell: bash
-        run: |
-          for f in build.log test.log configure.log package.log; do
-            [ -f "$f" ] || continue
-            case "$f" in
-              configure.log) pat='CMake Error|CMake Warning|Could NOT find|error:|fatal' ;;
-              package.log) pat='error|Error|FAILED|Failed' ;;
-              test.log) pat='check failed|CHECK|FAIL:|\(Failed\)|\*\*\*Failed|Subprocess aborted|SEGFAULT|FAILED|runtime_error|terminating|exception|Traceback|JSON value|Assertion|error:|Error:|zstd' ;;
-              *) pat='error:|error C[0-9]+:|error LNK|fatal error|fatal:|FAILED|undefined reference' ;;
-            esac
-            (grep -n -B 1 -A 3 -E "$pat" "$f" | head -80 || true) | while IFS= read -r line; do
-              echo "::error::$f: ${line//%/%25}"
-            done
-          done
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-logs-macos
-          path: |
-            build/Testing/Temporary
-            configure.log
-            build.log
-            test.log
-          if-no-files-found: ignore
-
   windows:
     name: Windows (MSVC, portable ctest)
     runs-on: windows-latest
