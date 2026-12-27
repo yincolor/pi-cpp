@@ -604,6 +604,25 @@ CliOptions parseCli(int argc, char** argv) {
       options.excludeToolPatterns.insert(options.excludeToolPatterns.end(), excluded.begin(),
                                          excluded.end());
     } else if (!arg.empty() && arg[0] == '-') {
+      // Unknown option: capture it for extension flag validation. Support
+      // --name=value, --name value (when next arg is not another option or
+      // @file), and bare boolean --name.
+      std::string name = arg;
+      std::optional<std::string> value;
+      if (name.rfind("--", 0) == 0) name = name.substr(2);
+      else name = name.substr(1);
+      const size_t eq = name.find('=');
+      if (eq != std::string::npos) {
+        value = name.substr(eq + 1);
+        name = name.substr(0, eq);
+      } else if (i + 1 < argc) {
+        const std::string next = argv[i + 1];
+        if (!next.empty() && next[0] != '-' && next[0] != '@') {
+          value = next;
+          ++i;
+        }
+      }
+      if (!name.empty()) options.extensionFlags[name] = value;
       options.extraArgs.push_back(arg);
     } else if (!arg.empty() && arg[0] == '@') {
       options.fileArgs.push_back(arg.substr(1));

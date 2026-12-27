@@ -57,6 +57,9 @@ struct CliOptions {
   bool version = false;
   std::vector<std::string> positional;
   std::vector<std::string> extraArgs;
+  // Raw unknown CLI options (name without leading dashes -> value, or nullopt
+  // for a bare boolean flag). Validated against extension flags at runtime.
+  std::map<std::string, std::optional<std::string>> extensionFlags;
   std::string maxTurnsInput;
   std::string maxCostInput;
   std::string outputSchema;

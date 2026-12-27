@@ -27,7 +27,7 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Third-party dependencies
-#   - simdjson / Asio / FTXUI: fetched via CMake FetchContent (see cmake/)
+#   - simdjson / Asio / FTXUI / SQLite: fetched via CMake FetchContent (see cmake/)
 #   - reproc / ts-strip / node-js / ...: vendored under third_party/
 # ---------------------------------------------------------------------------
 
@@ -47,6 +47,9 @@ add_subdirectory(third_party/reproc EXCLUDE_FROM_ALL)
 
 # quickjs-ng (MIT) - embedded JavaScript engine for pi-agent extensions
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/quickjs.cmake)
+
+# SQLite amalgamation (public domain) - durable extension storage
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sqlite.cmake)
 
 # ts-strip: C++17 TypeScript type stripper (pi-cpp-js type translation)
 add_subdirectory(third_party/ts-strip)
@@ -327,6 +330,8 @@ add_library(pi-cpp-runtime STATIC
   src/runtime/src/builtin_catalog.cpp
   src/runtime/src/model_refresh.cpp
   src/runtime/src/pi_ext/pi_ext_host.cpp
+  src/runtime/src/pi_ext/pi_ext_sqlite.cpp
+  src/runtime/src/pi_ext/pi_ext_codemode_worker.cpp
   src/runtime/src/pi_ext/node_backend.cpp
   src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp
   src/runtime/src/mcp.cpp
@@ -348,6 +353,7 @@ add_library(pi-cpp-runtime STATIC
 )
 target_include_directories(pi-cpp-runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src ${CMAKE_BINARY_DIR})
 target_link_libraries(pi-cpp-runtime PUBLIC pi-cpp-session pi-cpp-tools pi-cpp-js pi-cpp-ai)
+target_link_libraries(pi-cpp-runtime PRIVATE pi_sqlite3)
 if(PI_CPP_HAVE_FTXUI)
   target_compile_definitions(pi-cpp-runtime PRIVATE PI_CPP_HAVE_FTXUI=1)
   target_link_libraries(pi-cpp-runtime PRIVATE ftxui::component ftxui::dom ftxui::screen)
@@ -388,6 +394,7 @@ install(FILES "${pi_asio_external_SOURCE_DIR}/LICENSE_1_0.txt" DESTINATION ${PI_
 install(FILES "${pi_ftxui_external_SOURCE_DIR}/LICENSE" DESTINATION ${PI_CPP_LICENSE_DIR} RENAME ftxui-LICENSE)
 install(FILES "${pi_quickjs_external_SOURCE_DIR}/LICENSE" DESTINATION ${PI_CPP_LICENSE_DIR} RENAME quickjs-ng-LICENSE)
 install(FILES resources/pi_ext_js/LICENSES.md DESTINATION ${PI_CPP_LICENSE_DIR})
+install(FILES resources/sqlite3-NOTICE.txt DESTINATION ${PI_CPP_LICENSE_DIR} RENAME sqlite3-NOTICE.txt)
 
 
 foreach(target pi-cpp-ai pi-cpp-js pi-ts-strip pi-cpp-agent pi-cpp-tools pi-cpp-session pi-cpp-runtime)

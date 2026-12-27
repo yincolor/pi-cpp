@@ -76,9 +76,13 @@ bootstrap 全局 `structuredClone`；pi-ai 补 `contentText`/`getDeclaredTools`/
 `convertToPng`/`stripFrontmatter`/`createAgentSession`/`DefaultResourceLoader`/`createMcpExtension`/
 `getSelectListTheme` 与消息/工具渲染组件；pi-tui 补 `TuiAltScreen`/`TuiMainScreen`；新增最小
 `@earendil-works/pi-durable` 虚拟模块（defineDoc/defineTask/defineExtension/defineTool/hook/section/
-wrapSection/wrapTool、Entry 类/ROOT_CONVERSATION_ID、错误类与默认策略常量；`Harness`/`configure`/
-`createRegistry`/`registryReader`/`ConversationTranscript` 等真实持久化/调度入口调用时明确抛
-`ERR_PI_UNSUPPORTED`，不静默空转）。图像 resize/convert 已接入宿主 media 后端
+wrapSection/wrapTool、Entry 类/ROOT_CONVERSATION_ID、错误类与默认策略常量；`configure`/`Harness`/
+`createFileStorage`/`createRegistry`/`registryReader`/`ConversationTranscript`/signal 等已实现
+文件持久化与任务原语；`defineSignal`/`SubmissionSettled`、Harness 复杂任务调度（phases/checkpoint、
+waiting/join policy、sleeping/until/signal、abort、重试/重启、任务图）与完整 Storage 记录接口
+（conversations/entries/tasks/submissions/documents 及 delta/revision）已补齐；
+`storage/memory`、`storage/jsonl`、`storage/sqlite`、`storage/indexeddb`、`storage/store` 及 `.node` 入口已实现，
+SQLite 由 SQLite 3.50.4 静态库与宿主桥接，并提供 `node:sqlite` DatabaseSync/StatementSync shim）。图像 resize/convert 已接入宿主 media 后端
 （`sdk.resizeImage`/`sdk.convertToPng` → `pi::ai::processImage`/`convertImageToPng`），
 `buildSessionProjection`/`convertToLlm` 已按上游处理 leaf 路径、compaction、context_edit 与摘要消息。
 
@@ -160,8 +164,10 @@ export default function (pi: ExtensionAPI) {
   `handler(args, ctx)` 可返回字符串（作为新的 user prompt 继续运行）或
   `{action:"prompt", text}` / `{prompt}` / `{error}`；也可以直接使用 `ctx.ui` 等。
 - `registerFlag(name, options)`：注册 flag 与默认值，`getFlag(name)` 返回当前值或 `undefined`
-  （string flag 未设置时不返回 false；M4 暂不解析额外 CLI flag 覆盖）。
-- `registerShortcut(shortcut, options)`：登记 shortcut 元数据（TUI 键位绑定待后续）。
+  （string flag 未设置时不返回 false）。支持 CLI 未知参数 `--name=value` / `--name value` /
+  `--name` 覆盖已注册 flag（boolean 置 true，string 需要值），未知参数与缺值输出诊断。
+- `registerShortcut(shortcut, options)`：登记 shortcut 元数据与 `handler(ctx)`；RPC 提供
+  `get_shortcuts` / `invoke_shortcut`，TUI 对已注册的 `ctrl+<letter>` 等快捷键直接分发。
 - `registerProvider(name, config)` / `unregisterProvider(name)`：运行时向模型注册表添加/移除
   provider 与模型（基础字段：baseUrl/api/apiKey/headers/models）。
 - `registerVirtualModel(def)` / `unregisterVirtualModel(id)`：注册虚拟模型并接入请求路径。
@@ -184,15 +190,17 @@ export default function (pi: ExtensionAPI) {
 - `registerModel` / `registerOAuthProvider`：占位。
 - `getCommands()`：返回宿主命令列表（含扩展命令与 host 提供的 prompt/skill 元数据；
   字段 `name`/`description`/`argumentHint`/`source`/`sourceInfo` 与 RPC `get_commands` 同构）。
-- `getActiveTools()` / `setActiveTools(names)`：读取已注册工具；set 暂仅接受不持久化。
-- `getAllTools()`：返回宿主快照中的工具列表（name/label/description/parameters）。
+- `getActiveTools()` / `setActiveTools(names)`：读取/设置当前 Agent 的 active tools；
+  `setActiveTools` 通过宿主 bridge 实际更新 `agent_->tools()` 并刷新快照（MCP/重载/工具搜索共用）。
+- `getAllTools()`：返回完整工具目录（含未激活的可用/延迟工具，name/label/description/parameters）。
 - `getSettings()`：返回宿主当前生效设置摘要（只读快照）。
 - `sendMessage(message, options)` / `sendUserMessage(text, options)`：经宿主桥接进入 Agent
   （忙碌时按 options.deliverAs / 默认 followUp 排队，空闲时启动 prompt；自定义消息可记入 session）。
 - `appendEntry` / `setSessionName` / `getSessionName` / `setLabel` / `getModel` /
   `getMcpServers` / `getFlag` / `getFlags` / `exec`（经宿主 `node.child_process.execSync`，返回
-  `{code,stdout,stderr,killed}`）/ `registerPendingNamespace` / `getPendingNamespaces`：接入宿主快照/桥接
-  （`setLabel` 仍为占位）；`ctx.ui` 补 `theme`/`getAllThemes`/`getTheme`/`setTheme`（主题未实现时
+  `{code,stdout,stderr,killed}`）/ `registerPendingNamespace` / `getPendingNamespaces`：接入宿主快照/桥接；
+  `setLabel(entryId, label)` 通过 `session.setLabel` 写入 session label 条目并刷新 tree；
+  `ctx.ui` 补 `theme`/`getAllThemes`/`getTheme`/`setTheme`（主题未实现时
   返回 `{success:false,error}`，不抛错）。
 - `setModel(model)` / `setThinkingLevel(level)` / `getThinkingLevel()`：经宿主桥接修改当前会话
   模型/思考级别并更新快照。
@@ -315,8 +323,14 @@ Agent/RPC），拦截型钩子通过同步桥接往返。已接入：
   `collectEntriesForBranchSummary`/`prepareBranchEntries`/`serializeConversation` 等）实现最小可运行
   语义；`ProjectTrustStore` 读写 `trust.json` 并向上查找祖先；`createToolSearchExtension` 注册并
   实现 `tool_search`；`createMcpExtension`/`loadMcpConfig` 读取/合并 `mcp.json` 并调用
-  `pi.registerMcpServer`；`createCodemodeExtension` 注册 `codemode` 工具并在执行时明确抛不支持；
-  `DefaultPackageManager.resolve` 明确抛不支持；重新导出 `Text`/`Box`/`Editor`/`CustomEditor`。
+  `pi.registerMcpServer`（含 resources 3 工具、`/mcp` 状态/重连/启停/exposure 管理与配置回写）；
+  `createCodemodeExtension` 注册 `codemode` 工具并在独立 worker 线程/QuickJS 运行时执行脚本
+  （硬超时、内存上限、宿主工具桥；非宿主环境保留扩展 JS 域 fallback），注入工具/模型/搜索 API；
+  `DefaultPackageManager.resolve` 支持本地/已安装包解析与 `onMissing` 回调；重新导出 `Text`/`Box`/`Editor`/`CustomEditor`；
+  补充导出 `CURRENT_SESSION_VERSION`/`VIRTUAL_MODEL_STATE_ENTRY`/`migrateSessionEntries`/
+  `getLatestCompactionEntry`/`buildContextEntries`/`createSyntheticSourceInfo`/
+  `readStoredCredential`/`hasTrustRequiringProjectResources`/`createLocalBashOperations`，
+  并在 direct/local 扩展 API 与 SessionManager 接入 `appendUsage`。
 - `@earendil-works/pi-ai`（及别名）：`Type`、`StringEnum`、`uuidv7`/`uuidv4`/`randomUUID`、
   内容判断辅助，宿主桥接的 `stream`/`streamSimple`/`complete`/`completeSimple`；`/compat` 提供
   `completeSimple`/`normalizeContext`/system prompt 辅助，`/providers/all` 最小实现，`/oauth` 空模块。
@@ -361,13 +375,15 @@ M3-A 已实现：
   `fork` 明确抛 `ERR_PI_UNSUPPORTED`
 - `fetch` 经宿主 libcurl 流式桥（`node.fetchStart/poll/abort/dispose`，GET/POST/任意方法、headers、
   `Response.body` 流式读取、AbortSignal 取消；旧缓冲 `node.fetch` 保留回退；见 node-compat 差异）
-- 明确不支持的 Node 模块：`cluster`/`dgram`/`http2`/`repl`/`sqlite`/`wasi` 导入即抛
+- `node:sqlite`：`DatabaseSync`/`StatementSync` 基础 SQL/事务/参数绑定/查询/关闭，经宿主 SQLite 静态库桥接；
+  不完整支持 `backup`/session/extension 等高级 API
+- 明确不支持的 Node 模块：`cluster`/`dgram`/`http2`/`repl`/`wasi` 导入即抛
   `ERR_PI_UNSUPPORTED`；`dns.resolve*`、`tls.connect`、`WebAssembly` 与完整 `worker_threads` 语义也受限；
   `process.binding`/`dlopen`/`exit` 同样抛错。默认 `auto` 加载失败时会回退系统 Node，也可显式
   `--extension-runtime node`。
 
 **M3-B 已落地/剩余**：`worker_threads`、`net`/`http(s)` 服务端/客户端、`dns.lookup`、TLS 服务端、
-`domain`/`trace_events`/`inspector` 已补基础实现；剩余 WebAssembly、sqlite、dgram/http2 及完整
+`domain`/`trace_events`/`inspector` 已补基础实现，`node:sqlite` 已提供宿主桥接 shim；剩余 WebAssembly、dgram/http2 及完整
 worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md`）。
 
 
@@ -413,11 +429,14 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   `context`/`context_with_system`/`before_agent_start`/`agent_before_settle`、`session_before_*`、
   `turn_end` boundary、`message_end` 替换、`provider_stream_event`、`user_bash` result 替换、
   `ui_prompt_start/end`、`resources_discover` 消费、custom compact `firstKeptEntryId`/`tokensBefore`、
-  `session_compact_failed`、摘要 retry 事件与 tool_search 持久化已落地（详见 `GAPS.md`）；仍缺：
-  flags 不解析额外 CLI 参数、shortcuts 未绑定 TUI、`user_bash` custom `operations`、
-  MCP remove resource 清理与运行时 reserved 冲突、extensions storage/packages API、tree label/rename；
-  `pi-coding-agent` 宿主桥已补 `sdk.streamContinue`（onPayload/onResponse）、Codex WebSocket
-  transport 与 identity UA，仍余上述运行面与 pi-durable 真实持久化。
+  `session_compact_failed`、摘要 retry 事件、tool_search 持久化、CLI flags、shortcuts TUI 分发、
+  `setActiveTools` 真实联动、session tree label rename、`user_bash` custom `operations`
+  （流式 `onData`、取消、fail-closed）、缺失 SDK helpers 与 `appendUsage` 已落地（详见 `GAPS.md`）；仍缺：
+  MCP remove resource 清理与运行时 reserved 冲突已在 P0-7 补齐；本批已补 extension storage/packages API、
+  `pi-durable` 文件/SQLite 持久化与任务原语（`storage/sqlite`、`storage/memory`、`storage/jsonl`、
+  `node:sqlite` shim）、`createMcpExtension` 资源/管理器、codemode 独立 worker 执行与
+  工具元数据/`tools.execute` 校验与 hooks；`pi-coding-agent` 宿主桥已补 `sdk.streamContinue`（onPayload/onResponse）、
+  Codex WebSocket transport 与 identity UA。
 - M2-C 剩余：自定义组件/渲染器为**行式**（80 列；mock theme 不含颜色/样式；`overlayOptions`
   仅记录，TUI 以面板模态展示，不是真悬浮叠加；`handle.getBounds()` 返回 undefined；
   `registerToolResultExpander` 未接入渲染；自定义编辑器以行式显示，不接管完整 TUI 键位/光标；
@@ -425,14 +444,16 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   以文本/参数哈希为键，动态外部状态变化需触发重绘/事件才会刷新）。
 - 扩展生态兼容：pi SDK shim 已覆盖 pi-ai/pi-coding-agent/pi-tui/pi-agent-core/pi-durable 常用导出；
   `@earendil-works/pi-agent-core` 的 `Agent` 循环/工具/hook/队列已具备运行语义，`AgentHarness`
-  为兼容旧包（如 browser-loop 0.12）的轻量适配；`@earendil-works/pi-durable` 仅提供描述符/类型与错误常量，真实持久化/任务调度入口明确抛
-  `ERR_PI_UNSUPPORTED`（无真实存储/调度）；`pi-coding-agent` 的 `createAgentSession`/`AgentSession`/
+  为兼容旧包（如 browser-loop 0.12）的轻量适配；`@earendil-works/pi-durable` 已提供文件持久化/
+  Harness/transcript/signal 与任务调度运行语义，`storage/sqlite`/`storage/memory`/`storage/jsonl`、
+  `storage/indexeddb`、`storage/store` 与 `node:sqlite` shim 已实现（支持完整 Storage 记录/文档接口、
+  IndexedDB 对象仓库/索引与 Store owner 命名空间适配）；`pi-coding-agent` 的 `createAgentSession`/`AgentSession`/
   `ModelRuntime`/`SessionManager` 已可运行并通过宿主 `sdk.streamStart/poll/abort` 走真实模型后端
   （增量流式事件与请求级 abort；`sdk.streamSimple` 作为兼容回退），`AgentSession.compact` 基于
   compaction 工具写回 session，`bindExtensions` 应用 `extensionFactories`；技能加载/compaction/
-  trust 持久化/`tool_search` 扩展可用；`codemode` 工具执行、`DefaultPackageManager.resolve` 明确
-  抛不支持；`createMcpExtension` 最小化为读取/注册 `mcp.json` 与 `/mcp` 命令（不做资源工具与
-  完整管理器）；`AgentSession` 的 reload/extension bindings 与宿主内建工具 cwd 仍有轻量近似；pi-agent provider
+  trust 持久化/`tool_search` 扩展可用；`codemode` 扩展工具可执行并注入工具/模型/搜索 API；
+  `DefaultPackageManager.resolve` 支持解析与 `onMissing`；`createMcpExtension` 提供资源 3 工具与
+  `/mcp` 状态/重连/启停/exposure/配置回写管理；`AgentSession` 的 reload/extension bindings 与宿主内建工具 cwd 仍有轻量近似；pi-agent provider
   选项已转发到 streamFn 且 `onProviderStreamEvent` 在宿主流事件读取时回调，`onPayload` 改写真实
   HTTP 请求体与 `onResponse` 真实 HTTP 状态/头经 `sdk.streamContinue` 双向等待桥接透传到 C++ 适配器，
   `samplingParams`/`cacheRetention`/`metadata`/`timeoutMs` 已被宿主消费；`openai-codex-responses` 的
@@ -445,7 +466,7 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   `import()` 加载文件（无 jiti 缓存/完整包管理器解析），`ExtensionRunner` 的 boundary/MCP/UI 细节
   与 `AgentSessionRuntime` 的 projectTrust/session services 仍有轻量近似；Node 模块缺口见
   `docs/node-compat.md`。
-- M3-B 剩余（仅影响 QuickJS 后端）：`cluster`/`dgram`/`http2`/`repl`/`sqlite`/`wasi`/`WebAssembly`、
+- M3-B 剩余（仅影响 QuickJS 后端）：`cluster`/`dgram`/`http2`/`repl`/`wasi`/`WebAssembly`、
   `dns.resolve*`、`tls.connect` 与完整 worker/socket 语义（导入/调用抛 `ERR_PI_UNSUPPORTED` 或受限，
   详见 `node-compat.md`；默认由系统 Node 兜底）。
 - Node 后端：默认 `auto` 为 QuickJS 优先、加载失败回退系统 Node；要求系统 Node 22+，Windows

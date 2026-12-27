@@ -1,4 +1,5 @@
 #include "pi_ext_host.hpp"
+#include "pi_ext_codemode_worker.hpp"
 
 #include "pi/ai/image.hpp"
 
@@ -72,6 +73,7 @@ extern char** environ;
 #include "pi/ai/http.hpp"
 #include "pi/ai/sha256.hpp"
 #include "pi_ext_virtual_modules.hpp"
+#include "pi_ext_sqlite.hpp"
 #include "ts_strip.hpp"
 #include "node_backend.hpp"
 
@@ -576,6 +578,19 @@ struct WorkerHandle {
   std::shared_ptr<JsModuleSystem> modules;
 };
 
+struct CodemodeJob {
+  int id = 0;
+  std::unique_ptr<JsLoop> loop;
+  std::mutex mutex;
+  bool done = false;
+  bool ok = false;
+  Json result;
+  std::string error;
+  int timeoutMs = 30000;
+  std::chrono::steady_clock::time_point started;
+  void* hostCtx = nullptr;
+};
+
 struct PiExtHost::Core : std::enable_shared_from_this<PiExtHost::Core> {
   struct ToolRecord {
     int extIndex = 0;
@@ -586,6 +601,11 @@ struct PiExtHost::Core : std::enable_shared_from_this<PiExtHost::Core> {
     Json parameters;
     std::string exposure = "direct";
     std::string namespaceName;
+    std::string promptSnippet;
+    std::vector<std::string> promptGuidelines;
+    Json outputSchema;
+    Json reachesTools;
+    std::optional<bool> defaultActive;
     bool accepted = true;
   };
   struct CommandRecord {
@@ -632,6 +652,15 @@ struct PiExtHost::Core : std::enable_shared_from_this<PiExtHost::Core> {
   Json flagValues = Json::object();
   std::vector<Json> registeredFlags;
   std::vector<Json> registeredShortcuts;
+  std::optional<std::vector<std::string>> pendingActiveTools;
+  struct BashExecutionState {
+    CancelToken* cancel = nullptr;
+    std::function<void(const std::string&)> onData;
+  };
+  std::mutex bashExecMutex;
+  std::map<std::string, BashExecutionState> bashExecutions;
+  int64_t nextBashExecId = 1;
+  SqliteBridge sqlite;
   std::vector<Json> registeredProviders;
   std::vector<Json> registeredVirtualModels;
   std::vector<Json> registeredMcpServers;
@@ -670,8 +699,16 @@ struct PiExtHost::Core : std::enable_shared_from_this<PiExtHost::Core> {
   std::mutex workerMutex;
   int nextWorkerId = 1;
   int nextWorkerThreadId = 1;
+  std::map<int, std::shared_ptr<CodemodeJob>> codemodeJobs;
+  std::mutex codemodeMutex;
+  int nextCodemodeId = 1;
   void stopWorker(const std::shared_ptr<WorkerHandle>& handle);
   void closeAllWorkers();
+  Json startCodemodeJob(const Json& params);
+  Json pollCodemodeJob(int id);
+  void disposeCodemodeJob(int id);
+  void closeAllCodemodeJobs();
+  Json dispatchHostBridgeOnMainLoop(const std::string& op, const Json& params);
   std::map<int, NetServerState> netServers;
   std::map<int, NetSocketState> netSockets;
   int nextNetId = 1;
@@ -733,7 +770,8 @@ struct PiExtHost::Core : std::enable_shared_from_this<PiExtHost::Core> {
   std::optional<Json> handleFsOp(const std::string& op, const Json& params);
   std::optional<Json> handleNodeOp(const std::string& op, const Json& params);
   Json snapshotCopy() const;
-  Json dispatchHookOnLoop(const std::string& eventName, const Json& event);
+  Json dispatchHookOnLoop(const std::string& eventName, const Json& event,
+                          bool strict = false);
   Json callBridge(const std::string& op, const Json& params);
 };
 
@@ -751,6 +789,13 @@ class ExtTool : public Tool {
   std::optional<pi::agent::ToolExecutionMode> executionMode() const override {
     return std::nullopt;
   }
+  std::string promptSnippet() const override { return record_.promptSnippet; }
+  std::vector<std::string> promptGuidelines() const override { return record_.promptGuidelines; }
+  Json outputSchema() const override { return record_.outputSchema; }
+  std::string namespaceName() const override { return record_.namespaceName; }
+  std::string exposure() const override { return record_.exposure; }
+  std::optional<bool> defaultActive() const override { return record_.defaultActive; }
+  Json reachesTools() const override { return record_.reachesTools; }
   ToolResult execute(const std::string& toolCallId, const Json& args, CancelToken& cancel,
                      const ToolUpdateCallback& onUpdate) override {
     return core_->executeTool(record_.handle, toolCallId, args, cancel, onUpdate);
@@ -858,8 +903,12 @@ Json PiExtHost::Core::callBridge(const std::string& op, const Json& params) {
   return bridge(op, params);
 }
 
-Json PiExtHost::Core::dispatchHookOnLoop(const std::string& eventName, const Json& event) {
-  if (node) return node->dispatchHook(eventName, event);
+Json PiExtHost::Core::dispatchHookOnLoop(const std::string& eventName, const Json& event,
+                                          bool strict) {
+  if (node) {
+    return strict ? node->dispatchHookStrict(eventName, event)
+                  : node->dispatchHook(eventName, event);
+  }
   if (!loop) return Json();
   return loop->callSync([&](JsRuntime& rt) -> Json {
     JsValue value = callGlobal(rt, "__pi_dispatch_hook", {Json(eventName), event});
@@ -1216,6 +1265,65 @@ void installWorkerPiHost(JsRuntime& rt, PiExtHost::Core* core,
   }
   JS_FreeValue(ctx, global);
 }
+
+struct CodemodeWorkerContext {
+  PiExtHost::Core* core = nullptr;
+  std::shared_ptr<CodemodeJob> job;
+};
+
+JSValue codemodeHostCallFunction(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int,
+                                 JSValueConst* func_data) {
+  auto* rt = static_cast<JsRuntime*>(JS_GetContextOpaque(ctx));
+  if (!rt) return JS_ThrowInternalError(ctx, "piHost runtime unavailable");
+  int64_t pointer = 0;
+  if (argc < 2 || JS_ToInt64(ctx, &pointer, func_data[0]) < 0) {
+    return JS_ThrowTypeError(ctx, "piHost.call expects (kind, op, ...args)");
+  }
+  auto* wctx = reinterpret_cast<CodemodeWorkerContext*>(static_cast<intptr_t>(pointer));
+  if (!wctx || !wctx->core) return JS_ThrowInternalError(ctx, "piHost codemode context unavailable");
+  const std::string op = jsStringifyUtf8(ctx, argv[1]);
+  try {
+    Json params = Json::object();
+    if (argc > 2) {
+      JsValue borrowed = JsValue::borrow(ctx, argv[2]);
+      params = rt->toJson(borrowed);
+      if (!params.isObject()) params = Json::object();
+    }
+    if (op == "codemode.tool") {
+      Json out = wctx->core->dispatchHostBridgeOnMainLoop("tools.execute", params);
+      return rt->fromJson(out).release();
+    }
+    if (op == "codemode.setActiveTools") {
+      Json out = wctx->core->dispatchHostBridgeOnMainLoop("tools.setActive", params);
+      return rt->fromJson(out).release();
+    }
+    return JS_ThrowInternalError(ctx, "operation is not available in codemode sandbox: %s", op.c_str());
+  } catch (const std::exception& error) {
+    throwHostError(ctx, error.what());
+    return JS_EXCEPTION;
+  }
+}
+
+void installCodemodePiHost(JsRuntime& rt, CodemodeWorkerContext* wctx) {
+  JSContext* ctx = rt.context();
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue host = JS_NewObject(ctx);
+  JSValue pointer = JS_NewInt64(ctx, static_cast<int64_t>(reinterpret_cast<intptr_t>(wctx)));
+  JSValue data[1] = {pointer};
+  JSValue fn = JS_NewCFunctionData(ctx, &codemodeHostCallFunction, 2, 0, 1, data);
+  JS_FreeValue(ctx, pointer);
+  if (JS_IsException(fn)) {
+    JS_FreeValue(ctx, host);
+    JS_FreeValue(ctx, global);
+    throw rt.takePendingException();
+  }
+  if (JS_SetPropertyStr(ctx, host, "call", fn) < 0 ||
+      JS_SetPropertyStr(ctx, global, "piHost", host) < 0) {
+    JS_FreeValue(ctx, global);
+    throw rt.takePendingException();
+  }
+  JS_FreeValue(ctx, global);
+}
 }  // namespace
 
 void PiExtHost::Core::stopWorker(const std::shared_ptr<WorkerHandle>& handle) {
@@ -1246,6 +1354,185 @@ void PiExtHost::Core::closeAllWorkers() {
   for (auto& handle : list) stopWorker(handle);
 }
 
+Json PiExtHost::Core::dispatchHostBridgeOnMainLoop(const std::string& op, const Json& params) {
+  if (loop && !loop->isLoopThread()) {
+    return loop->callSync([&](JsRuntime&) { return callBridge(op, params); });
+  }
+  return callBridge(op, params);
+}
+
+Json PiExtHost::Core::startCodemodeJob(const Json& params) {
+  auto job = std::make_shared<CodemodeJob>();
+  int timeoutMs = static_cast<int>(jsonInt(params, "timeoutMs", 30000));
+  if (timeoutMs < 100) timeoutMs = 100;
+  if (timeoutMs > 600000) timeoutMs = 600000;
+  int memoryLimitMb = static_cast<int>(jsonInt(params, "memoryLimitMb", 256));
+  if (memoryLimitMb < 16) memoryLimitMb = 16;
+  if (memoryLimitMb > 2048) memoryLimitMb = 2048;
+  job->timeoutMs = timeoutMs;
+  job->started = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> lock(codemodeMutex);
+    job->id = nextCodemodeId++;
+    codemodeJobs[job->id] = job;
+  }
+  auto* wctx = new CodemodeWorkerContext();
+  wctx->core = this;
+  wctx->job = job;
+  job->hostCtx = wctx;
+  try {
+    job->loop = std::make_unique<JsLoop>();
+    JsLoop* jobLoop = job->loop.get();
+    jobLoop->setErrorHandler([job](const std::string& message) {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      if (!job->done) {
+        job->done = true;
+        job->ok = false;
+        job->error = message;
+      }
+    });
+    const std::size_t memoryBytes = static_cast<std::size_t>(memoryLimitMb) * 1024u * 1024u;
+    jobLoop->post([job, params, wctx, memoryBytes](JsRuntime& rt) {
+      try {
+        rt.setMemoryLimit(memoryBytes);
+        installCodemodePiHost(rt, wctx);
+        rt.eval(piExtCodemodeWorkerSource(), "<pi-codemode-worker>");
+        JsValue value = callGlobal(rt, "__pi_run_codemode_job", {params});
+        JsValue awaited = awaitJsValue(rt, std::move(value), 86400000);
+        Json result = rt.toJson(awaited);
+        std::lock_guard<std::mutex> lock(job->mutex);
+        if (!job->done) {
+          job->result = std::move(result);
+          job->ok = true;
+          job->done = true;
+        }
+      } catch (const JsError& error) {
+        std::lock_guard<std::mutex> lock(job->mutex);
+        if (!job->done) {
+          job->done = true;
+          job->ok = false;
+          job->error = error.what();
+        }
+      } catch (const std::exception& error) {
+        std::lock_guard<std::mutex> lock(job->mutex);
+        if (!job->done) {
+          job->done = true;
+          job->ok = false;
+          job->error = error.what();
+        }
+      }
+    });
+  } catch (const std::exception& error) {
+    {
+      std::lock_guard<std::mutex> lock(codemodeMutex);
+      codemodeJobs.erase(job->id);
+    }
+    job->loop.reset();
+    delete wctx;
+    job->hostCtx = nullptr;
+    Json out = Json::object();
+    out.set("error", error.what());
+    return out;
+  }
+  Json out = Json::object();
+  out.set("jobId", static_cast<int64_t>(job->id));
+  return out;
+}
+
+Json PiExtHost::Core::pollCodemodeJob(int id) {
+  std::shared_ptr<CodemodeJob> job;
+  {
+    std::lock_guard<std::mutex> lock(codemodeMutex);
+    auto it = codemodeJobs.find(id);
+    if (it != codemodeJobs.end()) job = it->second;
+  }
+  if (!job) {
+    Json out = Json::object();
+    out.set("done", true);
+    out.set("ok", false);
+    out.set("error", "codemode: job not found");
+    return out;
+  }
+  bool timedOut = false;
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->done) {
+      Json out = Json::object();
+      out.set("done", true);
+      out.set("ok", job->ok);
+      if (job->ok) out.set("result", job->result);
+      if (!job->ok) out.set("error", job->error.empty() ? "codemode: script failed" : job->error);
+      return out;
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - job->started;
+    if (elapsed > std::chrono::milliseconds(job->timeoutMs)) timedOut = true;
+  }
+  if (timedOut) {
+    if (job->loop) job->loop->requestInterrupt();
+    Json out = Json::object();
+    out.set("done", true);
+    out.set("ok", false);
+    out.set("timedOut", true);
+    out.set("error", "codemode: script timed out after " + std::to_string(job->timeoutMs) + " ms");
+    return out;
+  }
+  Json out = Json::object();
+  out.set("done", false);
+  return out;
+}
+
+void PiExtHost::Core::disposeCodemodeJob(int id) {
+  std::shared_ptr<CodemodeJob> job;
+  {
+    std::lock_guard<std::mutex> lock(codemodeMutex);
+    auto it = codemodeJobs.find(id);
+    if (it != codemodeJobs.end()) {
+      job = it->second;
+      codemodeJobs.erase(it);
+    }
+  }
+  if (!job) return;
+  if (job->loop) job->loop->requestInterrupt();
+  std::unique_ptr<JsLoop> loop = std::move(job->loop);
+  auto* wctx = static_cast<CodemodeWorkerContext*>(job->hostCtx);
+  job->hostCtx = nullptr;
+  if (loop) {
+    std::thread([loop = std::move(loop), wctx]() mutable {
+      loop->requestInterrupt();
+      loop->stop();
+      loop.reset();
+      delete wctx;
+    }).detach();
+  } else {
+    delete wctx;
+  }
+}
+
+void PiExtHost::Core::closeAllCodemodeJobs() {
+  std::map<int, std::shared_ptr<CodemodeJob>> list;
+  {
+    std::lock_guard<std::mutex> lock(codemodeMutex);
+    list.swap(codemodeJobs);
+  }
+  for (auto& kv : list) {
+    auto job = kv.second;
+    if (job->loop) job->loop->requestInterrupt();
+    std::unique_ptr<JsLoop> loop = std::move(job->loop);
+    auto* wctx = static_cast<CodemodeWorkerContext*>(job->hostCtx);
+    job->hostCtx = nullptr;
+    if (loop) {
+      std::thread([loop = std::move(loop), wctx]() mutable {
+        loop->requestInterrupt();
+        loop->stop();
+        loop.reset();
+        delete wctx;
+      }).detach();
+    } else {
+      delete wctx;
+    }
+  }
+}
+
 void PiExtHost::Core::closeAllChildren() {
   std::lock_guard<std::mutex> lock(childMutex);
   for (auto& kv : childProcesses) {
@@ -1269,6 +1556,7 @@ void PiExtHost::Core::closeAllChildren() {
 }
 
 PiExtHost::Core::~Core() {
+  closeAllCodemodeJobs();
   closeAllWorkers();
   closeAllNet();
   closeAllChildren();
@@ -2906,6 +3194,24 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
     record.description = jsonString(params, "description");
     record.exposure = jsonString(params, "exposure", "direct");
     record.namespaceName = jsonString(params, "namespace");
+    record.promptSnippet = jsonString(params, "promptSnippet");
+    if (const Json* guidelines = params.find("promptGuidelines");
+        guidelines && guidelines->isArray()) {
+      for (const auto& item : guidelines->asArray()) {
+        if (item.isString()) record.promptGuidelines.push_back(item.asString());
+      }
+    }
+    if (const Json* outputSchema = params.find("outputSchema");
+        outputSchema && !outputSchema->isNull()) {
+      record.outputSchema = *outputSchema;
+    }
+    if (const Json* reaches = params.find("reachesTools"); reaches && !reaches->isNull()) {
+      record.reachesTools = *reaches;
+    }
+    if (const Json* defaultActive = params.find("defaultActive");
+        defaultActive && defaultActive->isBool()) {
+      record.defaultActive = defaultActive->asBool();
+    }
     if (const Json* parameters = params.find("parameters"); parameters && parameters->isObject()) {
       record.parameters = *parameters;
     } else {
@@ -2985,7 +3291,20 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
     return out;
   }
   if (op == "tools.listActive") {
+    const Json snapshot = snapshotCopy();
+    if (const Json* active = snapshot.find("activeToolNames"); active && active->isArray()) {
+      return *active;
+    }
     Json out = Json::array();
+    if (const Json* tools = snapshot.find("tools"); tools && tools->isArray()) {
+      for (const auto& tool : tools->asArray()) {
+        if (tool.isObject()) {
+          const std::string name = tool.stringOr("name");
+          if (!name.empty()) out.push(name);
+        }
+      }
+      return out;
+    }
     std::lock_guard<std::mutex> lock(mutex);
     for (const auto& record : toolRecords) {
       if (record.accepted) out.push(record.name);
@@ -3029,11 +3348,27 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
   }
   if (op == "tools.listAll") {
     const Json snapshot = snapshotCopy();
+    if (const Json* tools = snapshot.find("allTools"); tools && tools->isArray()) return *tools;
     if (const Json* tools = snapshot.find("tools")) return *tools;
     return Json::array();
   }
   if (op == "tools.setActive") {
-    return Json::object();
+    bool hasBridge = false;
+    {
+      std::lock_guard<std::mutex> lock(hostMutex);
+      hasBridge = static_cast<bool>(hostBridge);
+      if (!hasBridge) {
+        std::vector<std::string> names;
+        if (const Json* list = params.find("names"); list && list->isArray()) {
+          for (const auto& item : list->asArray()) {
+            if (item.isString()) names.push_back(item.asString());
+          }
+        }
+        pendingActiveTools = std::move(names);
+        return Json::object();
+      }
+    }
+    return callBridge("tools.setActive", params);
   }
   if (op == "flag.register") {
     Json flag = params;
@@ -3161,12 +3496,46 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
     std::lock_guard<std::mutex> lock(flagsMutex);
     return Json(registeredMcpServers);
   }
-  if (op == "session.appendEntry" || op == "session.setName" || op == "session.new" ||
+  if (op == "bash.onData") {
+    const std::string execId = jsonString(params, "execId");
+    const std::string data = jsonString(params, "data");
+    std::function<void(const std::string&)> callback;
+    {
+      std::lock_guard<std::mutex> lock(bashExecMutex);
+      auto it = bashExecutions.find(execId);
+      if (it != bashExecutions.end()) callback = it->second.onData;
+    }
+    if (callback && !data.empty()) callback(data);
+    return std::nullopt;
+  }
+  if (op == "bash.isCancelled") {
+    const std::string execId = jsonString(params, "execId");
+    bool cancelled = false;
+    {
+      std::lock_guard<std::mutex> lock(bashExecMutex);
+      auto it = bashExecutions.find(execId);
+      if (it != bashExecutions.end() && it->second.cancel) {
+        cancelled = it->second.cancel->isCancelled();
+      }
+    }
+    return Json(cancelled);
+  }
+  if (op == "codemode.start") return startCodemodeJob(params);
+  if (op == "codemode.poll") return pollCodemodeJob(static_cast<int>(jsonInt(params, "jobId", 0)));
+  if (op == "codemode.dispose") {
+    disposeCodemodeJob(static_cast<int>(jsonInt(params, "jobId", 0)));
+    return std::nullopt;
+  }
+  if (op.rfind("sqlite.", 0) == 0) return sqlite.handle(op, params);
+  if (op == "session.setLabel") return callBridge(op, params);
+  if (op == "session.appendEntry" || op == "session.appendUsage" || op == "session.setName" || op == "session.new" ||
       op == "session.fork" || op == "session.navigateTree" || op == "session.switch" ||
       op == "host.reload" || op == "host.shutdown" || op == "host.sendMessage" ||
       op == "host.sendUserMessage" || op == "host.abort" || op == "host.compact" ||
       op == "model.set" || op == "thinking.set" || op == "tools.execute" ||
-      op == "settings.get" || op == "resources.refresh" || op == "sdk.streamSimple" ||
+      op == "settings.get" || op == "resources.refresh" ||
+      op == "mcp.manager" || op == "mcp.reconnect" || op == "mcp.resources.list" ||
+      op == "mcp.resources.read" || op == "mcp.update" || op == "sdk.streamSimple" ||
       op == "sdk.streamStart" || op == "sdk.streamPoll" || op == "sdk.streamAbort" ||
       op == "sdk.streamContinue" || op == "sdk.streamDispose") {
     if (op == "settings.get") {
@@ -3963,6 +4332,15 @@ Json PiExtHost::runHook(const std::string& eventName, const Json& event) const {
   }
 }
 
+Json PiExtHost::runUserBashHook(const Json& event) const {
+  if (!core_) return Json();
+  if ((!core_->loop || core_->loop->isStopped()) &&
+      (!core_->node || !core_->node->isRunning())) {
+    return Json();
+  }
+  return core_->dispatchHookOnLoop("user_bash", event, true);
+}
+
 void PiExtHost::emitEvent(const std::string& eventName, const Json& payload) {
   if (!core_) return;
   if (core_->node) {
@@ -3990,19 +4368,30 @@ bool PiExtHost::hasCommand(const std::string& invocationName) const {
 
 namespace {
 Json callGlobalJsonSync(PiExtHost::Core* core, const char* globalName,
-                        const std::vector<Json>& args) {
-  if (!core) return Json();
+                        const std::vector<Json>& args, int timeoutMs = 30000,
+                        bool strict = false) {
+  if (!core) {
+    if (strict) throw std::runtime_error("Extension host is not available");
+    return Json();
+  }
   if (core->node) {
-    if (!core->node->isRunning()) return Json();
+    if (!core->node->isRunning()) {
+      if (strict) throw std::runtime_error("Node extension runtime is not running");
+      return Json();
+    }
     Json list = Json::array();
     for (const auto& arg : args) list.push(arg);
-    return core->node->callGlobal(globalName, list, 30000);
+    if (strict) return core->node->callGlobalStrict(globalName, list, timeoutMs);
+    return core->node->callGlobal(globalName, list, timeoutMs);
   }
-  if (!core->loop || core->loop->isStopped()) return Json();
+  if (!core->loop || core->loop->isStopped()) {
+    if (strict) throw std::runtime_error("QuickJS extension runtime is not running");
+    return Json();
+  }
   return core->loop->callSync([&](JsRuntime& rt) -> Json {
     JsValue value = callGlobal(rt, globalName, args);
     if (JS_IsPromise(value.raw())) {
-      JsValue awaited = awaitJsValue(rt, std::move(value), 30000);
+      JsValue awaited = awaitJsValue(rt, std::move(value), timeoutMs);
       return rt.toJson(awaited);
     }
     return rt.toJson(value);
@@ -4020,6 +4409,108 @@ Json PiExtHost::routeVirtualModel(const Json& request) const {
     out.set("error", error.what());
     return out;
   }
+}
+
+std::vector<Json> PiExtHost::registeredFlags() const {
+  if (!core_) return {};
+  std::lock_guard<std::mutex> lock(core_->flagsMutex);
+  return core_->registeredFlags;
+}
+
+std::vector<Json> PiExtHost::registeredShortcuts() const {
+  if (!core_) return {};
+  std::lock_guard<std::mutex> lock(core_->flagsMutex);
+  return core_->registeredShortcuts;
+}
+
+std::vector<std::string> PiExtHost::applyFlagValues(
+    const std::map<std::string, std::optional<std::string>>& provided) {
+  std::vector<std::string> diagnostics;
+  if (!core_ || provided.empty()) return diagnostics;
+  std::vector<std::string> unknown;
+  std::lock_guard<std::mutex> lock(core_->flagsMutex);
+  for (const auto& entry : provided) {
+    const std::string& name = entry.first;
+    const Json* spec = nullptr;
+    for (const auto& flag : core_->registeredFlags) {
+      if (flag.stringOr("name") == name) {
+        spec = &flag;
+        break;
+      }
+    }
+    if (!spec) {
+      unknown.push_back("--" + name);
+      continue;
+    }
+    const std::string type = spec->stringOr("type", "boolean");
+    if (type == "string") {
+      if (!entry.second.has_value()) {
+        diagnostics.push_back("Extension flag --" + name + " requires a value");
+        continue;
+      }
+      core_->flagValues.set(name, *entry.second);
+    } else if (type == "boolean") {
+      core_->flagValues.set(name, true);
+    } else if (entry.second.has_value()) {
+      core_->flagValues.set(name, *entry.second);
+    } else {
+      core_->flagValues.set(name, true);
+    }
+  }
+  if (!unknown.empty()) {
+    std::string message = "Unknown option(s): ";
+    for (size_t i = 0; i < unknown.size(); ++i) {
+      if (i) message += ", ";
+      message += unknown[i];
+    }
+    diagnostics.push_back(message);
+  }
+  return diagnostics;
+}
+
+std::optional<std::vector<std::string>> PiExtHost::takePendingActiveTools() {
+  if (!core_) return std::nullopt;
+  std::lock_guard<std::mutex> lock(core_->hostMutex);
+  auto pending = std::move(core_->pendingActiveTools);
+  core_->pendingActiveTools.reset();
+  return pending;
+}
+
+Json PiExtHost::invokeShortcut(const std::string& shortcut, const Json& context) const {
+  if (!core_) return Json();
+  try {
+    return callGlobalJsonSync(core_.get(), "__pi_call_shortcut", {Json(shortcut), context});
+  } catch (const std::exception& error) {
+    core_->logLine(std::string("shortcut failed: ") + error.what());
+    Json out = Json::object();
+    out.set("error", error.what());
+    return out;
+  }
+}
+
+Json PiExtHost::executeUserBashOperations(
+    const std::string& handle, const std::string& command, const std::string& cwd,
+    CancelToken* cancel, const std::function<void(const std::string&)>& onData) const {
+  if (!core_) throw std::runtime_error("Extension host is not available");
+  std::string execId;
+  {
+    std::lock_guard<std::mutex> lock(core_->bashExecMutex);
+    execId = "bash_" + std::to_string(core_->nextBashExecId++);
+    core_->bashExecutions[execId] = Core::BashExecutionState{cancel, onData};
+  }
+  struct Cleanup {
+    PiExtHost::Core* core = nullptr;
+    std::string id;
+    ~Cleanup() {
+      if (!core) return;
+      std::lock_guard<std::mutex> lock(core->bashExecMutex);
+      core->bashExecutions.erase(id);
+    }
+  } cleanup{core_.get(), execId};
+  constexpr int kTimeoutMs = 24 * 60 * 60 * 1000;
+  return callGlobalJsonSync(
+      core_.get(), "__pi_run_user_bash_operations",
+      {Json(handle), Json(command), Json(cwd), Json(execId)}, kTimeoutMs, true);
 }
 
 std::vector<Json> PiExtHost::registeredProviders() const {

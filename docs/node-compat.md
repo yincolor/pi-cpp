@@ -43,6 +43,7 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 | `node:domain` / `node:trace_events` / `node:inspector` | 最小兼容实现（domain 事件包装、trace_events 开关对象、inspector Session/open/close/url 空操作） |
 | `node:async_hooks` | `AsyncLocalStorage`（run/getStore/enterWith/exit/disable）、`AsyncResource`、execution/triggerAsyncId、createHook 空实现 |
 | `node:diagnostics_channel` | `Channel`/`channel`/hasSubscribers/subscribe/unsubscribe、TracingChannel/tracingChannel |
+| `node:sqlite` | `DatabaseSync`（exec/prepare/close/isOpen）与 `StatementSync`（run/get/all/iterate）经宿主 SQLite 3.50.4 桥接，支持参数绑定、BLOB、changes/lastInsertRowid；无 backup/session/完整 statement 选项 |
 | `node:tty` | `isatty`（恒 false）、ReadStream/WriteStream 最小类 |
 | `node:v8` | serialize/deserialize（JSON 兼容）、getHeapStatistics/getHeapSpaceStatistics/cachedDataVersionTag/Default/Serializer/Deserializer 等最小实现 |
 | `node:vm` | createContext/isContext/runInThisContext/runInNewContext/runInContext/compileFunction/Script（基于 eval/new Function，非完整隔离 realm） |
@@ -52,7 +53,7 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 
 ## 2. 明确不支持（导入即抛 `ERR_PI_UNSUPPORTED`）
 
-`cluster`、`dgram`、`http2`、`repl`、`sqlite`、`wasi`。
+`cluster`、`dgram`、`http2`、`repl`、`wasi`。
 
 这些模块名（含 `node:` 与无前缀）注册为虚拟模块，求值即抛出带 `ERR_PI_UNSUPPORTED` 的异常。
 `process.binding`/`process.dlopen`/`process.exit`/`child_process.fork` 同样抛
@@ -119,7 +120,7 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 `trace_events`/`inspector` 已补齐基础实现；`punycode` 已改为原版 `punycode.js` 2.3.1，
 `path.matchesGlob` 已接入原版 minimatch 11.0.27（Vendored 到 `third_party/node-js/` 并随二进制嵌入，
 保留 MIT/BlueOak 许可文件）。仍待做：`dgram`/`cluster`/
-`http2`/`repl`/`sqlite`/`wasi`、`WebAssembly`（QuickJS 无解释器）、`tls.connect`、Windows
+`http2`/`repl`/`wasi`、`WebAssembly`（QuickJS 无解释器）、`tls.connect`、Windows
 socket、HTTP chunked/keep-alive 与 worker 完整语义。需要这些能力时建议使用
 `--extension-runtime node`。
 

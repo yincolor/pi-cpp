@@ -24,6 +24,8 @@ const char* kBootstrap = R"PIJS((function () {
     autocompleteProviders: [],
     terminalInputHandlers: new Map(),
     extProviders: {},
+    userBashOperations: new Map(),
+    nextUserBashOperationId: 1,
     nextHandlerId: 1,
     customs: new Map(),
     nextCustomId: 1,
@@ -1471,6 +1473,7 @@ class URL {
     });
     const callHost = (op, params) => piHost.call("ext.sync", op, params === undefined ? {} : params);
     const ctx = {
+      __piCodemodeHosted: true,
       cwd,
       mode: snap.mode || "rpc",
       hasUI: snap.hasUI === undefined ? true : !!snap.hasUI,
@@ -1504,8 +1507,21 @@ class URL {
         options: options === undefined ? null : options,
       })),
       appendEntry: (type, data) => { callHost("session.appendEntry", { type: String(type), data: data === undefined ? null : data }); },
+      appendUsage: (record) => {
+        const rec = record && typeof record === "object" ? record : {};
+        callHost("session.appendUsage", {
+          kind: rec.kind === undefined ? "extension" : String(rec.kind),
+          provider: rec.provider === undefined ? "" : String(rec.provider),
+          model: rec.model === undefined ? "" : String(rec.model),
+          usage: rec.usage && typeof rec.usage === "object" ? rec.usage : {},
+          note: rec.note === undefined || rec.note === null ? null : String(rec.note),
+        });
+      },
       setSessionName: (name) => { callHost("session.setName", { name: String(name) }); },
-      setLabel: () => {},
+      setLabel: (entryId, label) => { callHost("session.setLabel", {
+        entryId: entryId === undefined || entryId === null ? "" : String(entryId),
+        label: label === undefined || label === null ? null : String(label),
+      }); },
       executeTool: (name, args, options) => Promise.resolve(callHost("tools.execute", {
         name: String(name),
         args: args === undefined ? {} : args,
@@ -1732,6 +1748,10 @@ class URL {
           exposure: def.exposure,
           namespace: def.namespace,
           defaultActive: def.defaultActive,
+          promptSnippet: def.promptSnippet,
+          promptGuidelines: Array.isArray(def.promptGuidelines) ? def.promptGuidelines : undefined,
+          outputSchema: def.outputSchema,
+          reachesTools: def.reachesTools,
         });
       },
       registerCommand(name, options) {
@@ -1861,9 +1881,22 @@ class URL {
       appendEntry(type, data) {
         piHost.call("ext.sync", "session.appendEntry", { type: String(type), data: data === undefined ? null : data });
       },
+      appendUsage(record) {
+        const rec = record && typeof record === "object" ? record : {};
+        piHost.call("ext.sync", "session.appendUsage", {
+          kind: rec.kind === undefined ? "extension" : String(rec.kind),
+          provider: rec.provider === undefined ? "" : String(rec.provider),
+          model: rec.model === undefined ? "" : String(rec.model),
+          usage: rec.usage && typeof rec.usage === "object" ? rec.usage : {},
+          note: rec.note === undefined || rec.note === null ? null : String(rec.note),
+        });
+      },
       setSessionName(name) { piHost.call("ext.sync", "session.setName", { name: String(name) }); },
       getSessionName() { return piHost.call("ext.sync", "session.getName", {}) || ""; },
-      setLabel() {},
+      setLabel(entryId, label) { piHost.call("ext.sync", "session.setLabel", {
+        entryId: entryId === undefined || entryId === null ? "" : String(entryId),
+        label: label === undefined || label === null ? null : String(label),
+      }); },
       getModel() {
         const snap = piHost.call("ext.sync", "host.snapshot", {}) || {};
         return snap.model;
@@ -1968,6 +2001,33 @@ class URL {
     return await handler(args, ctx);
   }
 
+  async function callShortcut(shortcut, ctxJson) {
+    const key = String(shortcut || "").toLowerCase();
+    let match = null;
+    for (const ext of state.extensions) {
+      if (!ext || !Array.isArray(ext.shortcuts)) continue;
+      for (const item of ext.shortcuts) {
+        if (String(item.shortcut || "").toLowerCase() === key) {
+          match = { extIndex: ext.index, item };
+        }
+      }
+    }
+    if (!match) throw new Error("Unknown shortcut: " + key);
+    const handler = match.item.options && match.item.options.handler;
+    if (typeof handler !== "function") throw new Error("Shortcut has no handler: " + key);
+    const ctx = makeCtx(match.extIndex);
+    if (ctxJson && typeof ctxJson === "object") {
+      if (ctxJson.cwd !== undefined) ctx.cwd = ctxJson.cwd;
+      if (ctxJson.sessionId !== undefined) {
+        ctx.sessionId = ctxJson.sessionId;
+        ctx.sessionManager = Object.assign({}, ctx.sessionManager, {
+          getSessionId: () => ctxJson.sessionId || "",
+        });
+      }
+    }
+    return await handler(ctx);
+  }
+
   async function dispatchEvent(eventName, eventJson) {
     const event = eventJson && typeof eventJson === "object" ? Object.assign({}, eventJson) : {};
     event.type = eventName;
@@ -1989,6 +2049,27 @@ class URL {
       }
     }
     return true;
+  }
+
+  function isUserBashEventResult(value) {
+    if (!value || typeof value !== "object") return false;
+    const hasOperations = value.operations !== undefined;
+    const hasResult = value.result !== undefined;
+    if (hasOperations === hasResult) return false;
+    if (hasOperations) {
+      const operations = value.operations;
+      if (!operations || typeof operations !== "object") return false;
+      return typeof operations.exec === "function";
+    }
+    const result = value.result;
+    if (!result || typeof result !== "object") return false;
+    return typeof result.output === "string" &&
+      "exitCode" in result &&
+      (result.exitCode === undefined || typeof result.exitCode === "number") &&
+      typeof result.cancelled === "boolean" &&
+      typeof result.truncated === "boolean" &&
+      (result.fullOutputPath === undefined || typeof result.fullOutputPath === "string") &&
+      (result.fullOutputError === undefined || typeof result.fullOutputError === "string");
   }
 
   async function dispatchHook(eventName, eventJson) {
@@ -2148,10 +2229,15 @@ class URL {
           try {
             const result = await handler(event, ctx);
             if (result === undefined) continue;
-            if (!result || typeof result !== "object" || ((result.operations === undefined) === (result.result === undefined))) {
+            if (!isUserBashEventResult(result)) {
               throw new Error("Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object");
             }
-            return result;
+            if (result.operations !== undefined) {
+              const handle = "ub_" + (state.nextUserBashOperationId++);
+              state.userBashOperations.set(handle, result.operations);
+              return { operationsHandle: handle };
+            }
+            return { result: result.result };
           } catch (error) {
             try { piHost.call("ext.sync", "log.error", { message: "[" + ext.name + "] user_bash handler error: " + (error && error.stack ? error.stack : String(error)) }); } catch (_) {}
             throw error;
@@ -2243,9 +2329,76 @@ class URL {
     }
     return await record.route(req, makeCtx(record.extIndex));
   };
+  function userBashChunkToUtf8(data) {
+    if (typeof data === "string") return data;
+    if (data === undefined || data === null) return "";
+    try { return Buffer.from(data).toString("utf8"); } catch (_) {}
+    try {
+      if (data instanceof ArrayBuffer) return decodeUtf8(new Uint8Array(data));
+      if (ArrayBuffer.isView(data)) return decodeUtf8(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      return decodeUtf8(new Uint8Array(data));
+    } catch (_) {
+      return String(data);
+    }
+  }
+
+  async function runUserBashOperations(handle, command, cwd, execId) {
+    const key = String(handle);
+    const ops = state.userBashOperations.get(key);
+    if (!ops || typeof ops.exec !== "function") {
+      throw new Error("user_bash operations handle is not available");
+    }
+    state.userBashOperations.delete(key);
+    const controller = new AbortController();
+    const id = String(execId);
+    const checkCancelled = () => {
+      try {
+        if (piHost.call("ext.sync", "bash.isCancelled", { execId: id })) {
+          try { controller.abort(); } catch (_) {}
+        }
+      } catch (_) {}
+    };
+    checkCancelled();
+    if (controller.signal.aborted) return { exitCode: null, cancelled: true };
+    const timer = setInterval(checkCancelled, 25);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    const abortedPromise = new Promise((_, reject) => {
+      const onAbort = () => reject(new Error("aborted"));
+      if (controller.signal.aborted) onAbort();
+      else controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(() => ops.exec(String(command), String(cwd), {
+          onData: (data) => {
+            const text = userBashChunkToUtf8(data);
+            if (text.length > 0) {
+              piHost.call("ext.sync", "bash.onData", { execId: id, data: text });
+            }
+          },
+          signal: controller.signal,
+        })),
+        abortedPromise,
+      ]);
+      if (controller.signal.aborted) return { exitCode: null, cancelled: true };
+      if (!result || typeof result !== "object" ||
+          (result.exitCode !== undefined && result.exitCode !== null && typeof result.exitCode !== "number")) {
+        throw new Error("user_bash operations.exec must resolve to { exitCode: number | null }");
+      }
+      return { exitCode: result.exitCode === undefined ? null : result.exitCode, cancelled: false };
+    } catch (error) {
+      if (controller.signal.aborted) return { exitCode: null, cancelled: true };
+      throw error;
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
   globalThis.__pi_create_api = createApi;
+  globalThis.__pi_run_user_bash_operations = runUserBashOperations;
   globalThis.__pi_call_tool = callTool;
   globalThis.__pi_call_command = callCommand;
+  globalThis.__pi_call_shortcut = callShortcut;
   globalThis.__pi_dispatch_event = dispatchEvent;
   globalThis.__pi_dispatch_hook = dispatchHook;
   globalThis.__pi_render_custom = renderCustom;
@@ -5339,6 +5492,7 @@ export default { Text, Box, Spacer, Container, HStack, VStack, TruncatedText, In
 const char* kPiCodingAgent = R"PIJS(import { Text, Box, Container, Editor, CustomEditor } from "@earendil-works/pi-tui";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, streamSimple as aiStreamSimple, completeSimple as aiCompleteSimple, getCurrentSystemMessage as aiGetCurrentSystemMessage } from "@earendil-works/pi-ai";
+import { randomUUID as nodeRandomUUID } from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as nodePath from "node:path";
 import * as nodeUrl from "node:url";
@@ -5362,6 +5516,160 @@ export function wrapToolDefinitions(definitions, ctxFactory) {
   return (definitions || []).map((d) => wrapToolDefinition(d, ctxFactory));
 }
 export function getAgentDir() { return piHost.call("ext.sync", "host.getAgentDir", {}) || ""; }
+export const CURRENT_SESSION_VERSION = 3;
+export const VIRTUAL_MODEL_STATE_ENTRY = "pi.virtual-model-state";
+function nextMigrationId(byId) {
+  for (let i = 0; i < 100; i++) {
+    let id;
+    try { id = nodeRandomUUID().slice(0, 8); } catch (_) { id = ""; }
+    if (!id) id = Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0");
+    if (!byId.has(id)) return id;
+  }
+  try { return nodeRandomUUID(); } catch (_) { return makeSessionId(); }
+}
+function migrateV1ToV2(entries) {
+  const ids = new Set();
+  let prevId = null;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "session") { entry.version = 2; continue; }
+    entry.id = nextMigrationId(ids);
+    entry.parentId = prevId;
+    prevId = entry.id;
+    ids.add(entry.id);
+    if (entry.type === "compaction" && typeof entry.firstKeptEntryIndex === "number") {
+      const target = entries[entry.firstKeptEntryIndex];
+      if (target && target.type !== "session") entry.firstKeptEntryId = target.id;
+      delete entry.firstKeptEntryIndex;
+    }
+  }
+}
+function migrateV2ToV3(entries) {
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "session") { entry.version = 3; continue; }
+    if (entry.type === "message" && entry.message && entry.message.role === "hookMessage") entry.message.role = "custom";
+  }
+}
+export function migrateSessionEntries(entries) {
+  if (!Array.isArray(entries)) return;
+  const header = entries.find((e) => e && e.type === "session");
+  const version = header && typeof header.version === "number" ? header.version : 1;
+  if (version >= CURRENT_SESSION_VERSION) return;
+  if (version < 2) migrateV1ToV2(entries);
+  if (version < 3) migrateV2ToV3(entries);
+}
+export function getLatestCompactionEntry(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i] && list[i].type === "compaction") return list[i];
+  }
+  return null;
+}
+export function buildContextEntries(entries, leafId, byId) {
+  return projectionContextEntries(entries, leafId, byId);
+}
+export function createSyntheticSourceInfo(path, options) {
+  const opts = options || {};
+  return Object.assign({
+    path,
+    source: opts.source,
+    scope: opts.scope === undefined ? "temporary" : opts.scope,
+    origin: opts.origin === undefined ? "top-level" : opts.origin,
+    baseDir: opts.baseDir,
+  }, opts.changelogPath ? { changelogPath: opts.changelogPath } : {});
+}
+export function readStoredCredential(providerId, authPath = nodePath.join(getAgentDir(), "auth.json")) {
+  try {
+    const raw = String(nodeFs.readFileSync(String(authPath), "utf-8")).replace(/^\uFEFF/, "");
+    const data = JSON.parse(raw);
+    return data ? data[String(providerId)] : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+function trustCanonicalPath(path) {
+  try {
+    const resolved = nodePath.resolve(String(path));
+    return nodeFs.existsSync(resolved) ? nodeFs.realpathSync(resolved) : resolved;
+  } catch (_) {
+    return nodePath.resolve(String(path));
+  }
+}
+export function hasTrustRequiringProjectResources(cwd) {
+  const env = typeof process !== "undefined" && process.env ? process.env : {};
+  const home = trustCanonicalPath(env.HOME || env.USERPROFILE || "");
+  const userAgentsSkills = home ? nodePath.join(home, ".agents", "skills") : "";
+  let current = trustCanonicalPath(cwd || ".");
+  const names = ["settings.json", "mcp.json", "packages.json", "packages", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md"];
+  for (const dir of [CONFIG_DIR_NAME, ".pi-cpp"]) {
+    for (const name of names) {
+      try { if (nodeFs.existsSync(nodePath.join(current, dir, name))) return true; } catch (_) {}
+    }
+  }
+  const pathsEqual = (a, b) => process.platform === "win32" ? String(a).toLowerCase() === String(b).toLowerCase() : String(a) === String(b);
+  while (true) {
+    const agentsSkills = nodePath.join(current, ".agents", "skills");
+    try {
+      if (nodeFs.existsSync(agentsSkills) && (!userAgentsSkills || !pathsEqual(trustCanonicalPath(agentsSkills), userAgentsSkills))) return true;
+    } catch (_) {}
+    const parent = nodePath.dirname(current);
+    if (!parent || parent === current) return false;
+    current = parent;
+  }
+}
+export function createLocalBashOperations(options) {
+  return {
+    exec: async (command, cwd, execOptions) => {
+      const opts = execOptions && typeof execOptions === "object" ? execOptions : {};
+      const onData = opts.onData;
+      const signal = opts.signal;
+      const timeout = opts.timeout;
+      const env = opts.env;
+      if (signal && signal.aborted) throw new Error("aborted");
+      const shellConfig = getShellConfig(options && options.shellPath ? options.shellPath : undefined);
+      const childEnv = Object.assign({}, (typeof process !== "undefined" && process.env) ? process.env : {}, env || {});
+      const child = nodeChildProcess.spawn(shellConfig.shell, [...shellConfig.args, String(command)], {
+        cwd: cwd || undefined, env: childEnv, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+      });
+      let timeoutHandle = null;
+      let timedOut = false;
+      let onAbort = null;
+      try {
+        if (typeof onData === "function") {
+          const handler = (chunk) => { try { onData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); } catch (_) {} };
+          if (child.stdout && typeof child.stdout.on === "function") child.stdout.on("data", handler);
+          if (child.stderr && typeof child.stderr.on === "function") child.stderr.on("data", handler);
+        }
+        if (timeout !== undefined && timeout !== null) {
+          const seconds = Number(timeout);
+          if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("Invalid timeout: must be a finite number of seconds");
+          timeoutHandle = setTimeout(() => { timedOut = true; try { child.kill("SIGTERM"); } catch (_) {} }, Math.min(2147483647, seconds * 1000));
+        }
+        onAbort = () => { try { child.kill("SIGTERM"); } catch (_) {} };
+        if (signal) {
+          if (signal.aborted) onAbort();
+          else if (typeof signal.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true });
+        }
+        const finished = await new Promise((resolve, reject) => {
+          let settled = false;
+          const done = (fn, value) => { if (settled) return; settled = true; fn(value); };
+          if (!child || typeof child.on !== "function") { done(reject, new Error("spawn failed")); return; }
+          child.on("error", (err) => done(reject, err));
+          child.on("close", (code, sig) => done(resolve, { code, signal: sig }));
+        });
+        if (signal && signal.aborted) throw new Error("aborted");
+        if (timedOut) throw new Error("timeout:" + String(timeout));
+        let exitCode = finished.code;
+        if (exitCode === null || exitCode === undefined) exitCode = finished.signal ? 128 : 1;
+        return { exitCode };
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (signal && onAbort && typeof signal.removeEventListener === "function") { try { signal.removeEventListener("abort", onAbort); } catch (_) {} }
+      }
+    },
+  };
+}
 export function buildSessionContext(entries, leafId, byId) {
   const list = Array.isArray(entries) ? entries : [];
   let chain = list;
@@ -6305,6 +6613,40 @@ export class SettingsManager {
   getAllModelThinkingLevels() { return this._settings.modelThinkingLevels || {}; }
   getEnabledModels() { return Array.isArray(this._settings.enabledModels) ? this._settings.enabledModels.slice() : []; }
   getSessionDir() { return this._settings.sessionDir || this.options.sessionDir || ""; }
+  _packagesFile(scope) {
+    const base = scope === "project" ? nodePath.join(this.cwd || process.cwd(), CONFIG_DIR_NAME || ".pi") : this.agentDir;
+    return base ? nodePath.join(base, "settings.json") : "";
+  }
+  _readSettingsFile(scope) {
+    const file = this._packagesFile(scope);
+    try {
+      if (!file || !nodeFs.existsSync(file)) return {};
+      const parsed = JSON.parse(String(nodeFs.readFileSync(file, "utf-8")).replace(/^\uFEFF/, ""));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) { return {}; }
+  }
+  _writeSettingsFile(scope, patch) {
+    const file = this._packagesFile(scope);
+    if (!file) return false;
+    const data = Object.assign({}, this._readSettingsFile(scope), patch || {});
+    const dir = nodePath.dirname(file);
+    if (dir && !nodeFs.existsSync(dir)) nodeFs.mkdirSync(dir, { recursive: true });
+    nodeFs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", "utf-8");
+    return true;
+  }
+  getPackages() { return Array.isArray(this._settings.packages) ? this._settings.packages.slice() : []; }
+  setPackages(packages) {
+    const value = Array.isArray(packages) ? packages.slice() : [];
+    this._settings = Object.assign({}, this._settings, { packages: value });
+    this._global = Object.assign({}, this._global, { packages: value });
+    this._writeSettingsFile("user", { packages: value });
+  }
+  setProjectPackages(packages) {
+    if (!this.isProjectTrusted()) throw new Error("Project is not trusted; refusing to write project packages");
+    const value = Array.isArray(packages) ? packages.slice() : [];
+    this._project = Object.assign({}, this._project, { packages: value });
+    this._writeSettingsFile("project", { packages: value });
+  }
   getExtensions() { return this._global.extensions || []; }
   getSkills() { return this._global.skills || []; }
   getPrompts() { return this._global.prompts || []; }
@@ -6919,23 +7261,239 @@ export function createToolSearchExtension() {
     });
   };
 }
+function __piCodemodeShapeResult(payload, inlineBudget, title) {
+  const value = payload && payload.hasValue ? payload.value : undefined;
+  const logs = payload && Array.isArray(payload.logs) ? payload.logs : [];
+  const toolCalls = payload && Array.isArray(payload.toolCalls) ? payload.toolCalls : [];
+  let content;
+  if (!payload || !payload.hasValue || value === undefined) content = logs.length ? [{ type: "text", text: logs.join("\n") }] : [{ type: "text", text: "" }];
+  else if (typeof value === "string") content = [{ type: "text", text: value }];
+  else if (value && typeof value === "object" && (value.type === "text" || value.type === "image")) content = [value];
+  else if (Array.isArray(value) && value.length > 0 && value.every((item) => item && (item.type === "text" || item.type === "image"))) content = value;
+  else content = [{ type: "text", text: (() => { try { return JSON.stringify(value, null, 2); } catch (_) { return String(value); } })() }];
+  if (logs.length && payload && payload.hasValue && value !== undefined) content = [...content, { type: "text", text: logs.join("\n") }];
+  let total = content.reduce((sum, item) => sum + (item && item.type === "text" ? String(item.text || "").length : 0), 0);
+  let truncated = false;
+  if (total > inlineBudget) {
+    let budget = inlineBudget;
+    content = content.map((item) => {
+      if (!item || item.type !== "text") return item;
+      const textValue = String(item.text || "");
+      if (textValue.length <= budget) { budget -= textValue.length; return item; }
+      const kept = textValue.slice(0, Math.max(0, budget));
+      budget = 0;
+      return { type: "text", text: kept + "\n[codemode output truncated]" };
+    });
+    truncated = true;
+  }
+  return { content, details: { toolCalls, logs, truncated, title } };
+}
+async function __piRunHostedCodemode(pi, input, onUpdate, inlineBudget, opts) {
+  const allTools = (typeof pi.getAllTools === "function" ? pi.getAllTools() : []) || [];
+  const callable = allTools.filter((tool) => tool && tool.name !== "codemode" && tool.exposure !== "hidden");
+  const snapshot = typeof hostSnapshot === "function" ? hostSnapshot() : {};
+  const flags = typeof pi.getFlags === "function" ? pi.getFlags() : [];
+  const flagValues = {};
+  for (const flag of (Array.isArray(flags) ? flags : [])) {
+    if (flag && flag.name && flag.defaultValue !== undefined) flagValues[String(flag.name)] = flag.defaultValue;
+  }
+  const activeTools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
+  if (typeof onUpdate === "function") {
+    try { onUpdate({ content: [{ type: "text", text: "Running codemode script..." }], details: { running: true } }); } catch (_) {}
+  }
+  const started = piHost.call("ext.sync", "codemode.start", {
+    code: String(input.code === undefined ? "" : input.code),
+    title: input.title,
+    tools: callable,
+    models: snapshot && snapshot.models ? snapshot.models : [],
+    activeTools: Array.isArray(activeTools) ? activeTools : [],
+    flags: Array.isArray(flags) ? flags : [],
+    flagValues,
+    settings: typeof pi.getSettings === "function" ? pi.getSettings() : {},
+    mcpServers: typeof pi.getMcpServers === "function" ? pi.getMcpServers() : [],
+    commands: typeof pi.getCommands === "function" ? pi.getCommands() : [],
+    cwd: typeof pi.getCwd === "function" ? pi.getCwd() : (snapshot && snapshot.cwd ? snapshot.cwd : ""),
+    timeoutMs: opts && typeof opts.timeoutMs === "number" ? opts.timeoutMs : 30000,
+    memoryLimitMb: opts && typeof opts.memoryLimitMb === "number" ? opts.memoryLimitMb : 256,
+  }) || {};
+  const jobId = started.jobId;
+  if (!jobId) throw new Error("codemode: failed to start isolated worker");
+  let state;
+  try {
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      state = piHost.call("ext.sync", "codemode.poll", { jobId });
+      if (!state || state.done) break;
+    }
+  } finally {
+    try { piHost.call("ext.sync", "codemode.dispose", { jobId }); } catch (_) {}
+  }
+  if (!state || !state.ok) throw new Error((state && state.error) || "codemode: script failed");
+  return __piCodemodeShapeResult(state.result || {}, inlineBudget, input.title);
+}
 export function createCodemodeExtension(options) {
   const opts = options || {};
+  const inlineBudget = typeof opts.inlineBudget === "number" && opts.inlineBudget > 0 ? opts.inlineBudget : 64 * 1024;
   return (pi) => {
+    const storeData = new Map();
     pi.registerTool({
       name: "codemode",
       label: "codemode",
-      description: "Execute JavaScript that calls other tools through nested tool calls. (pi-cpp extension SDK: execution is not supported in extension sessions.)",
+      description: "Execute JavaScript in the extension realm. Scripts can call other tools with await tools.<name>(args), return text(...)/image(...), use console, store/load, api, searchTools, describeTool, describeNamespace and exit().",
       promptSnippet: "Run JavaScript that composes tool calls",
       parameters: {
         type: "object",
-        properties: { code: { type: "string", description: "Raw JavaScript source." } },
+        properties: {
+          code: { type: "string", description: "JavaScript source. Top-level await and return are supported." },
+          title: { type: "string", description: "Optional short title for the execution." },
+        },
         required: ["code"],
       },
       exposure: "model-only",
       defaultActive: false,
-      async execute() {
-        throw new Error("pi-cpp: codemode tool execution is not supported in extension sessions");
+      async execute(_toolCallId, params, _signal, onUpdate, ctx) {
+        const input = params || {};
+        const code = String(input.code === undefined ? "" : input.code);
+        if (!code.trim()) throw new Error("codemode: code must not be empty");
+        if (!ctx || typeof ctx.executeTool !== "function") throw new Error("codemode: tool execution context is unavailable");
+        if (ctx.__piCodemodeHosted && typeof piHost !== "undefined" && typeof piHost.call === "function") {
+          return await __piRunHostedCodemode(pi, input, onUpdate, inlineBudget, opts);
+        }
+        const allTools = (typeof pi.getAllTools === "function" ? pi.getAllTools() : []) || [];
+        const callable = allTools.filter((tool) => tool && tool.name !== "codemode" && tool.exposure !== "hidden");
+        const toolByName = new Map();
+        for (const tool of callable) toolByName.set(String(tool.name), tool);
+        const toolCalls = [];
+        const logs = [];
+        const snapshot = typeof hostSnapshot === "function" ? hostSnapshot() : {};
+        const models = snapshot && snapshot.models ? snapshot.models : [];
+        const extractText = (result) => {
+          if (!result || !Array.isArray(result.content)) return "";
+          return result.content.map((item) => item && item.type === "text" ? String(item.text || "") : "").filter(Boolean).join("\n");
+        };
+        const unwrapResult = (result) => {
+          if (!result || typeof result !== "object") return result;
+          if (result.isError) throw new Error(extractText(result) || "tool execution failed");
+          const content = Array.isArray(result.content) ? result.content : [];
+          if (content.length === 0) return result.details;
+          if (content.every((item) => item && item.type === "text")) return content.map((item) => String(item.text || "")).join("\n");
+          if (content.length === 1) return content[0];
+          return content;
+        };
+        const resolveToolPath = (parts) => {
+          const names = [
+            parts.join("."), parts.join("__"), parts.join("_"), parts.join("-"),
+            parts.join("/"), parts[parts.length - 1],
+          ];
+          for (const candidate of names) if (candidate && toolByName.has(candidate)) return candidate;
+          const last = String(parts[parts.length - 1] || "");
+          for (const name of toolByName.keys()) {
+            if (name === last || name.endsWith("." + last) || name.endsWith("__" + last) || name.endsWith("_" + last)) return name;
+          }
+          return names[0] || last;
+        };
+        const executeTool = async (name, args) => {
+          toolCalls.push({ name, args: args === undefined ? {} : args });
+          const raw = await ctx.executeTool(name, args === undefined || args === null ? {} : args);
+          return unwrapResult(raw);
+        };
+        const makeToolProxy = (pathParts) => {
+          const call = async (args) => await executeTool(resolveToolPath(pathParts), args);
+          return new Proxy(call, {
+            get(target, prop) {
+              if (prop in target) return target[prop];
+              if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
+              return makeToolProxy([...pathParts, prop]);
+            },
+          });
+        };
+        const toolsProxy = new Proxy({}, {
+          get(_target, prop) {
+            if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
+            return makeToolProxy([prop]);
+          },
+        });
+        const text = (value) => ({ type: "text", text: typeof value === "string" ? value : (value === undefined ? "" : JSON.stringify(value)) });
+        const image = (data, mimeType) => {
+          if (data && typeof data === "object" && !Array.isArray(data)) return Object.assign({ type: "image" }, data);
+          return { type: "image", data: String(data === undefined ? "" : data), mimeType: mimeType || "image/png" };
+        };
+        const exit = (code) => {
+          const value = code === undefined ? 1 : code;
+          const error = new Error("codemode exited with code " + value);
+          error.codemodeExit = true;
+          error.exitCode = value;
+          throw error;
+        };
+        const consoleProxy = {
+          log: (...args) => { logs.push(args.map((arg) => typeof arg === "string" ? arg : (() => { try { return JSON.stringify(arg); } catch (_) { return String(arg); } })()).join(" ")); },
+          info: (...args) => consoleProxy.log(...args),
+          warn: (...args) => consoleProxy.log(...args),
+          error: (...args) => consoleProxy.log(...args),
+        };
+        const store = function(key, value) {
+          if (arguments.length >= 2) { storeData.set(key, value); return value; }
+          return storeData.get(key);
+        };
+        const load = (key) => storeData.get(key);
+        const searchTools = (query) => {
+          const terms = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
+          const scored = [];
+          for (const tool of callable) {
+            const haystack = (String(tool.name || "") + " " + String(tool.description || "")).toLowerCase();
+            let score = 0;
+            for (const term of terms) {
+              if (String(tool.name || "").toLowerCase().includes(term)) score += 4;
+              if (haystack.includes(term)) score += 1;
+            }
+            if (terms.length === 0 || score > 0) scored.push({ tool, score });
+          }
+          scored.sort((a, b) => b.score - a.score || String(a.tool.name).localeCompare(String(b.tool.name)));
+          return scored.map((item) => item.tool);
+        };
+        const describeTool = (name) => toolByName.get(String(name));
+        const describeNamespace = (namespace) => {
+          const prefix = String(namespace || "");
+          return callable.filter((tool) => String(tool.namespace || "") === prefix || String(tool.name || "").startsWith(prefix + ".") || String(tool.name || "").startsWith(prefix + "__") || String(tool.name || "").startsWith(prefix + "_"));
+        };
+        const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
+        const paramNames = ["tools", "text", "image", "exit", "console", "store", "load", "api", "searchTools", "describeTool", "describeNamespace", "models"];
+        const body = "\"use strict\";\nconst __codemode = async () => {\n" + code + "\n};\nreturn await __codemode();";
+        let fn;
+        try { fn = new AsyncFunction(...paramNames, body); }
+        catch (error) { throw new Error("codemode: failed to compile script: " + (error && error.message ? error.message : String(error))); }
+        if (typeof onUpdate === "function") {
+          try { onUpdate({ content: [{ type: "text", text: "Running codemode script..." }], details: { running: true } }); } catch (_) {}
+        }
+        let result;
+        try {
+          result = await fn(toolsProxy, text, image, exit, consoleProxy, store, load, pi, searchTools, describeTool, describeNamespace, models);
+        } catch (error) {
+          if (error && error.codemodeExit) throw new Error(error.message);
+          throw error;
+        }
+        let content;
+        if (result === undefined) content = logs.length ? [{ type: "text", text: logs.join("\n") }] : [{ type: "text", text: "" }];
+        else if (typeof result === "string") content = [{ type: "text", text: result }];
+        else if (result && typeof result === "object" && (result.type === "text" || result.type === "image")) content = [result];
+        else if (Array.isArray(result) && result.length > 0 && result.every((item) => item && (item.type === "text" || item.type === "image"))) content = result;
+        else content = [{ type: "text", text: (() => { try { return JSON.stringify(result, null, 2); } catch (_) { return String(result); } })() }];
+        if (logs.length && result !== undefined) content = [...content, { type: "text", text: logs.join("\n") }];
+        let total = content.reduce((sum, item) => sum + (item && item.type === "text" ? String(item.text || "").length : 0), 0);
+        let truncated = false;
+        if (total > inlineBudget) {
+          let budget = inlineBudget;
+          content = content.map((item) => {
+            if (!item || item.type !== "text") return item;
+            const value = String(item.text || "");
+            if (value.length <= budget) { budget -= value.length; return item; }
+            const kept = value.slice(0, Math.max(0, budget));
+            budget = 0;
+            return { type: "text", text: kept + "\n[codemode output truncated]" };
+          });
+          truncated = true;
+        }
+        return { content, details: { toolCalls, logs, truncated, title: input.title } };
       },
     });
     if (typeof pi.on === "function") {
@@ -6992,6 +7550,30 @@ export function loadMcpConfig(options) {
   if (projectConfig) out.projectConfig = projectConfig;
   return out;
 }
+function writeMcpServerPatch(entry, patch) {
+  const file = entry && (entry.override || entry.source);
+  if (!file) return false;
+  let data = {};
+  try {
+    if (nodeFs.existsSync(file)) {
+      const parsed = JSON.parse(String(nodeFs.readFileSync(file, "utf-8")).replace(/^\uFEFF/, ""));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed;
+    }
+  } catch (_) { return false; }
+  if (!data.mcpServers || typeof data.mcpServers !== "object" || Array.isArray(data.mcpServers)) data.mcpServers = {};
+  const current = data.mcpServers[entry.name] && typeof data.mcpServers[entry.name] === "object" ? data.mcpServers[entry.name] : {};
+  data.mcpServers[entry.name] = Object.assign({}, current, patch || {});
+  const dir = nodePath.dirname(file);
+  try {
+    if (dir && !nodeFs.existsSync(dir)) nodeFs.mkdirSync(dir, { recursive: true });
+    nodeFs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", "utf-8");
+    return true;
+  } catch (_) { return false; }
+}
+function mcpHostCall(pi, op, args) {
+  try { return piHost.call("ext.sync", op, args || {}); }
+  catch (error) { return { isError: true, content: [{ type: "text", text: String(error && error.message || error) }] }; }
+}
 export function createMcpExtension(options) {
   const opts = options || {};
   return (pi) => {
@@ -7010,20 +7592,167 @@ export function createMcpExtension(options) {
     for (const error of loaded.errors || []) {
       try { piHost.call("ext.sync", "log.error", { message: "mcp config: " + String(error) }); } catch (_) {}
     }
-    if (typeof pi.registerMcpServer === "function") {
-      for (const entry of loaded.servers || []) {
-        if (!entry || !entry.name || !entry.config) continue;
-        try { pi.registerMcpServer(entry.name, entry.config); }
-        catch (_) {}
+    const entries = loaded.servers || [];
+    const findEntry = (name) => entries.find((entry) => entry && entry.name === name);
+    const applyEntry = (entry) => {
+      if (!entry || !entry.name || !entry.config) return;
+      if (typeof pi.unregisterMcpServer === "function") { try { pi.unregisterMcpServer(entry.name); } catch (_) {} }
+      const enabled = entry.config.enabled !== false;
+      const exposure = entry.config.exposure || "codemode";
+      if (enabled && exposure !== "hidden" && typeof pi.registerMcpServer === "function") {
+        try { pi.registerMcpServer(entry.name, entry.config); } catch (_) {}
       }
+    };
+    for (const entry of entries) applyEntry(entry);
+    const managerStatus = () => {
+      const state = mcpHostCall(pi, "mcp.manager", {});
+      if (state && Array.isArray(state.servers)) return state;
+      return { servers: [] };
+    };
+    const statusFor = (name) => {
+      const state = managerStatus();
+      return (state.servers || []).find((item) => item && (item.name === name || item.server === name));
+    };
+    const formatStatus = () => {
+      const state = managerStatus();
+      const lines = [];
+      for (const error of loaded.errors || []) lines.push("Config error: " + String(error));
+      for (const entry of entries) {
+        const st = statusFor(entry.name);
+        const status = st ? (st.state || (st.connected ? "connected" : "disconnected")) : (entry.config.enabled === false ? "disabled" : "configured");
+        const tools = st && st.toolCount !== undefined ? ` tools=${st.toolCount}` : "";
+        const exposure = entry.config.exposure || "codemode";
+        lines.push(`- ${entry.name} [${entry.scope || "config"}] ${status} exposure=${exposure}${tools}` + (st && st.error ? ` error=${st.error}` : ""));
+      }
+      return lines.length ? lines.join("\n") : "No MCP servers configured.";
+    };
+    const persistEntry = (entry, patch) => {
+      const merged = Object.assign({}, entry.config || {}, patch || {});
+      if (writeMcpServerPatch(entry, patch || {})) entry.config = merged;
+      else entry.config = merged;
+      applyEntry(entry);
+      return formatStatus();
+    };
+    const resolveServer = async (name, ctx) => {
+      if (name) {
+        const entry = findEntry(name);
+        if (!entry) throw new Error("Unknown MCP server: " + name);
+        return entry;
+      }
+      if (entries.length === 1) return entries[0];
+      if (ctx && ctx.ui && ctx.ui.select && entries.length > 1) {
+        const labels = entries.map((entry) => entry.name);
+        const picked = await ctx.ui.select("Select MCP server", labels);
+        const idx = labels.indexOf(picked);
+        if (idx >= 0) return entries[idx];
+      }
+      throw new Error("Please specify an MCP server name");
+    };
+    const openManager = async (ctx) => {
+      while (true) {
+        const state = managerStatus();
+        const labels = entries.map((entry) => {
+          const st = (state.servers || []).find((item) => item && item.name === entry.name);
+          const status = st ? (st.state || (st.connected ? "connected" : "disconnected")) : (entry.config.enabled === false ? "disabled" : "configured");
+          return `${entry.name} [${status}] exposure=${entry.config.exposure || "codemode"}`;
+        });
+        const choice = await ctx.ui.select("MCP servers", [...labels, "Done"]);
+        if (!choice || choice === "Done") return;
+        const idx = labels.indexOf(choice);
+        if (idx < 0) continue;
+        const entry = entries[idx];
+        const action = await ctx.ui.select(entry.name, ["Status", "Tools", "Reconnect", "Toggle enabled", "Exposure", "Done"]);
+        if (!action || action === "Done") continue;
+        if (action === "Status") {
+          const st = statusFor(entry.name) || {};
+          await ctx.ui.notify(`${entry.name}: ${JSON.stringify(st)}`, "info");
+        } else if (action === "Tools") {
+          const st = statusFor(entry.name) || {};
+          const names = (st.tools || []).map((tool) => typeof tool === "string" ? tool : (tool && tool.name ? tool.name : String(tool)));
+          await ctx.ui.notify(names.length ? names.join("\n") : "No tools", "info");
+        } else if (action === "Reconnect") {
+          mcpHostCall(pi, "mcp.reconnect", { name: entry.name });
+          await ctx.ui.notify("Reconnect requested for " + entry.name, "info");
+        } else if (action === "Toggle enabled") {
+          const nextEnabled = entry.config.enabled === false;
+          persistEntry(entry, { enabled: nextEnabled });
+          await ctx.ui.notify(`${entry.name} ${nextEnabled ? "enabled" : "disabled"}`, "info");
+        } else if (action === "Exposure") {
+          const choices = ["direct", "deferred", "codemode", "hidden"];
+          const picked = await ctx.ui.select("Exposure for " + entry.name, choices);
+          if (picked) persistEntry(entry, { exposure: picked });
+        }
+      }
+    };
+    if (typeof pi.registerTool === "function") {
+      pi.registerTool({
+        name: "list_mcp_resources",
+        label: "List MCP Resources",
+        description: "List resources exposed by connected MCP servers. Optionally filter by server and pass a pagination cursor.",
+        exposure: "direct",
+        parameters: { type: "object", properties: { server: { type: "string", description: "Optional MCP server name" }, cursor: { type: "string", description: "Pagination cursor" } } },
+        async execute(toolCallId, params) {
+          return mcpHostCall(pi, "mcp.resources.list", Object.assign({}, params || {}, { templates: false }));
+        },
+      });
+      pi.registerTool({
+        name: "list_mcp_resource_templates",
+        label: "List MCP Resource Templates",
+        description: "List resource templates exposed by connected MCP servers. Optionally filter by server and pass a pagination cursor.",
+        exposure: "direct",
+        parameters: { type: "object", properties: { server: { type: "string", description: "Optional MCP server name" }, cursor: { type: "string", description: "Pagination cursor" } } },
+        async execute(toolCallId, params) {
+          return mcpHostCall(pi, "mcp.resources.list", Object.assign({}, params || {}, { templates: true }));
+        },
+      });
+      pi.registerTool({
+        name: "read_mcp_resource",
+        label: "Read MCP Resource",
+        description: "Read a resource from an MCP server by server name and URI.",
+        exposure: "direct",
+        parameters: { type: "object", properties: { server: { type: "string", description: "MCP server name" }, uri: { type: "string", description: "Resource URI" } }, required: ["server", "uri"] },
+        async execute(toolCallId, params) {
+          return mcpHostCall(pi, "mcp.resources.read", params || {});
+        },
+      });
     }
     if (typeof pi.registerCommand === "function") {
       pi.registerCommand("mcp", {
-        description: "List configured MCP servers",
-        async handler() {
-          const servers = loaded.servers || [];
-          const text = servers.length === 0 ? "No MCP servers configured." : servers.map((entry) => `- ${entry.name} (${entry.scope || "config"})`).join("\n");
-          return text;
+        description: "Manage MCP servers (status, tools, reconnect, enable/disable, exposure)",
+        async handler(args, ctx) {
+          const tokens = String(args || "").trim().split(/\s+/).filter(Boolean);
+          const sub = tokens[0] || "";
+          if (!sub) {
+            if (ctx && ctx.mode === "tui" && ctx.ui && ctx.ui.select) return openManager(ctx);
+            return formatStatus();
+          }
+          if (sub === "status" || sub === "list") return formatStatus();
+          if (sub === "reconnect") {
+            const name = tokens[1] || (entries.length === 1 ? entries[0].name : "");
+            if (name && !findEntry(name)) throw new Error("Unknown MCP server: " + name);
+            mcpHostCall(pi, "mcp.reconnect", { name });
+            return "MCP reconnect requested" + (name ? " for " + name : "");
+          }
+          if (sub === "enable" || sub === "disable") {
+            const entry = await resolveServer(tokens[1], ctx);
+            return persistEntry(entry, { enabled: sub === "enable" });
+          }
+          if (sub === "exposure") {
+            const entry = await resolveServer(tokens[1], ctx);
+            const value = tokens[2];
+            if (!["direct", "deferred", "codemode", "hidden"].includes(value)) throw new Error("Usage: /mcp exposure <server> direct|deferred|codemode|hidden");
+            return persistEntry(entry, { exposure: value });
+          }
+          if (sub === "tools") {
+            const entry = await resolveServer(tokens[1], ctx);
+            const st = statusFor(entry.name) || {};
+            const names = (st.tools || []).map((tool) => typeof tool === "string" ? tool : (tool && tool.name ? tool.name : String(tool)));
+            return names.length ? names.join("\n") : "No tools";
+          }
+          if (sub === "login" || sub === "logout") {
+            return "Use `pi-cpp mcp " + sub + " [server]` in a terminal for OAuth sign-in/out.";
+          }
+          throw new Error("Usage: /mcp [status|tools|reconnect|enable|disable|exposure] [server]");
         },
       });
     }
@@ -8052,6 +8781,27 @@ export class ExtensionRunner {
         try {
           const result = await handler(event, ctx);
           if (result === undefined) continue;
+          let valid = false;
+          if (result && typeof result === "object") {
+            const hasOperations = result.operations !== undefined;
+            const hasResult = result.result !== undefined;
+            if (hasOperations !== hasResult) {
+              if (hasOperations) {
+                valid = !!result.operations && typeof result.operations === "object" && typeof result.operations.exec === "function";
+              } else {
+                const r = result.result;
+                valid = !!r && typeof r === "object" &&
+                  typeof r.output === "string" && "exitCode" in r &&
+                  (r.exitCode === undefined || typeof r.exitCode === "number") &&
+                  typeof r.cancelled === "boolean" && typeof r.truncated === "boolean" &&
+                  (r.fullOutputPath === undefined || typeof r.fullOutputPath === "string") &&
+                  (r.fullOutputError === undefined || typeof r.fullOutputError === "string");
+              }
+            }
+          }
+          if (!valid) {
+            throw new Error("Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object");
+          }
           return result;
         } catch (error) {
           this.emitError({ extensionPath: ext.path, event: "user_bash", error: error && error.message ? error.message : String(error), stack: error && error.stack });
@@ -8962,12 +9712,58 @@ export class DefaultPackageManager {
     }
     return out;
   }
-  async resolve() {
+  async resolve(onMissing) {
     const entries = [];
     if (this._isTrusted()) entries.push(...this._configuredEntries("project"));
     entries.push(...this._configuredEntries("user"));
-    this._resolved = this._resolveEntries(entries);
+    let resolved = this._resolveEntries(entries);
+    if (typeof onMissing === "function" && resolved.installFailures.length) {
+      let installedAny = false;
+      for (const failure of resolved.installFailures.slice()) {
+        const action = await onMissing(failure.source);
+        if (action === "skip") continue;
+        if (action === "error") throw new Error("Package is not installed: " + failure.source);
+        if (action === "install") {
+          await this.install(failure.source, { local: failure.scope === "project" });
+          installedAny = true;
+          continue;
+        }
+        throw new Error("Invalid onMissing action: " + String(action));
+      }
+      if (installedAny) resolved = this._resolveEntries(entries);
+    }
+    this._resolved = resolved;
     return this._resolved;
+  }
+  async checkForAvailableUpdates() {
+    const updates = [];
+    for (const item of this.listConfiguredPackages()) {
+      if (!item.installedPath) continue;
+      let parsed;
+      try { parsed = this._parseSource(item.source, item.scope); } catch (_) { continue; }
+      try {
+        if (parsed.kind === "npm" && parsed.name) {
+          const pj = this._readJson(nodePath.join(item.installedPath, "package.json"));
+          const current = String(pj.version || "");
+          if (!current) continue;
+          if (parsed.version && /^[0-9]/.test(parsed.version)) continue;
+          const result = this._run("npm", ["view", parsed.name, "version", "--json"], { timeout: 20000 });
+          let latest = String(result.stdout || "").trim();
+          try { latest = String(JSON.parse(latest)); } catch (_) { latest = latest.replace(/^["']|["']$/g, ""); }
+          if (latest && latest !== "undefined" && latest !== current)
+            updates.push({ source: item.source, displayName: parsed.name, type: "npm", scope: item.scope });
+        } else if (parsed.kind === "git" && parsed.repo) {
+          const local = String(this._run("git", ["-C", item.installedPath, "rev-parse", "HEAD"], { timeout: 20000 }).stdout || "").trim();
+          if (!local) continue;
+          const ref = parsed.ref || "HEAD";
+          const remoteOut = String(this._run("git", ["ls-remote", parsed.repo, ref], { timeout: 20000 }).stdout || "").trim();
+          const remote = remoteOut.split(/\s+/)[0] || "";
+          if (remote && remote !== local)
+            updates.push({ source: item.source, displayName: parsed.path || item.source, type: "git", scope: item.scope });
+        }
+      } catch (_) {}
+    }
+    return updates;
   }
   async reload() { return this.resolve(); }
   async resolveExtensionSources(sources, options) {
@@ -9710,6 +10506,17 @@ export class SessionManager {
     return this._append({ type: "branch_summary", fromId, summary, details, fromHook });
   }
   appendLabel(targetId, label) { return this._append({ type: "label", targetId, label }); }
+  appendUsage(kind, provider, model, usage, note) {
+    const entry = {
+      type: "usage",
+      kind: String(kind === undefined || kind === null || kind === "" ? "extension" : kind),
+      provider: String(provider === undefined || provider === null ? "" : provider),
+      model: String(model === undefined || model === null ? "" : model),
+      usage: usage && typeof usage === "object" ? usage : {},
+    };
+    if (note !== undefined && note !== null && String(note) !== "") entry.note = String(note);
+    return this._append(entry);
+  }
   appendSessionInfo(name) { return this._append({ type: "session_info", name }); }
   appendContextEdit(targetId, replacement) { return this._append({ type: "context_edit", targetId, replacement }); }
   getHeader() { return Object.assign({}, this.header); }
@@ -9876,6 +10683,7 @@ export class AgentSession {
       exposure: def.exposure || "direct",
       namespace: def.namespace, promptSnippet: def.promptSnippet,
       promptGuidelines: Array.isArray(def.promptGuidelines) ? def.promptGuidelines.slice() : undefined,
+      outputSchema: def.outputSchema, reachesTools: def.reachesTools,
       defaultActive: def.defaultActive,
     };
   }
@@ -9929,6 +10737,11 @@ export class AgentSession {
       },
       appendEntry(type, data) {
         if (self.sessionManager && typeof self.sessionManager.appendCustom === "function") self.sessionManager.appendCustom(String(type), data);
+      },
+      appendUsage(record) {
+        if (!self.sessionManager || typeof self.sessionManager.appendUsage !== "function") return;
+        const rec = record && typeof record === "object" ? record : {};
+        self.sessionManager.appendUsage(rec.kind || "extension", rec.provider || "", rec.model || "", rec.usage || {}, rec.note);
       },
       sendMessage(message, options) {
         const opts = options || {};
@@ -10200,10 +11013,12 @@ export class AgentSession {
   }
 }
 export { Text, Box, Editor, CustomEditor };
-export default { VERSION, Theme, buildSessionProjection, estimateTokens, shouldCompact, convertToLlm, defineTool, getAgentDir, getPackageDir, withFileMutationQueue, formatReadLineRange, formatDimensionNote, convertToPng, resizeImage, parseFrontmatter, stripFrontmatter, parseSessionEntries, parseArgs, DefaultResourceLoader, DefaultPackageManager, ProjectTrustStore, ModelRuntime, ModelRegistry, clearApiKeyCache, CredentialSynchronizationError, resolveModelReference, resolveModelScopeFromModels, resolveModelScopeWithDiagnostics, resolveCliModel, findExactModelReferenceMatch, ModelSelectorComponent, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, sessionEntryToContextMessages, truncateToVisualLines, createAgentSession, createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime, AgentSessionRuntime, SessionImportFileNotFoundError, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, loadExtensionsCached, loadExtensionFromFactory, wrapRegisteredTool, wrapRegisteredTools, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeType, detectSupportedImageMimeTypeFromFile, createMcpExtension, loadMcpConfig, createCodemodeExtension, createToolSearchExtension, getSelectListTheme, UserMessageComponent, AssistantMessageComponent, CustomMessageComponent, ToolExecutionComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, SkillInvocationMessageComponent, CONFIG_DIR_NAME, SHELL_COMMAND_ENV_VAR, POWERSHELL_ARGS, getShellConfig, getPowerShellConfig, cacheShellConfig, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, estimateContextTokens, estimateProjectedContextTokens, findTurnStartIndex, findCutPoint, prepareCompaction, compact, generateSummary, generateSummaryWithUsage, generateBranchSummary, collectEntriesForBranchSummary, prepareBranchEntries, serializeConversation, SUMMARIZATION_SYSTEM_PROMPT, createFileOps, extractFileOpsFromMessage, computeFileLists, formatFileOperations };
+export default { VERSION, CURRENT_SESSION_VERSION, VIRTUAL_MODEL_STATE_ENTRY, migrateSessionEntries, getLatestCompactionEntry, buildContextEntries, createSyntheticSourceInfo, readStoredCredential, hasTrustRequiringProjectResources, createLocalBashOperations, Theme, buildSessionProjection, estimateTokens, shouldCompact, convertToLlm, defineTool, getAgentDir, getPackageDir, withFileMutationQueue, formatReadLineRange, formatDimensionNote, convertToPng, resizeImage, parseFrontmatter, stripFrontmatter, parseSessionEntries, parseArgs, DefaultResourceLoader, DefaultPackageManager, ProjectTrustStore, ModelRuntime, ModelRegistry, clearApiKeyCache, CredentialSynchronizationError, resolveModelReference, resolveModelScopeFromModels, resolveModelScopeWithDiagnostics, resolveCliModel, findExactModelReferenceMatch, ModelSelectorComponent, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, sessionEntryToContextMessages, truncateToVisualLines, createAgentSession, createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime, AgentSessionRuntime, SessionImportFileNotFoundError, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, loadExtensionsCached, loadExtensionFromFactory, wrapRegisteredTool, wrapRegisteredTools, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeType, detectSupportedImageMimeTypeFromFile, createMcpExtension, loadMcpConfig, createCodemodeExtension, createToolSearchExtension, getSelectListTheme, UserMessageComponent, AssistantMessageComponent, CustomMessageComponent, ToolExecutionComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, SkillInvocationMessageComponent, CONFIG_DIR_NAME, SHELL_COMMAND_ENV_VAR, POWERSHELL_ARGS, getShellConfig, getPowerShellConfig, cacheShellConfig, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, estimateContextTokens, estimateProjectedContextTokens, findTurnStartIndex, findCutPoint, prepareCompaction, compact, generateSummary, generateSummaryWithUsage, generateBranchSummary, collectEntriesForBranchSummary, prepareBranchEntries, serializeConversation, SUMMARIZATION_SYSTEM_PROMPT, createFileOps, extractFileOpsFromMessage, computeFileLists, formatFileOperations };
 )PIJS";
 
 const char* kPiDurable = R"PIJS(
+import * as nodeFs from "node:fs";
+import * as nodePath from "node:path";
 function unsupported(what) {
   const err = new Error(what + " is not supported by pi-cpp's @earendil-works/pi-durable shim");
   err.code = "ERR_PI_UNSUPPORTED";
@@ -10240,10 +11055,37 @@ function makeDoc(config) {
 export function defineDoc(config) { return makeDoc(config); }
 export function defineDocFamily(config) { return makeDoc(config); }
 export function defineTask(config) {
-  const out = Object.assign({}, config || {});
-  out.definition = out;
-  out.name = out.name || "task";
-  return out;
+  const def = Object.assign({}, config || {});
+  if (!def.name || typeof def.name !== "string" || def.name.length === 0) throw new TypeError("Task name is required");
+  def.version = def.version === undefined ? 1 : def.version;
+  if (!Number.isInteger(def.version) || def.version < 1) throw new TypeError("Task " + def.name + " version must be a positive integer");
+  def.phases = def.phases && typeof def.phases === "object" ? def.phases : {};
+  def.definition = def;
+  const task = { definition: def, name: def.name, version: def.version, phases: def.phases };
+  if (def.initial !== undefined) task.initial = def.initial;
+  if (def.abort !== undefined) task.abort = def.abort;
+  if (def.migrate !== undefined) task.migrate = def.migrate;
+  if (def.hooks !== undefined) task.hooks = def.hooks;
+  return task;
+}
+export function defineSignal(definition) {
+  const def = typeof definition === "string" ? { name: definition, version: 1 } : Object.assign({}, definition || {});
+  if (!def.name || typeof def.name !== "string" || def.name.includes("/")) {
+    throw new TypeError("Signal name " + JSON.stringify(def.name) + " must be non-empty, without /");
+  }
+  const version = def.version === undefined ? 1 : def.version;
+  if (!Number.isInteger(version) || version < 1) throw new TypeError("Signal " + def.name + " version must be a positive integer");
+  const token = { ...def, name: def.name, version, key(key) { if (key === undefined || key === null || String(key) === "") throw new TypeError("Signal " + def.name + " key must be non-empty"); return { signal: def.name, key: String(key) }; } };
+  return token;
+}
+export const SubmissionSettled = defineSignal({ name: "pi.submission-settled", version: 1 });
+function durableUnwrapDefinition(value) {
+  if (value && typeof value === "object" && value.definition && value.definition !== value) return value.definition;
+  return value;
+}
+function durableTaskDefinitionName(value) {
+  const def = durableUnwrapDefinition(value);
+  return def && def.name !== undefined ? String(def.name) : undefined;
 }
 export function defineExtension(config) { return Object.assign({}, config || {}); }
 export function defineTool(config) { return Object.assign({}, config || {}); }
@@ -10266,14 +11108,932 @@ export const DEFAULT_PROGRESS_POLICY = {};
 export const DEFAULT_RESTART_LIMIT = 5;
 export const DEFAULT_RETRY_POLICY = {};
 export const DURABLE_TELEMETRY_SCHEMA = {};
-export function configure() { throw unsupported("pi-durable configure"); }
-export class Harness {
-  constructor() { throw unsupported("pi-durable Harness"); }
+function durableClone(value) {
+  if (value === undefined) return undefined;
+  try { return typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value)); }
+  catch (_) { return value; }
 }
-export function createRegistry() { throw unsupported("pi-durable createRegistry"); }
-export function registryReader() { throw unsupported("pi-durable registryReader"); }
+function durableStorageAdapter(storage, conversationId) {
+  if (storage && typeof storage.load === "function" && typeof storage.save === "function") {
+    return { load: async () => await storage.load(conversationId), save: async (value) => await storage.save(conversationId, value) };
+  }
+  if (storage && typeof storage.read === "function" && typeof storage.write === "function") {
+    const key = "durable:" + String(conversationId);
+    return { load: async () => await storage.read(key), save: async (value) => await storage.write(key, value) };
+  }
+  if (storage && typeof storage.get === "function" && typeof storage.set === "function") {
+    const key = "durable:" + String(conversationId);
+    return { load: async () => await storage.get(key), save: async (value) => await storage.set(key, value) };
+  }
+  let base = storage;
+  if (base && typeof base === "object") base = base.path || base.dir || base.file || base.directory;
+  if (!base || typeof base !== "string") {
+    base = globalThis.process && globalThis.process.env && globalThis.process.env.PI_DURABLE_DIR
+      ? globalThis.process.env.PI_DURABLE_DIR
+      : nodePath.join(process.cwd(), ".pi-durable");
+  }
+  let file = String(base);
+  if (!file.endsWith(".json")) file = nodePath.join(file, "durable-" + encodeURIComponent(String(conversationId)) + ".json");
+  return {
+    file,
+    async load() {
+      if (!nodeFs.existsSync(file)) return undefined;
+      const text = String(nodeFs.readFileSync(file, "utf-8")).replace(/^\uFEFF/, "");
+      return text.trim() ? JSON.parse(text) : undefined;
+    },
+    async save(value) {
+      const dir = nodePath.dirname(file);
+      if (!nodeFs.existsSync(dir)) nodeFs.mkdirSync(dir, { recursive: true });
+      const payload = JSON.stringify(value, null, 2) + "\n";
+      const tmp = file + ".tmp-" + (globalThis.process ? process.pid : 0) + "-" + Date.now();
+      nodeFs.writeFileSync(tmp, payload, "utf-8");
+      try { nodeFs.renameSync(tmp, file); }
+      catch (_) {
+        nodeFs.writeFileSync(file, payload, "utf-8");
+        try { if (nodeFs.unlinkSync) nodeFs.unlinkSync(tmp); } catch (__) {}
+      }
+    },
+  };
+}
+export function createFileStorage(path) {
+  return { path: path || undefined, read: async (key) => durableStorageAdapter(path || undefined, String(key).replace(/^durable:/, "")).load(), write: async (key, value) => durableStorageAdapter(path || undefined, String(key).replace(/^durable:/, "")).save(value) };
+}
+export async function configure(tx, conversationId, change) {
+  const storage = tx && typeof tx === "object" && tx.storage ? tx.storage : tx;
+  const adapter = durableStorageAdapter(storage, conversationId === undefined ? ROOT_CONVERSATION_ID : conversationId);
+  const loaded = await adapter.load();
+  const current = loaded && typeof loaded === "object" ? loaded : { conversationId: conversationId === undefined ? ROOT_CONVERSATION_ID : conversationId, docs: {}, entries: [] };
+  let next;
+  if (typeof change === "function") {
+    const draft = durableClone(current);
+    const result = await change(draft);
+    next = result === undefined ? draft : result;
+  } else if (change && typeof change === "object") {
+    next = Object.assign({}, durableClone(current), change);
+  } else {
+    next = durableClone(current);
+  }
+  if (!next || typeof next !== "object") throw new TypeError("pi-durable configure: change must produce an object");
+  if (next.conversationId === undefined) next.conversationId = conversationId === undefined ? ROOT_CONVERSATION_ID : conversationId;
+  next.updatedAt = new Date().toISOString();
+  await adapter.save(next);
+  return next;
+}
+export class Harness {
+  static async open(storage, options, context) {
+    const harness = new Harness(storage, options, context);
+    await harness.load();
+    return harness;
+  }
+  constructor(storage, options, context) {
+    const opts = options || {};
+    const ctx = context || {};
+    this.storage = storage;
+    this.options = opts;
+    this.context = ctx;
+    this.conversationId = opts.conversationId !== undefined ? opts.conversationId : (ctx.conversationId !== undefined ? ctx.conversationId : ROOT_CONVERSATION_ID);
+    this.registry = opts.registry || ctx.registry || createRegistry();
+    this.adapter = durableStorageAdapter(storage, this.conversationId);
+    this.state = { conversationId: this.conversationId, docs: {}, entries: [], meta: {}, tasks: {}, submissions: {}, conversations: {} };
+    this.dirty = false;
+    this.loaded = false;
+    this._closed = false;
+    this._lock = Promise.resolve();
+    this._taskRuns = new Map();
+    this._taskWaiters = new Map();
+    this._idleWaiters = [];
+    this._graphObservers = new Set();
+    this._timers = new Set();
+    this._controllers = new Map();
+    this._aborting = new Set();
+    this._sleepTimers = new Map();
+  }
+  async load() {
+    const raw = await this.adapter.load();
+    const state = raw && typeof raw === "object" ? durableClone(raw) : {};
+    this.state = {
+      conversationId: state.conversationId !== undefined ? state.conversationId : this.conversationId,
+      docs: state.docs && typeof state.docs === "object" ? state.docs : {},
+      entries: Array.isArray(state.entries) ? state.entries : [],
+      meta: state.meta && typeof state.meta === "object" ? state.meta : {},
+      tasks: state.tasks && typeof state.tasks === "object" ? state.tasks : {},
+      submissions: state.submissions && typeof state.submissions === "object" ? state.submissions : {},
+      conversations: state.conversations && typeof state.conversations === "object" ? state.conversations : {},
+    };
+    let maxTask = 0;
+    for (const id of Object.keys(this.state.tasks)) { const n = Number(id); if (Number.isFinite(n) && n > maxTask) maxTask = n; }
+    let maxSub = 0;
+    for (const id of Object.keys(this.state.submissions)) { const n = Number(id); if (Number.isFinite(n) && n > maxSub) maxSub = n; }
+    if (!Number.isFinite(Number(this.state.meta.nextTaskId))) this.state.meta.nextTaskId = maxTask + 1;
+    if (!Number.isFinite(Number(this.state.meta.nextSubmissionId))) this.state.meta.nextSubmissionId = maxSub + 1;
+    if (this.registry && typeof this.registry.entries === "function") {
+      for (const [name, rawDef] of this.registry.entries()) {
+        const def = durableUnwrapDefinition(rawDef);
+        if (!def || def.phases || def.name === "doc") continue;
+        if (Object.prototype.hasOwnProperty.call(this.state.docs, name)) continue;
+        let initial;
+        if (def && typeof def.initial === "function") initial = def.initial();
+        else if (def && def.initial !== undefined) initial = durableClone(def.initial);
+        if (initial !== undefined) this.state.docs[name] = initial;
+      }
+    }
+    this.loaded = true;
+    return this;
+  }
+  snapshot() { return durableClone(this.state); }
+  getDoc(name) { return this.state.docs[name]; }
+  async setDoc(name, value) {
+    this.state.docs[name] = value;
+    await this.save();
+    return value;
+  }
+  async updateDoc(name, updater) {
+    const next = await updater(this.getDoc(name));
+    return await this.setDoc(name, next);
+  }
+  appendEntry(entry) {
+    this.state.entries.push(entry);
+    this.dirty = true;
+    return entry;
+  }
+  _now() { return typeof this.options.now === "function" ? Number(this.options.now()) : Date.now(); }
+  _withLock(fn) {
+    const next = this._lock.then(fn);
+    this._lock = next.catch(() => {});
+    return next;
+  }
+  _setTimer(fn, delayMs) {
+    let handle = null;
+    const timer = setTimeout(() => { this._timers.delete(cancel); try { fn(); } catch (_) {} }, Math.max(0, Number(delayMs) || 0));
+    if (timer && typeof timer.unref === "function") timer.unref();
+    const cancel = () => { this._timers.delete(cancel); clearTimeout(timer); };
+    this._timers.add(cancel);
+    return cancel;
+  }
+  _taskDefinition(task) {
+    if (!task) return undefined;
+    let raw;
+    if (this.registry && typeof this.registry.get === "function") raw = this.registry.get(task.kind);
+    else if (this.registry && typeof this.registry === "object") raw = this.registry[task.kind];
+    return durableUnwrapDefinition(raw);
+  }
+  _registrySnapshot() {
+    const entries = [];
+    if (this.registry && typeof this.registry.entries === "function") for (const [name, raw] of this.registry.entries()) entries.push([name, durableUnwrapDefinition(raw)]);
+    return {
+      get(name) { const found = entries.find(([n]) => n === name); return found ? found[1] : undefined; },
+      has(name) { return entries.some(([n]) => n === name); },
+      list() { return entries.map(([, d]) => d); },
+      definitions() { return entries.map(([, d]) => d); },
+    };
+  }
+  _isTerminal(task) { return !!task && task.state && (task.state.status === "terminal" || task.state.status === "completing"); }
+  _isIdle() {
+    for (const task of Object.values(this.state.tasks)) {
+      if (task.background) continue;
+      const status = task.state && task.state.status;
+      if (status === "pending" || status === "running" || status === "waiting" || status === "sleeping") return false;
+    }
+    return true;
+  }
+  _notifyIdle() {
+    if (!this._isIdle()) return;
+    const waiters = this._idleWaiters.slice();
+    this._idleWaiters.length = 0;
+    for (const resolve of waiters) { try { resolve(); } catch (_) {} }
+  }
+  _taskGraph() {
+    const tasks = Object.values(this.state.tasks).map((task) => ({ id: task.id, kind: task.kind, conversationId: task.conversationId, owner: task.owner, background: !!task.background, status: task.state.status, outcome: task.state.outcome, abortRequested: !!task.abortRequested, state: durableClone(task.state) }));
+    return { nodes: tasks, tasks, edges: tasks.filter((t) => t.owner !== undefined).map((t) => ({ from: t.id, to: t.owner, kind: "owns" })) };
+  }
+  _emitGraph() {
+    if (this._graphObservers.size === 0) return;
+    const graph = this._taskGraph();
+    for (const observer of Array.from(this._graphObservers)) { try { if (typeof observer === "function") observer(durableClone(graph)); else if (observer && typeof observer.next === "function") observer.next(durableClone(graph)); } catch (_) {} }
+  }
+  async save() {
+    this.state.updatedAt = new Date().toISOString();
+    await this.adapter.save(durableClone(this.state));
+    this.dirty = false;
+    this._emitGraph();
+    this._notifyIdle();
+    return this.state;
+  }
+  _resolveTaskWaiters(key, task) {
+    const waiters = this._taskWaiters.get(key);
+    if (!waiters) return;
+    this._taskWaiters.delete(key);
+    for (const resolve of waiters) { try { resolve(durableClone(task)); } catch (_) {} }
+  }
+  async _settleLocked(key, task) {
+    if (!task.state || task.state.status !== "terminal") return;
+    if (task.endedAt === undefined) task.endedAt = this._now();
+  }
+  async _finalizeTask(key) {
+    let resolved = null;
+    const dependents = [];
+    await this._withLock(async () => {
+      const task = this.state.tasks[key];
+      if (!task) return;
+      if (task.state.status === "completing") {
+        const liveChildren = Object.values(this.state.tasks).some((t) => t.owner !== undefined && String(t.owner) === key && !this._isTerminal(t));
+        if (liveChildren) return;
+        task.state = { status: "terminal", outcome: task.state.outcome };
+      }
+      if (task.state.status !== "terminal") return;
+      task.endedAt = task.endedAt === undefined ? this._now() : task.endedAt;
+      this._resolveTaskWaiters(key, task);
+      resolved = durableClone(task);
+      for (const other of Object.values(this.state.tasks)) {
+        if (other.state && other.state.status === "waiting") dependents.push(other.id);
+      }
+      await this.save();
+    });
+    for (const id of dependents) this._scheduleTask(id);
+    return resolved;
+  }
+  _applyNextState(task, next, def) {
+    if (!next || typeof next !== "object" || typeof next.status !== "string") throw new TypeError("Invalid next task state");
+    const allowed = ["pending", "running", "waiting", "sleeping", "completing", "terminal"];
+    if (!allowed.includes(next.status)) throw new TypeError("Invalid task state status: " + next.status);
+    if (next.status === "running" || next.status === "pending") {
+      if (!next.checkpoint || typeof next.checkpoint !== "object" || typeof next.checkpoint.phase !== "string") throw new TypeError("Task checkpoint requires a phase");
+      if (def && def.phases && next.checkpoint.phase !== "" && !Object.prototype.hasOwnProperty.call(def.phases, next.checkpoint.phase)) throw new TypeError("Unknown task phase: " + next.checkpoint.phase);
+    }
+    if (next.status === "waiting") {
+      if (!Array.isArray(next.on)) throw new TypeError("Waiting task requires on[]");
+      const policy = next.policy || "allSettled";
+      if (!["failFast", "allSettled", "any"].includes(policy)) throw new TypeError("Unknown join policy: " + policy);
+      next = Object.assign({}, next, { policy });
+    }
+    if (next.status === "sleeping") {
+      if (!next.checkpoint || typeof next.checkpoint !== "object") throw new TypeError("Sleeping task requires checkpoint");
+      if (next.until === undefined && (!Array.isArray(next.signals) || next.signals.length === 0)) throw new TypeError("Sleeping task requires until or signals");
+    }
+    if (next.status === "completing" || next.status === "terminal") {
+      const outcomes = ["completed", "failed", "aborted", "orphaned", "faulted"];
+      if (!next.outcome || !outcomes.includes(next.outcome.status)) throw new TypeError("Invalid task outcome");
+    }
+    task.state = durableClone(next);
+  }
+  _makeTx() {
+    const self = this;
+    return {
+      getDoc(name) { return self.state.docs[name]; },
+      setDoc(name, value) { self.state.docs[name] = durableClone(value); return value; },
+      updateDoc(name, updater) { const current = self.state.docs[name]; const next = updater(current); if (next !== undefined) self.state.docs[name] = durableClone(next); return self.state.docs[name]; },
+      deleteDoc(name) { delete self.state.docs[name]; },
+      snapshot() { return durableClone(self.state.docs); },
+    };
+  }
+  _signalInfo(token, key) {
+    const name = typeof token === "string" ? token : (token && token.name ? String(token.name) : "");
+    let keyName;
+    if (token && typeof token === "object" && typeof token.key === "function") {
+      const made = token.key(key);
+      keyName = made && typeof made === "object" ? String(made.key) : String(made);
+    } else keyName = String(key);
+    return { name, key: keyName, memo: "pi.signal." + name + "/" + keyName };
+  }
+  _makeRuntime(key, task, def, controller, isActive, abortMode) {
+    const self = this;
+    const taskId = task.id;
+    const conversationId = task.conversationId;
+    const runtime = {
+      taskId, conversationId, signal: controller.signal,
+      registry: this._registrySnapshot(),
+      settings: this.options.settings || {},
+      models: this.options.models || {},
+      now: () => self._now(),
+      async agent() { return typeof self.options.agent === "function" ? await self.options.agent() : self.options.agent; },
+      async env() { return typeof self.options.env === "function" ? await self.options.env() : self.options.env; },
+      report(error, from) { self.report(error, Object.assign({ kind: "task_error", task: { id: taskId, kind: task.kind } }, from && from.kind ? from : {})); },
+      hooks: {
+        async each(name, invoke) {
+          const hooks = def && def.hooks ? def.hooks[name] : undefined;
+          const list = Array.isArray(hooks) ? hooks : (typeof hooks === "function" ? [hooks] : []);
+          for (const handler of list) await invoke(handler);
+        },
+      },
+      setTimer(callback, delayMs) { return self._setTimer(callback, delayMs); },
+      async commit(change, context, options) { return await self._runtimeCommit(key, controller, isActive, def, change, context, abortMode); },
+      async memo(name, candidate, context) {
+        const twoArgRead = arguments.length === 2 && (candidate === undefined || candidate === null || (typeof candidate === "object" && (candidate.signal !== undefined || candidate.conversationId !== undefined)));
+        return await self._withLock(async () => {
+          const currentTask = self.state.tasks[key];
+          if (!currentTask) throw new Error("Task not found");
+          currentTask.memos = currentTask.memos && typeof currentTask.memos === "object" ? currentTask.memos : {};
+          if (twoArgRead) return currentTask.memos[name] === undefined ? undefined : durableClone(currentTask.memos[name]);
+          if (Object.prototype.hasOwnProperty.call(currentTask.memos, name)) return durableClone(currentTask.memos[name]);
+          currentTask.memos[name] = durableClone(candidate);
+          await self.save();
+          return durableClone(candidate);
+        });
+      },
+      async readSignal(token, signalKey, context) {
+        return await self._withLock(async () => {
+          const currentTask = self.state.tasks[key];
+          if (!currentTask || !currentTask.memos) return undefined;
+          const info = self._signalInfo(token, signalKey);
+          const memo = currentTask.memos[info.memo];
+          if (memo === undefined) return undefined;
+          if (memo && memo.expired) return { kind: "expired" };
+          let value = memo && typeof memo === "object" && Object.prototype.hasOwnProperty.call(memo, "value") ? memo.value : memo;
+          const storedVersion = memo && typeof memo === "object" && memo.version !== undefined ? memo.version : 1;
+          const tokenVersion = token && token.version !== undefined ? token.version : storedVersion;
+          if (storedVersion !== tokenVersion && token && typeof token.migrate === "function") value = token.migrate(value, storedVersion);
+          return { kind: "value", value: durableClone(value) };
+        });
+      },
+      async getTask(id) { return await self.getTask(id); },
+      async waitForTask(id) { return await self.waitForTask(id); },
+      async abortOwned(id) {
+        const target = self.state.tasks[String(id)];
+        if (!target) throw new Error("Unknown task: " + id);
+        if (String(target.owner) !== String(taskId)) throw new Error("Task " + id + " is not owned by " + taskId);
+        await self.abortTask(id, {});
+        return await self.waitForTask(id);
+      },
+      async ownedTasks() { return Object.values(self.state.tasks).filter((t) => t.owner !== undefined && String(t.owner) === String(taskId) && !self._isTerminal(t)).map(durableClone); },
+      async outcomes(ids) {
+        const out = [];
+        for (const id of ids) {
+          const t = self.state.tasks[String(id)];
+          if (!t || !self._isTerminal(t)) throw new Error("Task " + id + " is not terminal");
+          out.push(durableClone(t.state.outcome));
+        }
+        return out;
+      },
+      async conversation(id) { return self._conversationHandle(id); },
+      async entry(id) { const found = self.state.entries.find((e) => String(e.id) === String(id)); return found ? durableClone(found) : undefined; },
+      async entries(query = {}, limit = 100, cursor) {
+        const list = self.state.entries.filter((e) => query.conversationId === undefined || String(e.conversationId) === String(query.conversationId));
+        const start = cursor && cursor.offset !== undefined ? Number(cursor.offset) : 0;
+        const items = list.slice(start, start + limit);
+        return { items: durableClone(items), next: start + limit < list.length ? { offset: start + limit } : undefined };
+      },
+      async context(id, context, options) { return { entries: durableClone(self.state.entries), messages: [] }; },
+      async sleepUntil(until, checkpoint, context) {
+        const cp = checkpoint !== undefined ? checkpoint : task.state.checkpoint;
+        return await self._runtimeCommit(key, controller, isActive, def, () => ({ status: "sleeping", until, checkpoint: cp }), context);
+      },
+    };
+    return runtime;
+  }
+  async _runtimeCommit(key, controller, isActive, def, change, context, abortMode = false) {
+    return await this._withLock(async () => {
+      if (this._closed) throw new Error("Harness is closed");
+      if (!isActive() || controller.signal.aborted) throw new Error("Task invocation ended");
+      const task = this.state.tasks[key];
+      if (!task) throw new Error("Task not found");
+      if (task.state.status === "terminal" || task.state.status === "completing") throw new Error("Task is terminal");
+      if (task.abortRequested && !abortMode) throw new Error("Task is abort-marked");
+      const previousState = durableClone(this.state);
+      const tx = this._makeTx();
+      try {
+        const result = await change(tx, durableClone(task));
+        if (result && typeof result === "object") {
+          if (typeof result.status === "string") this._applyNextState(task, result, def);
+          else if (typeof result.phase === "string") this._applyNextState(task, { status: "running", checkpoint: result }, def);
+        }
+        await this.save();
+      } catch (error) {
+        this.state = previousState;
+        throw error;
+      }
+    });
+  }
+  _waitReady(task) {
+    const on = Array.isArray(task.state.on) ? task.state.on : [];
+    const policy = task.state.policy || "allSettled";
+    const records = on.map((id) => this.state.tasks[String(id)]);
+    const terminal = (t) => !!t && this._isTerminal(t);
+    const ended = records.filter((t) => terminal(t)).map((t) => t.id);
+    if (policy === "any") return ended.length > 0 ? { ready: true, ended } : { ready: false };
+    if (policy === "failFast") {
+      const failed = records.filter((t) => terminal(t) && t.state.outcome && t.state.outcome.status !== "completed");
+      if (failed.length > 0) {
+        for (const t of records) if (t && !terminal(t)) { t.abortRequested = true; }
+        return { ready: true, ended };
+      }
+    }
+    return records.length > 0 && records.every(terminal) ? { ready: true, ended } : { ready: false };
+  }
+  _sleepReady(task) {
+    const signals = Array.isArray(task.state.signals) ? task.state.signals : [];
+    const memos = task.memos || {};
+    for (const token of signals) {
+      let name, key;
+      if (token && typeof token === "object" && token.signal !== undefined) { name = String(token.signal); key = String(token.key); }
+      else if (typeof token === "string") { const parts = token.split("/"); name = parts[0]; key = parts.slice(1).join("/"); }
+      else continue;
+      const memoName = "pi.signal." + name + "/" + key;
+      const memo = memos[memoName];
+      if (memo && !memo.expired && !memo.consumed) {
+        memo.consumed = true;
+        return { ready: true, wake: { reason: "signal", signal: name, key } };
+      }
+      if (memo && memo.expired) return { ready: true, wake: { reason: "expired" } };
+    }
+    if (task.state.until !== undefined && this._now() >= Number(task.state.until)) {
+      return { ready: true, wake: { reason: signals.length > 0 ? "expired" : "time" } };
+    }
+    return { ready: false };
+  }
+  async _runTask(id) {
+    const key = String(id);
+    while (!this._closed) {
+      let action;
+      await this._withLock(async () => {
+        const task = this.state.tasks[key];
+        if (!task || this._isTerminal(task)) { action = { kind: "stop" }; return; }
+        if (task.abortRequested) {
+          if (this._aborting.has(key)) { action = { kind: "stop" }; return; }
+          this._aborting.add(key);
+          task.startedAt = task.startedAt === undefined ? this._now() : task.startedAt;
+          await this.save();
+          action = { kind: "abort", task, def: this._taskDefinition(task) };
+          return;
+        }
+        if (task.state.status === "waiting") {
+          const state = this._waitReady(task);
+          if (!state.ready) { action = { kind: "stop" }; return; }
+          const checkpoint = task.state.checkpoint;
+          task.state = { status: "pending", checkpoint, wake: { reason: "tasks", ended: state.ended } };
+          await this.save();
+          action = { kind: "continue" };
+          return;
+        }
+        if (task.state.status === "sleeping") {
+          const state = this._sleepReady(task);
+          if (!state.ready) {
+            const until = task.state.until;
+            if (until !== undefined && !this._sleepTimers.has(key)) {
+              const cancel = this._setTimer(() => { this._sleepTimers.delete(key); this._scheduleTask(key); }, Math.max(0, Number(until) - this._now()));
+              this._sleepTimers.set(key, cancel);
+            }
+            action = { kind: "stop" }; return;
+          }
+          if (this._sleepTimers.has(key)) { try { this._sleepTimers.get(key)(); } catch (_) {} this._sleepTimers.delete(key); }
+          const checkpoint = task.state.checkpoint;
+          task.state = { status: "pending", checkpoint, wake: state.wake };
+          await this.save();
+          action = { kind: "continue" }; return;
+        }
+        if (task.state.status === "pending") {
+          task.state = { status: "running", checkpoint: task.state.checkpoint, ...(task.state.wake ? { wake: task.state.wake } : {}) };
+        }
+        task.startedAt = task.startedAt === undefined ? this._now() : task.startedAt;
+        await this.save();
+        action = { kind: "run", task, def: this._taskDefinition(task) };
+      });
+      if (!action || action.kind === "stop") return;
+      if (action.kind === "continue") continue;
+      if (action.kind === "abort") { await this._runAbort(key, action.task, action.def); continue; }
+      const task = action.task;
+      const def = action.def;
+      if (!def || typeof def !== "object") {
+        await this._withLock(async () => { const t = this.state.tasks[key]; if (!t) return; t.state = { status: "terminal", outcome: { status: "orphaned", reason: "missing_task" } }; t.endedAt = this._now(); await this.save(); });
+        await this._finalizeTask(key); return;
+      }
+      if (task.version !== undefined && def.version !== undefined && task.version < def.version && typeof def.migrate === "function") {
+        try {
+          const migrated = def.migrate(task.input, task.state.checkpoint, task.version);
+          if (migrated && typeof migrated === "object") {
+            if (migrated.input !== undefined) task.input = durableClone(migrated.input);
+            if (migrated.checkpoint !== undefined) task.state.checkpoint = durableClone(migrated.checkpoint);
+            task.version = def.version;
+          }
+        } catch (error) {
+          await this._withLock(async () => { const t = this.state.tasks[key]; if (!t) return; t.state = { status: "terminal", outcome: { status: "orphaned", reason: "migration_failed" } }; t.endedAt = this._now(); await this.save(); });
+          await this._finalizeTask(key); return;
+        }
+      }
+      const checkpoint = task.state.checkpoint || {};
+      const phase = checkpoint.phase;
+      const handler = def.phases && typeof def.phases === "object" ? def.phases[phase] : undefined;
+      if (typeof handler !== "function") {
+        await this._withLock(async () => { const t = this.state.tasks[key]; if (!t) return; t.state = { status: "terminal", outcome: { status: "faulted", error: { message: "Unknown task phase: " + String(phase) } } }; t.endedAt = this._now(); await this.save(); });
+        await this._finalizeTask(key); return;
+      }
+      const beforeCheckpoint = JSON.stringify(task.state.checkpoint);
+      const controller = new AbortController();
+      this._controllers.set(key, controller);
+      let active = true;
+      const runtime = this._makeRuntime(key, task, def, controller, () => active, false);
+      let thrown;
+      try {
+        const returned = await handler(task, runtime, { signal: controller.signal });
+        if (returned && typeof returned === "object") {
+          await this._withLock(async () => {
+            const t = this.state.tasks[key];
+            if (!t || this._isTerminal(t)) return;
+            if (typeof returned.status === "string") this._applyNextState(t, returned, def);
+            else if (typeof returned.phase === "string") this._applyNextState(t, { status: "running", checkpoint: returned }, def);
+            await this.save();
+          });
+        }
+      } catch (error) { thrown = error; }
+      finally { active = false; this._controllers.delete(key); }
+      if (thrown !== undefined) {
+        let retry = false;
+        let faulted = null;
+        await this._withLock(async () => {
+          const t = this.state.tasks[key];
+          if (!t) return;
+          if (t.abortRequested) return;
+          t.restarts = (t.restarts || 0) + 1;
+          const limit = def.maxRestarts !== undefined ? def.maxRestarts : (this.options.maxRestarts !== undefined ? this.options.maxRestarts : 0);
+          if (t.restarts <= limit) { retry = true; }
+          else { faulted = { status: "faulted", error: { message: String(thrown && thrown.message || thrown) } }; }
+          if (faulted) { t.state = { status: "terminal", outcome: faulted }; t.endedAt = this._now(); }
+          await this.save();
+        });
+        if (faulted) { await this._finalizeTask(key); return; }
+        if (retry) continue;
+        continue;
+      }
+      const state = await this._withLock(async () => {
+        const t = this.state.tasks[key];
+        if (!t) return "stop";
+        if (t.abortRequested) return "continue";
+        if (t.state.status === "running") {
+          if (JSON.stringify(t.state.checkpoint) === beforeCheckpoint) {
+            t.state = { status: "terminal", outcome: { status: "faulted", error: { message: "Task phase returned without durable progress" } } };
+            t.endedAt = this._now();
+            await this.save();
+            return "terminal";
+          }
+          await this.save();
+          return "continue";
+        }
+        await this.save();
+        return t.state.status;
+      });
+      if (state === "terminal") { await this._finalizeTask(key); return; }
+      if (state === "completing") { await this._finalizeTask(key); return; }
+      if (state === "stop") return;
+    }
+  }
+  async _runAbort(key, task, def) {
+    const controller = new AbortController();
+    this._controllers.set(key, controller);
+    let active = true;
+    const runtime = this._makeRuntime(key, task, def, controller, () => active, true);
+    try {
+      if (def && typeof def.abort === "function") await def.abort(task, runtime, { signal: controller.signal });
+    } catch (error) { this.report(error, { kind: "task_error", task: { id: task.id, kind: task.kind } }); }
+    finally { active = false; this._controllers.delete(key); }
+    this._aborting.delete(key);
+    await this._withLock(async () => {
+      const t = this.state.tasks[key];
+      if (!t) return;
+      if (t.state.status !== "terminal" && t.state.status !== "completing") {
+        t.state = { status: "terminal", outcome: { status: "aborted", ...(t.abortReason ? { reason: t.abortReason } : {}) } };
+      }
+      t.endedAt = t.endedAt === undefined ? this._now() : t.endedAt;
+      await this.save();
+    });
+    await this._finalizeTask(key);
+  }
+  _scheduleTask(id, delayMs = 0) {
+    const key = String(id);
+    if (this._closed || this._taskRuns.has(key)) return;
+    const starter = delayMs > 0 ? new Promise((resolve) => { this._setTimer(resolve, delayMs); }) : Promise.resolve();
+    const run = starter.then(() => this._runTask(key)).catch((error) => { this.report(error, { kind: "task_error", task: { id, kind: this.state.tasks[key] && this.state.tasks[key].kind } }); }).finally(() => { this._taskRuns.delete(key); this._notifyIdle(); });
+    this._taskRuns.set(key, run);
+  }
+  async createTask(kind, input, options = {}) {
+    const name = String(kind);
+    let raw;
+    if (this.registry && typeof this.registry.get === "function") raw = this.registry.get(name);
+    else if (this.registry && typeof this.registry === "object") raw = this.registry[name];
+    const def = durableUnwrapDefinition(raw);
+    if (!def || typeof def !== "object") throw new Error("Unknown task kind: " + name);
+    let checkpoint;
+    if (typeof def.initial === "function") checkpoint = await def.initial(input);
+    else checkpoint = { phase: Object.keys(def.phases || {})[0] || "run" };
+    if (!checkpoint || typeof checkpoint !== "object") checkpoint = {};
+    if (checkpoint.phase === undefined) checkpoint.phase = (options && options.phase) || Object.keys(def.phases || {})[0] || "run";
+    let record;
+    await this._withLock(async () => {
+      const id = options.id !== undefined ? options.id : this.state.meta.nextTaskId++;
+      const key = String(id);
+      if (this.state.tasks[key]) throw new Error("Task already exists: " + key);
+      const owner = options.ownership && options.ownership.kind === "task" ? options.ownership.taskId : options.owner;
+      record = {
+        id, conversationId: options.conversationId !== undefined ? options.conversationId : this.conversationId,
+        kind: name, version: def.version === undefined ? 1 : def.version, input: durableClone(input),
+        ...(owner !== undefined ? { owner } : {}),
+        background: !!options.background, abortRequested: false,
+        ...(options.abandonOnRestart ? { abandonOnRestart: true } : {}),
+        createdAt: this._now(), state: { status: "pending", checkpoint: durableClone(checkpoint) }, memos: {},
+      };
+      this.state.tasks[key] = record;
+      await this.save();
+    });
+    this._scheduleTask(record.id);
+    return durableClone(record);
+  }
+  async startTask(kind, input, options) { return await this.createTask(kind, input, options); }
+  async submitTask(kind, input, options) { return await this.createTask(kind, input, options); }
+  async runTask(kind, input, options) { const task = await this.createTask(kind, input, options); return await this.waitForTask(task.id); }
+  async getTask(id) { const task = this.state.tasks[String(id)]; return task ? durableClone(task) : undefined; }
+  async inspect() { return { tasks: durableClone(this.state.tasks), submissions: durableClone(this.state.submissions), graph: this._taskGraph() }; }
+  async submission(id) { const s = this.state.submissions[String(id)]; return s ? durableClone(s) : undefined; }
+  async createSubmission(record) {
+    let out;
+    await this._withLock(async () => {
+      const id = record && record.id !== undefined ? record.id : this.state.meta.nextSubmissionId++;
+      out = Object.assign({}, durableClone(record || {}), { id });
+      this.state.submissions[String(id)] = out;
+      await this.save();
+    });
+    return durableClone(out);
+  }
+  async abortSubmission(id) {
+    await this._withLock(async () => {
+      const s = this.state.submissions[String(id)];
+      if (!s || s.status === "done" || s.status === "unanswered") return;
+      s.status = "unanswered"; s.reason = "aborted";
+      await this.save();
+    });
+  }
+  async signal(taskId, token, key, value, context) {
+    let result;
+    await this._withLock(async () => {
+      const task = this.state.tasks[String(taskId)];
+      if (!task) { result = "not_found"; return; }
+      if (this._isTerminal(task) || task.abortRequested) { result = "closed"; return; }
+      const info = this._signalInfo(token, key);
+      if (!info.name || !info.key) { result = "invalid"; return; }
+      if (value === undefined) { result = "invalid"; return; }
+      try { JSON.stringify(value); } catch (_) { result = "invalid"; return; }
+      task.memos = task.memos && typeof task.memos === "object" ? task.memos : {};
+      const memo = task.memos[info.memo];
+      if (memo !== undefined) { if (memo && memo.expired) { result = "closed"; return; } result = "duplicate"; return; }
+      task.memos[info.memo] = { version: token && token.version !== undefined ? token.version : 1, value: durableClone(value) };
+      await this.save();
+      result = "delivered";
+    });
+    if (result === "delivered") this._scheduleTask(taskId);
+    return result;
+  }
+  async abortTask(id) {
+    let result;
+    await this._withLock(async () => {
+      const task = this.state.tasks[String(id)];
+      if (!task || this._isTerminal(task)) { result = "terminal"; return; }
+      if (!task.abortRequested) task.abortRequested = true;
+      result = "marked";
+      await this.save();
+    });
+    const active = this._controllers.get(String(id));
+    if (active) { try { active.abort(); } catch (_) {} }
+    if (result === "marked") this._scheduleTask(id);
+    return result;
+  }
+  async waitForTask(id) {
+    const key = String(id);
+    const task = this.state.tasks[key];
+    if (!task) throw new Error("Unknown task: " + id);
+    if (task.state.status === "terminal") return durableClone(task);
+    return await new Promise((resolve) => {
+      const waiters = this._taskWaiters.get(key) || [];
+      waiters.push(resolve);
+      this._taskWaiters.set(key, waiters);
+    });
+  }
+  async waitForIdle() {
+    if (this._isIdle()) return;
+    await new Promise((resolve) => { this._idleWaiters.push(resolve); });
+  }
+  async resume() {
+    const ids = [];
+    await this._withLock(async () => {
+      for (const [key, task] of Object.entries(this.state.tasks)) {
+        if (task.state.status === "terminal" || task.state.status === "completing") continue;
+        if (task.state.status === "running") {
+          if (task.abandonOnRestart) { task.abortRequested = true; task.abortReason = "restart"; }
+          else { task.restarts = (task.restarts || 0) + 1; task.state = { status: "pending", checkpoint: task.state.checkpoint }; }
+        }
+        ids.push(task.id);
+      }
+      await this.save();
+    });
+    for (const id of ids) this._scheduleTask(id);
+  }
+  _entriesPage(query, limit, cursor) {
+    const conversationId = query && query.conversationId !== undefined ? query.conversationId : this.conversationId;
+    let list = this.state.entries.filter((e) => e.conversationId === undefined || String(e.conversationId) === String(conversationId));
+    if (query && query.minEntryId !== undefined) list = list.filter((e) => String(e.id) >= String(query.minEntryId));
+    if (query && query.maxEntryId !== undefined) list = list.filter((e) => String(e.id) <= String(query.maxEntryId));
+    const order = (query && query.order) || "ascending";
+    list = list.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)) * (order === "descending" ? -1 : 1));
+    const start = cursor && cursor.offset !== undefined ? Number(cursor.offset) : 0;
+    const items = list.slice(start, start + (limit || 100));
+    return { items: durableClone(items), next: start + (limit || 100) < list.length ? { offset: start + (limit || 100) } : undefined };
+  }
+  _conversationHandle(id) {
+    const self = this;
+    return {
+      id,
+      async appendEntry(entry) {
+        const next = Object.assign({ conversationId: id }, entry || {});
+        if (next.id === undefined) next.id = "e" + (self.state.entries.length + 1);
+        self.state.entries.push(next);
+        await self.save();
+        return durableClone(next);
+      },
+      async entries(query = {}, limit = 100, cursor) { return self._entriesPage(Object.assign({ conversationId: id }, query), limit, cursor); },
+      async createTask(kind, input, options = {}) { return await self.createTask(kind, input, Object.assign({ conversationId: id }, options)); },
+      async submitTask(kind, input, options = {}) { return await self.createTask(kind, input, Object.assign({ conversationId: id }, options)); },
+      async signal(taskId, token, key, value, context) { return await self.signal(taskId, token, key, value, context); },
+      async waitForIdle() { return await self.waitForIdle(); },
+    };
+  }
+  async root(context, options) {
+    const id = this.conversationId;
+    if (!this.state.conversations[String(id)]) { this.state.conversations[String(id)] = { id, createdAt: this._now() }; await this.save(); }
+    return this._conversationHandle(id);
+  }
+  async conversation(id) {
+    if (!this.state.conversations[String(id)] && String(id) !== String(this.conversationId)) return undefined;
+    return this._conversationHandle(id);
+  }
+  async createConversation(options = {}) {
+    let id;
+    await this._withLock(async () => {
+      id = this.state.meta.nextConversationId || (Object.keys(this.state.conversations).length + 2);
+      this.state.meta.nextConversationId = Number(id) + 1;
+      this.state.conversations[String(id)] = { id, ...(options.parent ? { parent: durableClone(options.parent) } : {}), ...(options.owner ? { owner: durableClone(options.owner) } : {}), createdAt: this._now() };
+      await this.save();
+    });
+    return this._conversationHandle(id);
+  }
+  watchTaskGraph() {
+    const self = this;
+    const observer = () => {};
+    return Promise.resolve({ snapshot: () => self._taskGraph(), subscribe(cb) { self._graphObservers.add(cb); return () => self._graphObservers.delete(cb); }, close() { self._graphObservers.delete(observer); } });
+  }
+  async observeTaskGraph(observer) {
+    this._graphObservers.add(observer);
+    return { initial: this._taskGraph(), close: () => { this._graphObservers.delete(observer); } };
+  }
+  async close() {
+    this._closed = true;
+    for (const cancel of Array.from(this._timers)) { try { cancel(); } catch (_) {} }
+    this._timers.clear();
+    this._sleepTimers.clear();
+    for (const controller of Array.from(this._controllers.values())) { try { controller.abort(); } catch (_) {} }
+    if (this.dirty) await this.save();
+    this.loaded = false;
+  }
+}
+export function createRegistry(definitions) {
+  const registry = new Map();
+  const listeners = new Set();
+  const definitionName = (value) => {
+    const def = durableUnwrapDefinition(value);
+    if (!def) return undefined;
+    return def.name !== undefined ? String(def.name) : (def.kind !== undefined ? String(def.kind) : undefined);
+  };
+  const emit = () => { for (const listener of Array.from(listeners)) { try { listener(registry.snapshot()); } catch (_) {} } };
+  registry.install = function install(value) {
+    if (!value) throw new TypeError("Registry install requires a definition");
+    const items = Array.isArray(value) ? value : [value];
+    for (const item of items) {
+      const def = durableUnwrapDefinition(item);
+      const name = definitionName(def);
+      if (!name) throw new TypeError("Registry definition requires a name");
+      if (this.has(name) && this.get(name) !== def) throw new Error("Definition already installed: " + name);
+      this.set(name, def);
+    }
+    emit();
+    return this;
+  };
+  registry.uninstall = function uninstall(nameOrDef) {
+    const name = nameOrDef && typeof nameOrDef === "object" ? definitionName(nameOrDef) : String(nameOrDef);
+    const removed = this.delete(name);
+    if (removed) emit();
+    return removed;
+  };
+  registry.register = function register(def) { return this.install(def); };
+  registry.snapshot = function snapshot() {
+    const out = {};
+    for (const [name, def] of this.entries()) out[name] = def;
+    return out;
+  };
+  registry.subscribe = function subscribe(listener) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const list = definitions instanceof Map ? [...definitions.values()]
+    : Array.isArray(definitions) ? definitions
+    : definitions && typeof definitions === "object" ? Object.values(definitions) : [];
+  for (const raw of list) {
+    if (!raw) continue;
+    const def = durableUnwrapDefinition(raw);
+    const name = definitionName(def);
+    if (name) registry.set(name, def);
+  }
+  return registry;
+}
+export function registryReader(value, context) {
+  const registry = value;
+  const ctx = context || {};
+  const storage = ctx.storage || ctx.tx || (ctx.adapter ? null : undefined);
+  const adapter = ctx.adapter || (storage ? durableStorageAdapter(storage, ctx.conversationId === undefined ? ROOT_CONVERSATION_ID : ctx.conversationId) : null);
+  const getDefinition = (name) => {
+    if (registry && typeof registry.get === "function") return registry.get(name);
+    if (registry && typeof registry === "object") return registry[name];
+    return undefined;
+  };
+  const listDefinitions = () => {
+    if (registry instanceof Map) return [...registry.entries()];
+    if (registry && typeof registry.entries === "function") return [...registry.entries()];
+    if (registry && typeof registry === "object") return Object.entries(registry);
+    return [];
+  };
+  return {
+    get: getDefinition,
+    has(name) { return getDefinition(name) !== undefined; },
+    list() { return listDefinitions().map(([, def]) => def); },
+    async read(name) {
+      const def = getDefinition(name);
+      if (adapter) {
+        const state = await adapter.load();
+        if (state && state.docs && Object.prototype.hasOwnProperty.call(state.docs, name)) return state.docs[name];
+      }
+      if (def && typeof def.initial === "function") return def.initial();
+      return def && def.initial !== undefined ? durableClone(def.initial) : undefined;
+    },
+    async snapshot() {
+      const out = {};
+      for (const [name] of listDefinitions()) out[name] = await this.read(name);
+      return out;
+    },
+  };
+}
 export class ConversationTranscript {
-  constructor() { throw unsupported("pi-durable ConversationTranscript"); }
+  constructor(load, options) {
+    const opts = options || {};
+    this.options = opts;
+    this.pageSize = opts.pageSize || 50;
+    this.conversationId = opts.conversationId === undefined ? ROOT_CONVERSATION_ID : opts.conversationId;
+    this._loader = typeof load === "function" ? load : null;
+    this._adapter = load && (typeof load === "object" || typeof load === "string") ? durableStorageAdapter(load, this.conversationId) : null;
+    this.entries = [];
+    this.nextCursor = null;
+  }
+  async load(options) {
+    const opts = Object.assign({ pageSize: this.pageSize }, options || {});
+    let result;
+    if (this._loader) result = await this._loader(opts);
+    else if (this._adapter) {
+      const state = await this._adapter.load();
+      result = state && Array.isArray(state.entries) ? state.entries : [];
+    } else result = [];
+    if (Array.isArray(result)) {
+      this.entries = result.slice();
+      this.nextCursor = null;
+    } else if (result && Array.isArray(result.entries)) {
+      this.entries = result.entries.slice();
+      this.nextCursor = result.nextCursor === undefined ? null : result.nextCursor;
+    } else {
+      this.entries = [];
+      this.nextCursor = null;
+    }
+    return this.entries;
+  }
+  async loadPage(options) {
+    const opts = Object.assign({ cursor: this.nextCursor || null, pageSize: this.pageSize }, options || {});
+    if (this._loader) {
+      const result = await this._loader(opts);
+      if (Array.isArray(result)) return { entries: result, nextCursor: null };
+      return result || { entries: [], nextCursor: null };
+    }
+    const all = await this.load(opts);
+    const start = opts.cursor ? Number(opts.cursor) || 0 : 0;
+    const size = opts.pageSize || this.pageSize;
+    const entries = all.slice(start, start + size);
+    const next = start + size < all.length ? String(start + size) : null;
+    this.nextCursor = next;
+    return { entries, nextCursor: next };
+  }
+  async append(entry) {
+    this.entries.push(entry);
+    if (this._adapter) {
+      const raw = await this._adapter.load();
+      const state = raw && typeof raw === "object" ? raw : { conversationId: this.conversationId, entries: [] };
+      if (!Array.isArray(state.entries)) state.entries = [];
+      state.entries.push(entry);
+      state.updatedAt = new Date().toISOString();
+      await this._adapter.save(state);
+    }
+    if (typeof this.options.onAppend === "function") await this.options.onAppend(entry);
+    return entry;
+  }
 }
 export function nativeTimer(callback, delayMs, options) {
   const handle = setTimeout(callback, delayMs);
@@ -10287,15 +12047,1434 @@ export function hostTimers(setTimer) {
     clearTimeout(handle) { clearTimeout(handle); },
   };
 }
-export function deliverSignal() { throw unsupported("pi-durable deliverSignal"); }
-export function readSignal() { throw unsupported("pi-durable readSignal"); }
+export function deliverSignal(record, token, key, value, now) {
+  const base = record && typeof record === "object" ? record : {};
+  const existing = Array.isArray(base.signals) ? base.signals.slice() : (Array.isArray(base.memos) ? base.memos.slice() : []);
+  const tokenName = typeof token === "string" ? token : (token && token.name ? String(token.name) : "");
+  const keyName = key && typeof key === "object" && key.key !== undefined ? String(key.key) : String(key);
+  const at = now === undefined ? Date.now() : now;
+  if (!existing.some((item) => item && item.token === tokenName && item.key === keyName)) {
+    existing.push({ token: tokenName, key: keyName, value, at });
+  }
+  const next = Object.assign({}, base, { signals: existing });
+  if (base.memos !== undefined) next.memos = existing;
+  next.updatedAt = at;
+  return next;
+}
+export function readSignal(recordOrMemos, token, key) {
+  const list = Array.isArray(recordOrMemos) ? recordOrMemos
+    : (recordOrMemos && Array.isArray(recordOrMemos.signals) ? recordOrMemos.signals
+      : (recordOrMemos && Array.isArray(recordOrMemos.memos) ? recordOrMemos.memos : []));
+  const tokenName = typeof token === "string" ? token : (token && token.name ? String(token.name) : "");
+  const keyName = key && typeof key === "object" && key.key !== undefined ? String(key.key) : String(key);
+  for (let i = list.length - 1; i >= 0; i--) {
+    const item = list[i];
+    if (item && item.token === tokenName && item.key === keyName) return item.value;
+  }
+  return undefined;
+}
 export function isSettled(record) { return !!record && (record.status === "fulfilled" || record.status === "rejected" || record.status === "settled"); }
 export const DEFAULT_MAX_LINES = 2000;
 export const DEFAULT_MAX_BYTES = 50 * 1024;
 export function formatSize(bytes) { return String(bytes) + "B"; }
 export function formatLimit(bytes) { return String(bytes) + "B"; }
-export default { UserEntry, AssistantEntry, SystemEntry, ToolResultEntry, ResetEntry, CompactionEntry, defineEntry, ROOT_CONVERSATION_ID, defineDoc, defineDocFamily, defineTask, defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool, CompactionTask, GenerationTask, ToolTask, InboxDoc, LiveDoc, AgentDoc, ProviderDoc, NestedCallDoc, Harness, configure, createRegistry, registryReader, ConversationTranscript, ReadAfterWrite, StorageRequestError, SessionFailed, ReadOnlySession, ConversationBusy, ConversationIdle };
+export default { UserEntry, AssistantEntry, SystemEntry, ToolResultEntry, ResetEntry, CompactionEntry, defineEntry, ROOT_CONVERSATION_ID, defineDoc, defineDocFamily, defineTask, defineSignal, SubmissionSettled, defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool, CompactionTask, GenerationTask, ToolTask, InboxDoc, LiveDoc, AgentDoc, ProviderDoc, NestedCallDoc, Harness, configure, createFileStorage, createRegistry, registryReader, ConversationTranscript, ReadAfterWrite, StorageRequestError, SessionFailed, ReadOnlySession, ConversationBusy, ConversationIdle, deliverSignal, readSignal };
 )PIJS";
+const char* kPiDurableInternal = R"PIJS(
+export class StorageRequestError extends Error {
+  constructor(message) { super(message); this.name = "StorageRequestError"; }
+}
+function coreClone(value) {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object") return value;
+  try { return typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value)); }
+  catch (_) { return JSON.parse(JSON.stringify(value)); }
+}
+function coreIdKey(id) {
+  if (id === undefined || id === null) throw new StorageRequestError("Record id is required");
+  return String(id);
+}
+function coreCompareIds(a, b) {
+  const na = Number(a), nb = Number(b);
+  if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+  const sa = String(a), sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+function coreCheckContext(context) {
+  if (context && context.signal && context.signal.aborted) {
+    throw new StorageRequestError("Storage operation aborted");
+  }
+}
+function coreEnsureRecord(write) {
+  if (!write || typeof write !== "object") throw new StorageRequestError("Storage write must be an object");
+  if (write.value !== undefined) {
+    if (!write.value || typeof write.value !== "object") throw new StorageRequestError("Record value must be an object");
+    return write.value;
+  }
+  if (write.record && typeof write.record === "object") return write.record;
+  throw new StorageRequestError("Storage write is missing a record");
+}
+function coreApplyOps(value, ops) {
+  let out = coreClone(value);
+  if (!Array.isArray(ops)) throw new StorageRequestError("Document delta ops must be an array");
+  for (const op of ops) {
+    if (!op || typeof op !== "object") throw new StorageRequestError("Invalid document delta operation");
+    if (op.op === "replace" || op.op === "add") {
+      if (op.path === undefined || op.path === "" || op.path === "/") { out = coreClone(op.value); continue; }
+      const parts = String(op.path).replace(/^\//, "").split("/");
+      let cur = out;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const key = parts[i];
+        if (cur[key] === undefined) cur[key] = {};
+        cur = cur[key];
+      }
+      const last = parts[parts.length - 1];
+      if (op.op === "add" && Array.isArray(cur)) cur.splice(Number(last), 0, coreClone(op.value));
+      else cur[last] = coreClone(op.value);
+      continue;
+    }
+    if (op.op === "remove") {
+      const parts = String(op.path || "").replace(/^\//, "").split("/");
+      let cur = out;
+      for (let i = 0; i < parts.length - 1; i++) cur = cur && cur[parts[i]];
+      if (cur && typeof cur === "object") {
+        const last = parts[parts.length - 1];
+        if (Array.isArray(cur)) cur.splice(Number(last), 1);
+        else delete cur[last];
+      }
+      continue;
+    }
+    if (op.path !== undefined && op.value !== undefined) {
+      const parts = String(op.path).replace(/^\//, "").split("/");
+      let cur = out;
+      for (let i = 0; i < parts.length - 1; i++) { if (!cur[parts[i]]) cur[parts[i]] = {}; cur = cur[parts[i]]; }
+      cur[parts[parts.length - 1]] = coreClone(op.value);
+      continue;
+    }
+    throw new StorageRequestError("Unsupported document delta operation");
+  }
+  return out;
+}
+function coreScopeEqual(a, b) {
+  return JSON.stringify(a || null) === JSON.stringify(b || null);
+}
+function coreAddressMatch(record, address) {
+  if (!record || !address) return false;
+  if (record.kind !== address.kind) return false;
+  if (!coreScopeEqual(record.scope, address.scope)) return false;
+  return String(record.key === undefined ? "" : record.key) === String(address.key === undefined ? "" : address.key);
+}
+function coreAliveAt(record, at, seq) {
+  if (record.createdAt !== undefined && seq !== undefined && Number(record.createdAt) > seq) return false;
+  if (record.retiredAt !== undefined && (at === "current" || Number(record.retiredAt) <= seq)) return false;
+  return true;
+}
+function corePageFrom(items, limit, order, idField) {
+  const cap = Number.isFinite(limit) && limit >= 0 ? limit : items.length;
+  const sliced = items.slice(0, cap);
+  if (items.length <= cap) return { items: sliced };
+  const last = sliced[sliced.length - 1];
+  return { items: sliced, next: { order, after: last ? last[idField] : undefined } };
+}
+export function createDurableStorageCore(adapter, options = {}) {
+  const emptyState = () => ({ version: 1, nextId: 2, nextSeq: 1, conversations: {}, entries: {}, entrySeq: {}, tasks: {}, submissions: {}, documents: {}, nextDocId: 2, kv: {}, meta: {} });
+  let state = null;
+  let loaded = false;
+  let closed = false;
+  let queue = Promise.resolve();
+  const load = async () => {
+    if (closed) throw new StorageRequestError("Storage is closed");
+    if (loaded) return;
+    const raw = await adapter.load();
+    state = raw && typeof raw === "object" ? Object.assign(emptyState(), coreClone(raw)) : emptyState();
+    for (const key of Object.keys(state)) if (state[key] === undefined || state[key] === null) state[key] = emptyState()[key];
+    if (!state.kv || typeof state.kv !== "object") state.kv = {};
+    if (!state.meta || typeof state.meta !== "object") state.meta = {};
+    loaded = true;
+  };
+  const persist = async () => {
+    await adapter.save(coreClone(state));
+  };
+  const run = (fn) => {
+    const p = queue.then(async () => {
+      await load();
+      return await fn();
+    });
+    queue = p.catch(() => {});
+    return p;
+  };
+  const visibleChain = (conversationId) => {
+    const ids = [];
+    let cur = state.conversations[coreIdKey(conversationId)];
+    let guard = 0;
+    while (cur && guard++ < 1024) {
+      ids.push(cur.id);
+      if (!cur.parent || cur.parent.conversationId === undefined) break;
+      cur = state.conversations[coreIdKey(cur.parent.conversationId)];
+    }
+    return ids;
+  };
+  const ancestorsCutoff = (conversationId) => {
+    const chain = [];
+    let cur = state.conversations[coreIdKey(conversationId)];
+    let guard = 0;
+    while (cur && guard++ < 1024) {
+      chain.push({ id: cur.id, parent: cur.parent || null });
+      if (!cur.parent) break;
+      cur = state.conversations[coreIdKey(cur.parent.conversationId)];
+    }
+    return chain;
+  };
+  const visibleEntry = (conversationId, entryId) => {
+    const entry = state.entries[coreIdKey(entryId)];
+    if (!entry) return undefined;
+    let curConv = state.conversations[coreIdKey(conversationId)];
+    let entryConvId = entry.conversationId;
+    let cutoff = Infinity;
+    let guard = 0;
+    while (curConv && guard++ < 1024) {
+      if (coreIdKey(curConv.id) === coreIdKey(entryConvId)) {
+        const entryNum = Number(entry.id);
+        if (Number.isFinite(entryNum)) {
+          if (entryNum <= cutoff) return entry;
+        } else if (curConv.id === entryConvId) return entry;
+      }
+      if (!curConv.parent) break;
+      cutoff = Number(curConv.parent.at);
+      curConv = state.conversations[coreIdKey(curConv.parent.conversationId)];
+    }
+    return undefined;
+  };
+  const visibleEntries = (conversationId) => {
+    const chain = ancestorsCutoff(conversationId);
+    const out = [];
+    for (const entry of Object.values(state.entries)) {
+      const ec = coreIdKey(entry.conversationId);
+      for (let i = 0; i < chain.length; i++) {
+        const link = chain[i];
+        if (coreIdKey(link.id) !== ec) continue;
+        if (i === 0) { out.push(entry); break; }
+        const cutoff = Number(chain[i - 1].parent && chain[i - 1].parent.at);
+        if (Number.isFinite(cutoff) && Number(entry.id) <= cutoff) { out.push(entry); break; }
+        break;
+      }
+    }
+    return out;
+  };
+  const materializeDoc = (doc, at) => {
+    const seq = at === "current" || at === undefined ? Infinity : Number(at);
+    if (at !== "current" && at !== undefined && !Number.isFinite(seq)) throw new StorageRequestError("Invalid document point");
+    let base = null, baseIndex = -1;
+    const revisions = doc.revisions || [];
+    for (let i = 0; i < revisions.length; i++) {
+      const rev = revisions[i];
+      if (Number(rev.seq) <= seq && rev.kind === "base") { base = rev; baseIndex = i; }
+      else if (Number(rev.seq) > seq) break;
+    }
+    if (!base) return undefined;
+    let value = coreClone(base.value);
+    let version = base.version;
+    let deltas = 0;
+    for (let i = baseIndex + 1; i < revisions.length; i++) {
+      const rev = revisions[i];
+      if (Number(rev.seq) > seq) break;
+      if (rev.kind === "base") { value = coreClone(rev.value); version = rev.version; deltas = 0; }
+      else { value = coreApplyOps(value, rev.ops || []); version = rev.version; deltas++; }
+    }
+    return { version, value, deltasSinceBase: deltas };
+  };
+  const recordState = () => coreClone(state);
+  const api = {
+    get state() { return state; },
+    async read(key) {
+      return await run(async () => {
+        coreCheckContext({});
+        const value = state.kv[coreIdKey(key)];
+        return value === undefined ? undefined : coreClone(value);
+      });
+    },
+    async write(key, value) {
+      return await run(async () => {
+        coreCheckContext({});
+        const k = coreIdKey(key);
+        if (value === undefined) delete state.kv[k];
+        else state.kv[k] = coreClone(value);
+        await persist();
+        return value;
+      });
+    },
+    snapshot() { return recordState(); },
+    async mintId() {
+      return await run(async () => {
+        coreCheckContext({});
+        const id = Number(state.nextId) || 2;
+        state.nextId = id + 1;
+        await persist();
+        return id;
+      });
+    },
+    async commit(batches, receive, context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        let stored = 0;
+        for (let bi = 0; bi < batches.length; bi++) {
+          coreCheckContext(context);
+          const batch = Array.isArray(batches[bi]) ? batches[bi] : [];
+          if (batch.length === 0) throw new StorageRequestError("A storage commit batch must contain at least one write");
+          const candidate = coreClone(state);
+          const seq = Number(candidate.nextSeq) || 1;
+          candidate.nextSeq = seq + 1;
+          try {
+            for (const write of batch) {
+              if (!write || typeof write !== "object") throw new StorageRequestError("Invalid storage write");
+              const type = write.type;
+              if (type === "conversation") {
+                const rec = coreClone(coreEnsureRecord(write));
+                const key = coreIdKey(rec.id);
+                if (candidate.conversations[key]) throw new StorageRequestError("Conversation already exists: " + key);
+                candidate.conversations[key] = rec;
+              } else if (type === "entry") {
+                const rec = coreClone(coreEnsureRecord(write));
+                const key = coreIdKey(rec.id);
+                if (candidate.entries[key]) throw new StorageRequestError("Entry already exists: " + key);
+                if (!candidate.conversations[coreIdKey(rec.conversationId)]) throw new StorageRequestError("Unknown conversation: " + rec.conversationId);
+                candidate.entries[key] = rec;
+                candidate.entrySeq[key] = seq;
+              } else if (type === "task") {
+                const rec = coreClone(coreEnsureRecord(write));
+                candidate.tasks[coreIdKey(rec.id)] = rec;
+              } else if (type === "submission") {
+                const rec = coreClone(coreEnsureRecord(write));
+                candidate.submissions[coreIdKey(rec.id)] = rec;
+              } else if (type === "document.create") {
+                const rec = coreClone(write.record || {});
+                if (rec.id === undefined) rec.id = candidate.nextDocId++;
+                const key = coreIdKey(rec.id);
+                if (candidate.documents[key]) throw new StorageRequestError("Document already exists: " + key);
+                const active = Object.values(candidate.documents).find((d) => coreAddressMatch(d.record, { kind: rec.kind, key: rec.key, scope: rec.scope }) && d.record.retiredAt === undefined);
+                if (active) throw new StorageRequestError("Document address already exists");
+                rec.createdAt = seq;
+                const content = write.content || { kind: "base", version: 1, value: {} };
+                if (!content || content.kind !== "base") throw new StorageRequestError("Document.create requires base content");
+                candidate.documents[key] = { record: rec, revisions: [{ kind: "base", version: content.version, value: coreClone(content.value), seq }] };
+              } else if (type === "document.change") {
+                const key = coreIdKey(write.id);
+                const doc = candidate.documents[key];
+                if (!doc) throw new StorageRequestError("Unknown document: " + key);
+                if (doc.record.retiredAt !== undefined) throw new StorageRequestError("Document is retired: " + key);
+                const content = write.content;
+                if (!content || typeof content !== "object") throw new StorageRequestError("Document.change requires content");
+                const rev = content.kind === "base"
+                  ? { kind: "base", version: content.version, value: coreClone(content.value), seq }
+                  : { kind: "delta", version: content.version, ops: coreClone(content.ops || []), seq };
+                doc.revisions.push(rev);
+              } else if (type === "document.copy") {
+                const rec = coreClone(write.record || {});
+                if (rec.id === undefined) rec.id = candidate.nextDocId++;
+                const key = coreIdKey(rec.id);
+                if (candidate.documents[key]) throw new StorageRequestError("Document already exists: " + key);
+                const srcKey = coreIdKey(write.source && write.source.id);
+                const src = candidate.documents[srcKey];
+                if (!src) throw new StorageRequestError("Unknown document copy source: " + srcKey);
+                const mat = materializeDoc(src, write.source.at);
+                if (!mat) throw new StorageRequestError("Document copy source has no value at point");
+                rec.createdAt = seq;
+                candidate.documents[key] = { record: rec, revisions: [{ kind: "base", version: mat.version, value: mat.value, seq }] };
+              } else if (type === "document.retire") {
+                const key = coreIdKey(write.id);
+                const doc = candidate.documents[key];
+                if (!doc) throw new StorageRequestError("Unknown document: " + key);
+                if (doc.record.retiredAt === undefined) doc.record.retiredAt = seq;
+              } else {
+                throw new StorageRequestError("Unknown storage write type: " + String(type));
+              }
+            }
+          } catch (error) {
+            return { kind: "refused", stored, refused: { message: String(error && error.message || error), code: error && error.code } };
+          }
+          const previous = state;
+          state = candidate;
+          try { await persist(); }
+          catch (error) { state = previous; throw error; }
+          if (typeof receive === "function") receive(bi, seq);
+          stored++;
+        }
+        return { kind: "stored", stored };
+      });
+    },
+    async conversation(id, context) {
+      return await run(async () => { coreCheckContext(context); const rec = state.conversations[coreIdKey(id)]; return rec ? coreClone(rec) : undefined; });
+    },
+    async scanConversations(query = {}, limit = 100, cursor, context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        const order = (query && query.order) || (cursor && cursor.order) || "ascending";
+        if (cursor && cursor.order && query && query.order && cursor.order !== query.order) throw new StorageRequestError("Cursor order mismatch");
+        let list = Object.values(state.conversations).filter((rec) => {
+          if (query.ownerConversationId !== undefined && (!rec.owner || coreIdKey(rec.owner.conversationId) !== coreIdKey(query.ownerConversationId))) return false;
+          if (query.ownerTaskId !== undefined && (!rec.owner || coreIdKey(rec.owner.taskId) !== coreIdKey(query.ownerTaskId))) return false;
+          if (cursor && cursor.after !== undefined) {
+            const cmp = coreCompareIds(rec.id, cursor.after);
+            if (order === "ascending" ? cmp <= 0 : cmp >= 0) return false;
+          }
+          return true;
+        });
+        list.sort((a, b) => coreCompareIds(a.id, b.id) * (order === "ascending" ? 1 : -1));
+        return corePageFrom(list.map(coreClone), limit, order, "id");
+      });
+    },
+    async entry(id, second, third) {
+      return await run(async () => {
+        if (arguments.length >= 3 || (second !== undefined && second !== null && typeof second !== "object")) {
+          const convId = id, entryId = second, context = third;
+          coreCheckContext(context);
+          const ent = visibleEntry(convId, entryId);
+          if (!ent) return undefined;
+          return { entry: coreClone(ent), commitSeq: state.entrySeq[coreIdKey(ent.id)] || 0 };
+        } else {
+          coreCheckContext(second);
+          const ent = state.entries[coreIdKey(id)];
+          if (!ent) return undefined;
+          return { entry: coreClone(ent), commitSeq: state.entrySeq[coreIdKey(ent.id)] || 0 };
+        }
+      });
+    },
+    async findLatestHeadMarker(conversationId, atOrBeforeEntryId, context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        let list = visibleEntries(conversationId).filter((e) => e.head !== undefined);
+        if (atOrBeforeEntryId !== undefined) list = list.filter((e) => coreCompareIds(e.id, atOrBeforeEntryId) <= 0);
+        list.sort((a, b) => coreCompareIds(b.id, a.id));
+        const found = list[0];
+        if (!found) return undefined;
+        const out = coreClone(found);
+        out.head = found.head;
+        return out;
+      });
+    },
+    async scanEntries(query = {}, limit = 100, cursor, context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        const convId = query.conversationId;
+        if (convId === undefined) throw new StorageRequestError("EntryQuery requires conversationId");
+        const order = (query && query.order) || (cursor && cursor.order) || "descending";
+        if (cursor && cursor.order && query.order && cursor.order !== query.order) throw new StorageRequestError("Cursor order mismatch");
+        let list = visibleEntries(convId).filter((e) => {
+          if (query.minEntryId !== undefined && coreCompareIds(e.id, query.minEntryId) < 0) return false;
+          if (query.maxEntryId !== undefined && coreCompareIds(e.id, query.maxEntryId) > 0) return false;
+          if (cursor && cursor.after !== undefined) {
+            const cmp = coreCompareIds(e.id, cursor.after);
+            if (order === "ascending" ? cmp <= 0 : cmp >= 0) return false;
+          }
+          return true;
+        });
+        list.sort((a, b) => coreCompareIds(a.id, b.id) * (order === "ascending" ? 1 : -1));
+        return corePageFrom(list.map(coreClone), limit, order, "id");
+      });
+    },
+    async task(id, context) {
+      return await run(async () => { coreCheckContext(context); const rec = state.tasks[coreIdKey(id)]; return rec ? coreClone(rec) : undefined; });
+    },
+    async scanTasks(query = {}, limit = 100, cursor, context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        const order = query.order || (cursor && cursor.order) || "ascending";
+        if (cursor && cursor.order && query.order && cursor.order !== query.order) throw new StorageRequestError("Cursor order mismatch");
+        let list = Object.values(state.tasks).filter((t) => {
+          if (query.conversationId !== undefined && coreIdKey(t.conversationId) !== coreIdKey(query.conversationId)) return false;
+          if (query.kind !== undefined && t.kind !== query.kind) return false;
+          if (query.status !== undefined && (!t.state || t.state.status !== query.status)) return false;
+          if (query.abortRequested !== undefined && !!t.abortRequested !== !!query.abortRequested) return false;
+          if (query.background !== undefined && !!t.background !== !!query.background) return false;
+          if (cursor && cursor.after !== undefined) {
+            const cmp = coreCompareIds(t.id, cursor.after);
+            if (order === "ascending" ? cmp <= 0 : cmp >= 0) return false;
+          }
+          return true;
+        });
+        list.sort((a, b) => coreCompareIds(a.id, b.id) * (order === "ascending" ? 1 : -1));
+        return corePageFrom(list.map(coreClone), limit, order, "id");
+      });
+    },
+    async submission(id, context) {
+      return await run(async () => { coreCheckContext(context); const rec = state.submissions[coreIdKey(id)]; return rec ? coreClone(rec) : undefined; });
+    },
+    async scanSubmissions(query = {}, limit = 100, cursor, context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        const order = query.order || (cursor && cursor.order) || "ascending";
+        if (cursor && cursor.order && query.order && cursor.order !== query.order) throw new StorageRequestError("Cursor order mismatch");
+        let list = Object.values(state.submissions).filter((s) => {
+          if (query.conversationId !== undefined && coreIdKey(s.conversationId) !== coreIdKey(query.conversationId)) return false;
+          if (query.status !== undefined && s.status !== query.status) return false;
+          if (cursor && cursor.after !== undefined) {
+            const cmp = coreCompareIds(s.id, cursor.after);
+            if (order === "ascending" ? cmp <= 0 : cmp >= 0) return false;
+          }
+          return true;
+        });
+        list.sort((a, b) => coreCompareIds(a.id, b.id) * (order === "ascending" ? 1 : -1));
+        return corePageFrom(list.map(coreClone), limit, order, "id");
+      });
+    },
+    async submissionByRequest(conversationId, requestId, context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        const found = Object.values(state.submissions).find((s) => coreIdKey(s.conversationId) === coreIdKey(conversationId) && s.requestId === requestId);
+        return found ? coreClone(found) : undefined;
+      });
+    },
+    async findDocument(address, at = "current", context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        const seq = at === "current" ? undefined : Number(at);
+        let best;
+        for (const doc of Object.values(state.documents)) {
+          if (!coreAddressMatch(doc.record, address)) continue;
+          if (!coreAliveAt(doc.record, at, seq)) continue;
+          if (!best || coreCompareIds(doc.record.createdAt, best.record.createdAt) > 0 || coreCompareIds(doc.record.id, best.record.id) > 0) best = doc;
+        }
+        return best ? coreClone(best.record) : undefined;
+      });
+    },
+    async document(id, at = "current", context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        const doc = state.documents[coreIdKey(id)];
+        if (!doc) return undefined;
+        const seq = at === "current" ? undefined : Number(at);
+        if (!coreAliveAt(doc.record, at, seq)) return undefined;
+        const mat = materializeDoc(doc, at);
+        if (!mat) return undefined;
+        return { record: coreClone(doc.record), version: mat.version, value: mat.value, deltasSinceBase: mat.deltasSinceBase };
+      });
+    },
+    async scanDocuments(query = {}, limit = 100, cursor, context) {
+      return await run(async () => {
+        coreCheckContext(context);
+        const at = query.at === undefined ? "current" : query.at;
+        const seq = at === "current" ? undefined : Number(at);
+        const order = query.order || (cursor && cursor.order) || "ascending";
+        let list = Object.values(state.documents).filter((doc) => {
+          if (!coreScopeEqual(doc.record.scope, query.scope)) return false;
+          if (query.kind !== undefined && doc.record.kind !== query.kind) return false;
+          if (!coreAliveAt(doc.record, at, seq)) return false;
+          if (cursor && cursor.after !== undefined) {
+            const cmp = coreCompareIds(doc.record.id, cursor.after);
+            if (order === "ascending" ? cmp <= 0 : cmp >= 0) return false;
+          }
+          return true;
+        });
+        list.sort((a, b) => coreCompareIds(a.record.id, b.record.id) * (order === "ascending" ? 1 : -1));
+        return corePageFrom(list.map((d) => coreClone(d.record)), limit, order, "id");
+      });
+    },
+    publishing(publish) { if (typeof publish === "function") publish(); },
+    async close(context) {
+      coreCheckContext(context);
+      closed = true;
+    }
+  };
+  return api;
+}
+export function bindDurableStorage(target, adapter, options = {}) {
+  const core = createDurableStorageCore(adapter, options);
+  const methods = ["mintId", "commit", "conversation", "scanConversations", "entry", "findLatestHeadMarker", "scanEntries", "task", "scanTasks", "submission", "scanSubmissions", "submissionByRequest", "findDocument", "document", "scanDocuments", "publishing", "read", "write"];
+  for (const name of methods) {
+    if (typeof core[name] === "function" && typeof target[name] !== "function") {
+      Object.defineProperty(target, name, { value: core[name].bind(core), writable: true, configurable: true, enumerable: false });
+    }
+  }
+  const originalClose = typeof target.close === "function" ? target.close.bind(target) : null;
+  Object.defineProperty(target, "close", {
+    value: async function(context) {
+      try { await core.close(context); } finally { if (originalClose) await originalClose(); }
+    },
+    writable: true, configurable: true, enumerable: false
+  });
+  target._durableCore = core;
+  return target;
+}
+export default { createDurableStorageCore, bindDurableStorage, StorageRequestError };
+)PIJS";
+const char* kNodeSqlite = R"PIJS(
+function callSqliteHost(op, params) {
+  if (!globalThis.piHost || typeof piHost.call !== "function") {
+    throw new Error("pi-cpp: sqlite host bridge is unavailable");
+  }
+  return piHost.call("ext.sync", op, params || {});
+}
+function normalizeSqliteValue(value) {
+  if (value === undefined) return null;
+  if (typeof value === "bigint") return Number(value);
+  if (value instanceof Uint8Array) return Array.from(value);
+  if (value instanceof ArrayBuffer) return Array.from(new Uint8Array(value));
+  if (ArrayBuffer.isView(value)) return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  return value;
+}
+function normalizeSqliteParams(args) {
+  if (args.length === 0) return [];
+  if (args.length === 1) {
+    const first = args[0];
+    if (Array.isArray(first)) return first.map(normalizeSqliteValue);
+    if (first instanceof Uint8Array || first instanceof ArrayBuffer || ArrayBuffer.isView(first)) return [normalizeSqliteValue(first)];
+    if (first && typeof first === "object" && !(first instanceof Date)) {
+      const out = {};
+      for (const key of Object.keys(first)) out[key] = normalizeSqliteValue(first[key]);
+      return out;
+    }
+    return [normalizeSqliteValue(first)];
+  }
+  return args.map(normalizeSqliteValue);
+}
+function sqliteRowToObject(columns, row) {
+  const out = {};
+  for (let i = 0; i < columns.length; i++) {
+    let value = row[i];
+    if (Array.isArray(value)) value = Uint8Array.from(value);
+    out[columns[i]] = value;
+  }
+  return out;
+}
+export class StatementSync {
+  constructor(db, sql) { this.db = db; this.sql = sql; }
+  _requireOpen() {
+    if (!this.db || !this.db._handle) throw new Error("database is not open");
+  }
+  run(...args) {
+    this._requireOpen();
+    return callSqliteHost("sqlite.run", { handle: this.db._handle, sql: this.sql, params: normalizeSqliteParams(args) });
+  }
+  get(...args) {
+    this._requireOpen();
+    const result = callSqliteHost("sqlite.query", { handle: this.db._handle, sql: this.sql, params: normalizeSqliteParams(args) });
+    if (!result || !result.rows || result.rows.length === 0) return undefined;
+    return sqliteRowToObject(result.columns || [], result.rows[0]);
+  }
+  all(...args) {
+    this._requireOpen();
+    const result = callSqliteHost("sqlite.query", { handle: this.db._handle, sql: this.sql, params: normalizeSqliteParams(args) });
+    if (!result || !result.rows) return [];
+    return result.rows.map((row) => sqliteRowToObject(result.columns || [], row));
+  }
+  iterate(...args) {
+    return this.all(...args)[Symbol.iterator]();
+  }
+}
+export class DatabaseSync {
+  constructor(path, options) {
+    if (typeof path !== "string") throw new TypeError("database path must be a string");
+    const opts = options && typeof options === "object" ? options : {};
+    this._path = path;
+    this._options = opts;
+    this._handle = 0;
+    const opened = callSqliteHost("sqlite.open", { path, readOnly: !!opts.readOnly });
+    this._handle = Number(opened && opened.handle) || 0;
+    if (this._handle && opts.enableForeignKeyConstraints === false) {
+      callSqliteHost("sqlite.exec", { handle: this._handle, sql: "PRAGMA foreign_keys = OFF;" });
+    }
+  }
+  get isOpen() { return this._handle !== 0; }
+  _requireOpen() {
+    if (!this._handle) throw new Error("database is not open");
+  }
+  exec(sql) {
+    this._requireOpen();
+    callSqliteHost("sqlite.exec", { handle: this._handle, sql: String(sql) });
+  }
+  prepare(sql) {
+    this._requireOpen();
+    return new StatementSync(this, String(sql));
+  }
+  close() {
+    if (!this._handle) return;
+    const handle = this._handle;
+    this._handle = 0;
+    callSqliteHost("sqlite.close", { handle });
+  }
+}
+export default { DatabaseSync, StatementSync };
+)PIJS";
+
+const char* kPiDurableSqlite = R"PIJS(
+import { bindDurableStorage } from "@earendil-works/pi-durable/internal/core";
+export const CURRENT_SQLITE_SCHEMA_VERSION = 3;
+const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function validateSqlitePrefix(prefix) {
+  if (prefix === undefined || prefix === null || prefix === "") return "";
+  if (typeof prefix !== "string" || !IDENT_RE.test(prefix) || /^sqlite_/i.test(prefix)) {
+    throw new Error("Invalid SQLite prefix: " + String(prefix));
+  }
+  return prefix;
+}
+function sqliteTable(prefix, name) {
+  return prefix ? prefix + "_" + name : name;
+}
+function quoteSqliteIdent(name) {
+  return '"' + String(name).replace(/"/g, '""') + '"';
+}
+function requireSqliteDatabase(db) {
+  if (!db || typeof db.exec !== "function" || typeof db.prepare !== "function") {
+    throw new TypeError("SqliteStorage.open requires a SQLite database object");
+  }
+}
+function sqliteNow() { return new Date().toISOString(); }
+function sqliteMigrationStatements(t) {
+  return [
+    "CREATE TABLE IF NOT EXISTS " + quoteSqliteIdent(t("durable_schema")) + " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)",
+  ];
+}
+export const SQLITE_MIGRATIONS = [
+  {
+    version: 1,
+    name: "durable_core",
+    tables: [
+      "durable_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
+      "durable_ids(kind TEXT PRIMARY KEY, next_id INTEGER NOT NULL)",
+      "durable_conversations(conversation_id TEXT PRIMARY KEY, next_entry_id INTEGER NOT NULL DEFAULT 0, value TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL)",
+      "durable_entries(conversation_id TEXT NOT NULL, entry_id TEXT NOT NULL, offset INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (conversation_id, entry_id))",
+      "durable_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    ],
+  },
+  {
+    version: 2,
+    name: "durable_tasks",
+    tables: [
+      "durable_tasks(task_id TEXT PRIMARY KEY, conversation_id TEXT, status TEXT NOT NULL, value TEXT, updated_at TEXT NOT NULL)",
+      "durable_submissions(submission_id TEXT PRIMARY KEY, task_id TEXT, value TEXT, created_at TEXT NOT NULL)",
+      "durable_record_ids(scope TEXT NOT NULL, record_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (scope, record_id))",
+    ],
+  },
+  {
+    version: 3,
+    name: "durable_documents",
+    tables: [
+      "durable_documents(conversation_id TEXT NOT NULL, doc_id TEXT NOT NULL, value TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (conversation_id, doc_id))",
+      "durable_document_revisions(conversation_id TEXT NOT NULL, doc_id TEXT NOT NULL, revision INTEGER NOT NULL, value TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (conversation_id, doc_id, revision))",
+    ],
+  },
+];
+export async function applySqliteMigrations(db, options = {}) {
+  requireSqliteDatabase(db);
+  const prefix = validateSqlitePrefix(options && options.prefix);
+  const t = (name) => sqliteTable(prefix, name);
+  const schemaTable = quoteSqliteIdent(t("durable_schema"));
+  db.exec("CREATE TABLE IF NOT EXISTS " + schemaTable + " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)");
+  const applied = db.prepare("SELECT version FROM " + schemaTable + " ORDER BY version").all();
+  let current = 0;
+  for (const row of applied) current = Math.max(current, Number(row.version) || 0);
+  for (const migration of SQLITE_MIGRATIONS) {
+    if (migration.version <= current) continue;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const table of migration.tables) {
+        db.exec("CREATE TABLE IF NOT EXISTS " + quoteSqliteIdent(t(table.slice(0, table.indexOf("(")))) + table.slice(table.indexOf("(")));
+      }
+      db.prepare("INSERT INTO " + schemaTable + "(version, name, applied_at) VALUES (?, ?, ?)").run(migration.version, migration.name, sqliteNow());
+      db.exec("COMMIT");
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch (_) {}
+      throw error;
+    }
+  }
+  return Math.max(current, CURRENT_SQLITE_SCHEMA_VERSION);
+}
+const SQLITE_CORE_META_PREFIX = "__core_meta__:";
+const SQLITE_CORE_KV_PREFIX = "__core_kv__:";
+const SQLITE_CORE_DOC_CONVERSATION = "__core__";
+function sqliteCoreLoad(db, prefix) {
+  const t = (name) => quoteSqliteIdent(sqliteTable(prefix, name));
+  const legacy = db.prepare("SELECT value FROM " + t("durable_metadata") + " WHERE key = ?").get("__durable_core__");
+  const conversations = db.prepare("SELECT value FROM " + t("durable_conversations")).all();
+  const entries = db.prepare("SELECT offset, value FROM " + t("durable_entries")).all();
+  const tasks = db.prepare("SELECT value FROM " + t("durable_tasks")).all();
+  const submissions = db.prepare("SELECT value FROM " + t("durable_submissions")).all();
+  const documents = db.prepare("SELECT value FROM " + t("durable_documents") + " WHERE conversation_id = ?").all(SQLITE_CORE_DOC_CONVERSATION);
+  const hasRows = conversations.length || entries.length || tasks.length || submissions.length || documents.length;
+  if (!hasRows && legacy && legacy.value) {
+    try { return JSON.parse(legacy.value); } catch (_) {}
+  }
+  const state = { version: 1, nextId: 2, nextSeq: 1, conversations: {}, entries: {}, entrySeq: {}, tasks: {}, submissions: {}, documents: {}, nextDocId: 2, kv: {}, meta: {} };
+  for (const row of db.prepare("SELECT kind, next_id FROM " + t("durable_ids")).all()) {
+    if (row.kind === "next_id") state.nextId = Number(row.next_id) || 2;
+    else if (row.kind === "next_seq") state.nextSeq = Number(row.next_id) || 1;
+    else if (row.kind === "next_doc_id") state.nextDocId = Number(row.next_id) || 2;
+  }
+  for (const row of db.prepare("SELECT key, value FROM " + t("durable_metadata") + " WHERE key LIKE '__core_meta__:%'").all()) {
+    try { state.meta[row.key.slice(SQLITE_CORE_META_PREFIX.length)] = JSON.parse(row.value); } catch (_) {}
+  }
+  for (const row of db.prepare("SELECT key, value FROM " + t("durable_kv") + " WHERE key LIKE '__core_kv__:%'").all()) {
+    try { state.kv[row.key.slice(SQLITE_CORE_KV_PREFIX.length)] = JSON.parse(row.value); } catch (_) {}
+  }
+  for (const row of conversations) { try { const rec = JSON.parse(row.value); state.conversations[String(rec.id)] = rec; } catch (_) {} }
+  for (const row of entries) { try { const rec = JSON.parse(row.value); state.entries[String(rec.id)] = rec; state.entrySeq[String(rec.id)] = Number(row.offset) || 0; } catch (_) {} }
+  for (const row of tasks) { try { const rec = JSON.parse(row.value); state.tasks[String(rec.id)] = rec; } catch (_) {} }
+  for (const row of submissions) { try { const rec = JSON.parse(row.value); state.submissions[String(rec.id)] = rec; } catch (_) {} }
+  for (const row of documents) {
+    try {
+      const parsed = JSON.parse(row.value);
+      const doc = parsed && parsed.record ? parsed : { record: parsed, revisions: [] };
+      if (doc.record && doc.record.id !== undefined) state.documents[String(doc.record.id)] = doc;
+    } catch (_) {}
+  }
+  return state;
+}
+function sqliteCoreSave(db, prefix, state) {
+  const t = (name) => quoteSqliteIdent(sqliteTable(prefix, name));
+  const now = sqliteNow();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const table of ["durable_conversations", "durable_entries", "durable_tasks", "durable_submissions", "durable_record_ids", "durable_ids"]) {
+      db.exec("DELETE FROM " + t(table));
+    }
+    db.exec("DELETE FROM " + t("durable_documents") + " WHERE conversation_id = '" + SQLITE_CORE_DOC_CONVERSATION + "'");
+    db.exec("DELETE FROM " + t("durable_document_revisions") + " WHERE conversation_id = '" + SQLITE_CORE_DOC_CONVERSATION + "'");
+    db.exec("DELETE FROM " + t("durable_metadata") + " WHERE key LIKE '__core_meta__:%'");
+    db.exec("DELETE FROM " + t("durable_kv") + " WHERE key LIKE '__core_kv__:%'");
+    const putId = db.prepare("INSERT INTO " + t("durable_ids") + "(kind, next_id) VALUES (?, ?)");
+    putId.run("next_id", Number(state.nextId) || 2);
+    putId.run("next_seq", Number(state.nextSeq) || 1);
+    putId.run("next_doc_id", Number(state.nextDocId) || 2);
+    const putMeta = db.prepare("INSERT INTO " + t("durable_metadata") + "(key, value, updated_at) VALUES (?, ?, ?)");
+    for (const [key, value] of Object.entries(state.meta || {})) putMeta.run(SQLITE_CORE_META_PREFIX + key, JSON.stringify(value), now);
+    const putKv = db.prepare("INSERT INTO " + t("durable_kv") + "(key, value, updated_at) VALUES (?, ?, ?)");
+    for (const [key, value] of Object.entries(state.kv || {})) putKv.run(SQLITE_CORE_KV_PREFIX + key, JSON.stringify(value), now);
+    const putConv = db.prepare("INSERT INTO " + t("durable_conversations") + "(conversation_id, next_entry_id, value, updated_at) VALUES (?, ?, ?, ?)");
+    for (const rec of Object.values(state.conversations || {})) putConv.run(String(rec.id), 0, JSON.stringify(rec), now);
+    const putEntry = db.prepare("INSERT INTO " + t("durable_entries") + "(conversation_id, entry_id, offset, value) VALUES (?, ?, ?, ?)");
+    for (const rec of Object.values(state.entries || {})) {
+      putEntry.run(String(rec.conversationId), String(rec.id), Number((state.entrySeq || {})[String(rec.id)]) || 0, JSON.stringify(rec));
+    }
+    const putTask = db.prepare("INSERT INTO " + t("durable_tasks") + "(task_id, conversation_id, status, value, updated_at) VALUES (?, ?, ?, ?, ?)");
+    for (const rec of Object.values(state.tasks || {})) {
+      putTask.run(String(rec.id), rec.conversationId === undefined ? null : String(rec.conversationId), rec.state && rec.state.status ? String(rec.state.status) : "", JSON.stringify(rec), now);
+    }
+    const putSub = db.prepare("INSERT INTO " + t("durable_submissions") + "(submission_id, task_id, value, created_at) VALUES (?, ?, ?, ?)");
+    for (const rec of Object.values(state.submissions || {})) {
+      putSub.run(String(rec.id), rec.taskId === undefined ? null : String(rec.taskId), JSON.stringify(rec), rec.createdAt !== undefined ? String(rec.createdAt) : now);
+    }
+    const putDoc = db.prepare("INSERT INTO " + t("durable_documents") + "(conversation_id, doc_id, value, revision, updated_at) VALUES (?, ?, ?, ?, ?)");
+    const putRev = db.prepare("INSERT INTO " + t("durable_document_revisions") + "(conversation_id, doc_id, revision, value, created_at) VALUES (?, ?, ?, ?, ?)");
+    const putRec = db.prepare("INSERT OR REPLACE INTO " + t("durable_record_ids") + "(scope, record_id, created_at) VALUES (?, ?, ?)");
+    for (const doc of Object.values(state.documents || {})) {
+      const rec = doc.record || {};
+      const docId = String(rec.id !== undefined ? rec.id : doc.id);
+      const convId = SQLITE_CORE_DOC_CONVERSATION;
+      const revs = Array.isArray(doc.revisions) ? doc.revisions : [];
+      const lastSeq = revs.length ? Number(revs[revs.length - 1].seq) || revs.length : 0;
+      putDoc.run(convId, docId, JSON.stringify(doc), lastSeq, now);
+      for (let i = 0; i < revs.length; i++) {
+        putRev.run(convId, docId, Number(revs[i].seq) || i + 1, JSON.stringify(revs[i]), now);
+      }
+      putRec.run("document", docId, now);
+    }
+    for (const rec of Object.values(state.conversations || {})) putRec.run("conversation", String(rec.id), now);
+    for (const rec of Object.values(state.entries || {})) putRec.run("entry", String(rec.id), now);
+    for (const rec of Object.values(state.tasks || {})) putRec.run("task", String(rec.id), now);
+    for (const rec of Object.values(state.submissions || {})) putRec.run("submission", String(rec.id), now);
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch (_) {}
+    throw error;
+  }
+}
+export class SqliteStorage {
+  constructor(db, prefix, options = {}) {
+    this.db = db;
+    this.prefix = prefix;
+    this.ownsDb = !!options.closeDb;
+    this.closed = false;
+    this.kvTable = quoteSqliteIdent(sqliteTable(prefix, "durable_kv"));
+    this.metadataTable = quoteSqliteIdent(sqliteTable(prefix, "durable_metadata"));
+    const self = this;
+    bindDurableStorage(this, {
+      load: async () => { self._requireOpen(); return sqliteCoreLoad(self.db, prefix); },
+      save: async (state) => { self._requireOpen(); sqliteCoreSave(self.db, prefix, state); },
+    });
+  }
+  static async open(db, options = {}) {
+    requireSqliteDatabase(db);
+    const prefix = validateSqlitePrefix(options && options.prefix);
+    await applySqliteMigrations(db, { prefix });
+    return new SqliteStorage(db, prefix, options);
+  }
+  _requireOpen() {
+    if (this.closed) throw new Error("SqliteStorage is closed");
+  }
+  async read(key) {
+    this._requireOpen();
+    const row = this.db.prepare("SELECT value FROM " + this.kvTable + " WHERE key = ?").get(String(key));
+    if (!row) return undefined;
+    return JSON.parse(row.value);
+  }
+  async write(key, value) {
+    this._requireOpen();
+    const encoded = JSON.stringify(value === undefined ? null : value);
+    this.db.prepare("INSERT INTO " + this.kvTable + "(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").run(String(key), encoded, sqliteNow());
+    return value;
+  }
+  async delete(key) {
+    this._requireOpen();
+    this.db.prepare("DELETE FROM " + this.kvTable + " WHERE key = ?").run(String(key));
+  }
+  async load(conversationId) {
+    return this.read("durable:" + String(conversationId));
+  }
+  async save(conversationId, value) {
+    await this.write("durable:" + String(conversationId), value);
+  }
+  async getMetadata(key) {
+    this._requireOpen();
+    const row = this.db.prepare("SELECT value FROM " + this.metadataTable + " WHERE key = ?").get(String(key));
+    return row ? JSON.parse(row.value) : undefined;
+  }
+  async setMetadata(key, value) {
+    this._requireOpen();
+    const encoded = JSON.stringify(value === undefined ? null : value);
+    this.db.prepare("INSERT INTO " + this.metadataTable + "(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").run(String(key), encoded, sqliteNow());
+    return value;
+  }
+  async getDocument(conversationId, docId) {
+    this._requireOpen();
+    const table = quoteSqliteIdent(sqliteTable(this.prefix, "durable_documents"));
+    const row = this.db.prepare("SELECT value FROM " + table + " WHERE conversation_id = ? AND doc_id = ?").get(String(conversationId), String(docId));
+    return row ? JSON.parse(row.value) : undefined;
+  }
+  async putDocument(conversationId, docId, value) {
+    this._requireOpen();
+    const documents = quoteSqliteIdent(sqliteTable(this.prefix, "durable_documents"));
+    const revisions = quoteSqliteIdent(sqliteTable(this.prefix, "durable_document_revisions"));
+    const encoded = JSON.stringify(value === undefined ? null : value);
+    const now = sqliteNow();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const previous = this.db.prepare("SELECT revision FROM " + documents + " WHERE conversation_id = ? AND doc_id = ?").get(String(conversationId), String(docId));
+      const revision = previous ? (Number(previous.revision) || 0) + 1 : 1;
+      this.db.prepare("INSERT INTO " + documents + "(conversation_id, doc_id, value, revision, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(conversation_id, doc_id) DO UPDATE SET value = excluded.value, revision = excluded.revision, updated_at = excluded.updated_at").run(String(conversationId), String(docId), encoded, revision, now);
+      this.db.prepare("INSERT INTO " + revisions + "(conversation_id, doc_id, revision, value, created_at) VALUES (?, ?, ?, ?, ?)").run(String(conversationId), String(docId), revision, encoded, now);
+      this.db.exec("COMMIT");
+      return revision;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch (_) {}
+      throw error;
+    }
+  }
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.ownsDb && this.db && typeof this.db.close === "function") this.db.close();
+  }
+}
+export default { CURRENT_SQLITE_SCHEMA_VERSION, SQLITE_MIGRATIONS, applySqliteMigrations, SqliteStorage };
+)PIJS";
+
+const char* kPiDurableSqliteNode = R"PIJS(
+import { DatabaseSync } from "node:sqlite";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+export function openNodeSqliteDatabase(path, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const db = new DatabaseSync(path, { readOnly: !!opts.readOnly, enableForeignKeyConstraints: opts.enableForeignKeyConstraints !== false });
+  return db;
+}
+export function openNodeSqliteStorage(path, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  let db;
+  try {
+    db = openNodeSqliteDatabase(path, opts);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  return SqliteStorage.open(db, { ...opts, closeDb: true }).catch((error) => {
+    try { db.close(); } catch (_) {}
+    throw error;
+  });
+}
+export { DatabaseSync, SqliteStorage };
+export default { openNodeSqliteStorage, openNodeSqliteDatabase, DatabaseSync, SqliteStorage };
+)PIJS";
+
+const char* kPiDurableMemory = R"PIJS(
+import { bindDurableStorage } from "@earendil-works/pi-durable/internal/core";
+function cloneMemoryValue(value) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+export class MemoryStorage {
+  constructor(initial = {}) {
+    this.kv = new Map();
+    if (initial && typeof initial === "object") {
+      for (const [key, value] of Object.entries(initial)) this.kv.set(String(key), cloneMemoryValue(value));
+    }
+    this.metadata = new Map();
+    this.documents = new Map();
+    this.closed = false;
+    const self = this;
+    bindDurableStorage(this, {
+      load: async () => await self.getMetadata("__durable_core__"),
+      save: async (state) => { await self.setMetadata("__durable_core__", state); },
+    });
+  }
+  _requireOpen() {
+    if (this.closed) throw new Error("MemoryStorage is closed");
+  }
+  async read(key) {
+    this._requireOpen();
+    return cloneMemoryValue(this.kv.get(String(key)));
+  }
+  async write(key, value) {
+    this._requireOpen();
+    this.kv.set(String(key), cloneMemoryValue(value === undefined ? null : value));
+    return value;
+  }
+  async delete(key) {
+    this._requireOpen();
+    this.kv.delete(String(key));
+  }
+  async load(conversationId) {
+    return this.read("durable:" + String(conversationId));
+  }
+  async save(conversationId, value) {
+    await this.write("durable:" + String(conversationId), value);
+  }
+  async getMetadata(key) {
+    this._requireOpen();
+    return cloneMemoryValue(this.metadata.get(String(key)));
+  }
+  async setMetadata(key, value) {
+    this._requireOpen();
+    this.metadata.set(String(key), cloneMemoryValue(value === undefined ? null : value));
+    return value;
+  }
+  async getDocument(conversationId, docId) {
+    this._requireOpen();
+    const entry = this.documents.get(String(conversationId) + "\u0000" + String(docId));
+    return entry ? cloneMemoryValue(entry.value) : undefined;
+  }
+  async putDocument(conversationId, docId, value) {
+    this._requireOpen();
+    const key = String(conversationId) + "\u0000" + String(docId);
+    const previous = this.documents.get(key);
+    const revision = (previous ? Number(previous.revision) || 0 : 0) + 1;
+    this.documents.set(key, { revision, value: cloneMemoryValue(value === undefined ? null : value) });
+    return revision;
+  }
+  async close() {
+    this.closed = true;
+  }
+}
+export function createMemoryStorage(initial) {
+  return new MemoryStorage(initial);
+}
+export default { MemoryStorage, createMemoryStorage };
+)PIJS";
+
+const char* kPiDurableJsonl = R"PIJS(
+import fs from "node:fs";
+import { bindDurableStorage } from "@earendil-works/pi-durable/internal/core";
+import path from "node:path";
+function cloneJsonlValue(value) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+export class JsonlCorruptionError extends Error {
+  constructor(message, cause) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "JsonlCorruptionError";
+  }
+}
+export class JsonlStorageReadOnlyError extends Error {
+  constructor() {
+    super("JSONL storage is open read-only");
+    this.name = "JsonlStorageReadOnlyError";
+  }
+}
+export class JsonlStoragePoisonedError extends Error {
+  constructor(cause) {
+    super("JSONL storage is poisoned and must be reopened", { cause });
+    this.name = "JsonlStoragePoisonedError";
+  }
+}
+export class JsonlStorage {
+  constructor(directory, options = {}) {
+    this.directory = String(directory);
+    this.file = path.join(this.directory, "main.jsonl");
+    this.options = options && typeof options === "object" ? options : {};
+    this.readOnly = !!this.options.readOnly;
+    this.fsync = !!this.options.fsync;
+    this.kv = new Map();
+    this.metadata = new Map();
+    this.documents = new Map();
+    this.closed = false;
+    this.poisoned = false;
+    this._load();
+    const self = this;
+    bindDurableStorage(this, {
+      load: async () => await self.getMetadata("__durable_core__"),
+      save: async (state) => { await self.setMetadata("__durable_core__", state); },
+    });
+  }
+  static async open(directory, contextOrOptions = {}, maybeOptions = {}) {
+    const options = maybeOptions && typeof maybeOptions === "object" && Object.keys(maybeOptions).length > 0
+      ? maybeOptions : contextOrOptions;
+    return new JsonlStorage(directory, options);
+  }
+  _load() {
+    try {
+      if (!this.readOnly) fs.mkdirSync(this.directory, { recursive: true });
+      if (!fs.existsSync(this.file)) return;
+      const text = fs.readFileSync(this.file, "utf8");
+      for (const line of text.split("\n")) {
+        if (!line.trim()) continue;
+        let record;
+        try { record = JSON.parse(line); } catch (error) {
+          throw new JsonlCorruptionError("Invalid JSONL record: " + String(error && error.message || error), error);
+        }
+        this._apply(record);
+      }
+    } catch (error) {
+      if (error instanceof JsonlCorruptionError) throw error;
+      throw new JsonlCorruptionError("Failed to read JSONL storage: " + String(error && error.message || error), error);
+    }
+  }
+  _apply(record) {
+    if (!record || typeof record !== "object" || typeof record.op !== "string") {
+      throw new JsonlCorruptionError("Invalid JSONL storage record");
+    }
+    if (record.op === "write") this.kv.set(String(record.key), record.value);
+    else if (record.op === "delete") this.kv.delete(String(record.key));
+    else if (record.op === "meta") this.metadata.set(String(record.key), record.value);
+    else if (record.op === "doc") this.documents.set(String(record.key), { revision: Number(record.revision) || 0, value: record.value });
+    else throw new JsonlCorruptionError("Unknown JSONL record operation: " + record.op);
+  }
+  _requireOpen() {
+    if (this.closed) throw new Error("JsonlStorage is closed");
+  }
+  _requireWritable() {
+    this._requireOpen();
+    if (this.poisoned) throw new JsonlStoragePoisonedError(new Error("storage is poisoned"));
+    if (this.readOnly) throw new JsonlStorageReadOnlyError();
+  }
+  _append(record) {
+    this._requireWritable();
+    try {
+      fs.appendFileSync(this.file, JSON.stringify(record) + "\n", { encoding: "utf8" });
+      this._apply(record);
+    } catch (error) {
+      this.poisoned = true;
+      throw error;
+    }
+  }
+  async read(key) {
+    this._requireOpen();
+    return cloneJsonlValue(this.kv.get(String(key)));
+  }
+  async write(key, value) {
+    this._requireWritable();
+    const stored = value === undefined ? null : value;
+    this._append({ op: "write", key: String(key), value: stored });
+    return value;
+  }
+  async delete(key) {
+    this._requireWritable();
+    this._append({ op: "delete", key: String(key) });
+  }
+  async load(conversationId) {
+    return this.read("durable:" + String(conversationId));
+  }
+  async save(conversationId, value) {
+    return this.write("durable:" + String(conversationId), value);
+  }
+  async getMetadata(key) {
+    this._requireOpen();
+    return cloneJsonlValue(this.metadata.get(String(key)));
+  }
+  async setMetadata(key, value) {
+    this._requireWritable();
+    const stored = value === undefined ? null : value;
+    this._append({ op: "meta", key: String(key), value: stored });
+    return value;
+  }
+  async getDocument(conversationId, docId) {
+    this._requireOpen();
+    const entry = this.documents.get(String(conversationId) + "\u0000" + String(docId));
+    return entry ? cloneJsonlValue(entry.value) : undefined;
+  }
+  async putDocument(conversationId, docId, value) {
+    this._requireWritable();
+    const key = String(conversationId) + "\u0000" + String(docId);
+    const previous = this.documents.get(key);
+    const revision = (previous ? Number(previous.revision) || 0 : 0) + 1;
+    const stored = value === undefined ? null : value;
+    this._append({ op: "doc", key, revision, value: stored });
+    return revision;
+  }
+  async close() {
+    this.closed = true;
+  }
+}
+export default { JsonlCorruptionError, JsonlStorage, JsonlStoragePoisonedError, JsonlStorageReadOnlyError };
+)PIJS";
+
+const char* kPiDurableJsonlNode = R"PIJS(
+import { JsonlStorage, JsonlCorruptionError, JsonlStoragePoisonedError, JsonlStorageReadOnlyError } from "@earendil-works/pi-durable/storage/jsonl";
+export async function openNodeJsonlStorage(directory, contextOrOptions = {}, maybeOptions = {}) {
+  const looksLikeContext = contextOrOptions && typeof contextOrOptions === "object" &&
+    (typeof contextOrOptions.readFile === "function" || typeof contextOrOptions.open === "function" || typeof contextOrOptions.fs === "object");
+  const options = looksLikeContext ? maybeOptions : contextOrOptions;
+  return JsonlStorage.open(directory, options || {});
+}
+export { JsonlStorage, JsonlCorruptionError, JsonlStoragePoisonedError, JsonlStorageReadOnlyError };
+export default { openNodeJsonlStorage, JsonlStorage, JsonlCorruptionError, JsonlStoragePoisonedError, JsonlStorageReadOnlyError };
+)PIJS";
+
+const char* kPiDurableIndexedDb = R"PIJS(
+import { bindDurableStorage } from "@earendil-works/pi-durable/internal/core";
+export const DURABLE_INDEXEDDB_VERSION = 1;
+export const DURABLE_INDEXEDDB_STORES = ["meta", "record_ids", "conversations", "entries", "tasks", "submissions", "documents", "document_revisions"];
+export const DURABLE_INDEXEDDB_INDEXES = [
+  "conversations_by_owner_conversation", "conversations_by_owner_task",
+  "entries_by_conversation", "entry_heads_by_conversation",
+  "tasks_by_status", "tasks_by_conversation", "tasks_by_kind", "tasks_by_abort_requested", "tasks_by_background",
+  "submissions_by_request", "submissions_by_conversation", "submissions_by_status",
+  "documents_by_address", "documents_by_scope", "documents_by_scope_kind", "document_revisions_by_kind"
+];
+function indexDbClone(value) {
+  return value === undefined ? undefined : (typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value)));
+}
+function indexDbFallback() {
+  if (!globalThis.__piDurableIndexedDbStores) globalThis.__piDurableIndexedDbStores = new Map();
+  return globalThis.__piDurableIndexedDbStores;
+}
+function idbRequest(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB request failed"));
+  });
+}
+function idbTransactionDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
+  });
+}
+function indexDbSplitState(state) {
+  const bucket = { meta: [], record_ids: [], conversations: [], entries: [], tasks: [], submissions: [], documents: [], document_revisions: [] };
+  const header = { version: state.version || 1, nextId: state.nextId || 2, nextSeq: state.nextSeq || 1, nextDocId: state.nextDocId || 2, meta: indexDbClone(state.meta || {}), kv: indexDbClone(state.kv || {}) };
+  bucket.meta.push({ key: "state", value: header });
+  for (const rec of Object.values(state.conversations || {})) {
+    bucket.conversations.push(indexDbClone(rec));
+    bucket.record_ids.push({ id: "conversation:" + String(rec.id), kind: "conversation", recordId: rec.id });
+  }
+  for (const rec of Object.values(state.entries || {})) {
+    const row = indexDbClone(rec);
+    row.__seq = Number((state.entrySeq || {})[String(rec.id)]) || 0;
+    bucket.entries.push(row);
+    bucket.record_ids.push({ id: "entry:" + String(rec.id), kind: "entry", recordId: rec.id });
+  }
+  for (const rec of Object.values(state.tasks || {})) {
+    bucket.tasks.push(indexDbClone(rec));
+    bucket.record_ids.push({ id: "task:" + String(rec.id), kind: "task", recordId: rec.id });
+  }
+  for (const rec of Object.values(state.submissions || {})) {
+    bucket.submissions.push(indexDbClone(rec));
+    bucket.record_ids.push({ id: "submission:" + String(rec.id), kind: "submission", recordId: rec.id });
+  }
+  for (const doc of Object.values(state.documents || {})) {
+    const rec = doc.record || {};
+    const docId = rec.id !== undefined ? rec.id : doc.id;
+    const row = indexDbClone(rec);
+    row.id = docId;
+    bucket.documents.push(row);
+    for (const rev of (Array.isArray(doc.revisions) ? doc.revisions : [])) {
+      bucket.document_revisions.push({
+        id: String(docId) + ":" + String(rev.seq), docId: docId, seq: rev.seq,
+        kind: rev.kind, version: rev.version, ops: indexDbClone(rev.ops), value: indexDbClone(rev.value),
+      });
+    }
+    bucket.record_ids.push({ id: "document:" + String(docId), kind: "document", recordId: docId });
+  }
+  return bucket;
+}
+function indexDbJoinState(bucket) {
+  if (!bucket) return undefined;
+  if (!Array.isArray(bucket.meta) && !Array.isArray(bucket.conversations) && bucket.version !== undefined) return indexDbClone(bucket);
+  const rowsOf = (name) => Array.isArray(bucket[name]) ? bucket[name] : [];
+  const center = rowsOf("meta").find((row) => row && row.key === "state");
+  const header = center && center.value && typeof center.value === "object" ? center.value : {};
+  const state = {
+    version: header.version || 1, nextId: header.nextId || 2, nextSeq: header.nextSeq || 1, nextDocId: header.nextDocId || 2,
+    conversations: {}, entries: {}, entrySeq: {}, tasks: {}, submissions: {}, documents: {},
+    kv: indexDbClone(header.kv || {}), meta: indexDbClone(header.meta || {}),
+  };
+  for (const row of rowsOf("conversations")) state.conversations[String(row.id)] = indexDbClone(row);
+  for (const row of rowsOf("entries")) {
+    const rec = indexDbClone(row);
+    const seq = Number(rec.__seq) || 0;
+    delete rec.__seq;
+    state.entries[String(rec.id)] = rec;
+    state.entrySeq[String(rec.id)] = seq;
+  }
+  for (const row of rowsOf("tasks")) state.tasks[String(row.id)] = indexDbClone(row);
+  for (const row of rowsOf("submissions")) state.submissions[String(row.id)] = indexDbClone(row);
+  const revisions = new Map();
+  for (const row of rowsOf("document_revisions")) {
+    const key = String(row.docId);
+    if (!revisions.has(key)) revisions.set(key, []);
+    revisions.get(key).push({ kind: row.kind, version: row.version, ops: indexDbClone(row.ops), value: indexDbClone(row.value), seq: row.seq });
+  }
+  for (const rows of revisions.values()) rows.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+  for (const row of rowsOf("documents")) {
+    const record = indexDbClone(row);
+    const docId = String(record.id);
+    state.documents[docId] = { record: record, revisions: revisions.get(docId) || [] };
+  }
+  return state;
+}
+export class IndexedDbStorage {
+  constructor(name, options = {}) {
+    this.name = String(name);
+    this.options = options && typeof options === "object" ? options : {};
+    this.closed = false;
+    this._db = null;
+    this._memory = !this.options.forceMemory && (this.options.indexedDB || (typeof globalThis !== "undefined" && globalThis.indexedDB)) ? null : true;
+    const self = this;
+    bindDurableStorage(this, {
+      load: async () => await self._loadCoreState(),
+      save: async (state) => await self._saveCoreState(state),
+    });
+  }
+  static async open(name, options = {}) {
+    const storage = new IndexedDbStorage(name, options);
+    if (!storage._memory) await storage._openDb();
+    return storage;
+  }
+  static async delete(name, options = {}) {
+    const key = String(name);
+    const map = indexDbFallback();
+    map.delete(key);
+    const factory = options && options.indexedDB ? options.indexedDB : (typeof globalThis !== "undefined" ? globalThis.indexedDB : undefined);
+    if (factory && typeof factory.deleteDatabase === "function") {
+      if (typeof factory.databases === "function" && options && options.forceMemory) return;
+      await new Promise((resolve) => {
+        try {
+          const req = factory.deleteDatabase(key);
+          req.onsuccess = () => resolve();
+          req.onerror = () => resolve();
+          req.onblocked = () => resolve();
+        } catch (_) { resolve(); }
+      });
+    }
+  }
+  async _openDb() {
+    if (this._db) return;
+    const factory = this.options.indexedDB || globalThis.indexedDB;
+    const req = factory.open(this.name, DURABLE_INDEXEDDB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      const indexDefs = {
+        conversations: [["conversations_by_owner_conversation", ["owner.conversationId"]], ["conversations_by_owner_task", ["owner.taskId"]]],
+        entries: [["entries_by_conversation", ["conversationId"]], ["entry_heads_by_conversation", ["conversationId", "head"]]],
+        tasks: [["tasks_by_status", ["state.status"]], ["tasks_by_conversation", ["conversationId"]], ["tasks_by_kind", ["kind"]], ["tasks_by_abort_requested", ["abortRequested"]], ["tasks_by_background", ["background"]]],
+        submissions: [["submissions_by_request", ["conversationId", "requestId"]], ["submissions_by_conversation", ["conversationId"]], ["submissions_by_status", ["status"]]],
+        documents: [["documents_by_address", ["kind", "key"]], ["documents_by_scope", ["scope"]], ["documents_by_scope_kind", ["kind"]]],
+        document_revisions: [["document_revisions_by_kind", ["kind"]]],
+      };
+      for (const store of DURABLE_INDEXEDDB_STORES) {
+        let os;
+        if (!db.objectStoreNames.contains(store)) os = db.createObjectStore(store, { keyPath: store === "meta" ? "key" : "id" });
+        else os = req.transaction ? req.transaction.objectStore(store) : null;
+        if (!os) continue;
+        for (const [name, keyPath] of (indexDefs[store] || [])) {
+          try { if (!os.indexNames || !os.indexNames.contains(name)) os.createIndex(name, keyPath, { unique: false }); } catch (_) {}
+        }
+      }
+    };
+    this._db = await idbRequest(req);
+  }
+  async _loadCoreState() {
+    if (this.closed) throw new Error("IndexedDbStorage is closed");
+    if (this._memory) return indexDbJoinState(indexDbFallback().get(this.name));
+    await this._openDb();
+    const tx = this._db.transaction(DURABLE_INDEXEDDB_STORES, "readonly");
+    const bucket = {};
+    await Promise.all(DURABLE_INDEXEDDB_STORES.map(async (store) => {
+      bucket[store] = await idbRequest(tx.objectStore(store).getAll());
+    }));
+    return indexDbJoinState(bucket);
+  }
+  async _saveCoreState(state) {
+    if (this.closed) throw new Error("IndexedDbStorage is closed");
+    const bucket = indexDbSplitState(state);
+    if (this._memory) { indexDbFallback().set(this.name, bucket); return; }
+    await this._openDb();
+    const tx = this._db.transaction(DURABLE_INDEXEDDB_STORES, "readwrite");
+    try {
+      for (const store of DURABLE_INDEXEDDB_STORES) tx.objectStore(store).clear();
+      for (const store of DURABLE_INDEXEDDB_STORES) {
+        const os = tx.objectStore(store);
+        for (const row of bucket[store]) os.put(row);
+      }
+    } catch (error) {
+      try { tx.abort(); } catch (_) {}
+      throw error;
+    }
+    await idbTransactionDone(tx);
+  }
+  async close(context) {
+    if (this.closed) return;
+    if (this._durableCore) await this._durableCore.close(context);
+    this.closed = true;
+    if (this._db && typeof this._db.close === "function") { try { this._db.close(); } catch (_) {} this._db = null; }
+  }
+}
+export default { IndexedDbStorage, DURABLE_INDEXEDDB_VERSION, DURABLE_INDEXEDDB_STORES, DURABLE_INDEXEDDB_INDEXES };
+)PIJS";
+
+const char* kPiDurableStore = R"PIJS(
+import { bindDurableStorage } from "@earendil-works/pi-durable/internal/core";
+function storeFallback() {
+  if (!globalThis.__piDurableStoreFallback) globalThis.__piDurableStoreFallback = new Map();
+  return globalThis.__piDurableStoreFallback;
+}
+function storeClone(value) {
+  return value === undefined ? undefined : (typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value)));
+}
+export class StoreStorage {
+  constructor(store, owner, options = {}) {
+    if (typeof owner !== "string" || owner.length === 0 || owner.includes("\u0000")) throw new TypeError("StoreStorage owner must be a non-empty string");
+    this.store = store;
+    this.owner = owner;
+    this.options = options && typeof options === "object" ? options : {};
+    this.closed = false;
+    this._key = "pi-durable-store:" + owner + ":state";
+    const self = this;
+    bindDurableStorage(this, {
+      load: async () => {
+        if (self.store && typeof self.store.get === "function") return await self.store.get(self._key);
+        if (self.store && typeof self.store.read === "function") return await self.store.read(self._key);
+        return storeClone(storeFallback().get(self.owner));
+      },
+      save: async (state) => {
+        const cloned = storeClone(state);
+        if (self.store && typeof self.store.put === "function") { await self.store.put(self._key, cloned); return; }
+        if (self.store && typeof self.store.set === "function") { await self.store.set(self._key, cloned); return; }
+        if (self.store && typeof self.store.write === "function") { await self.store.write(self._key, cloned); return; }
+        storeFallback().set(self.owner, cloned);
+      },
+    });
+  }
+  static async open(store, owner, context) {
+    if (store && typeof store.ready === "function") await store.ready;
+    return new StoreStorage(store, owner);
+  }
+  async close(context) {
+    if (this.closed) return;
+    if (this._durableCore) await this._durableCore.close(context);
+    this.closed = true;
+  }
+}
+export default { StoreStorage };
+)PIJS";
+
 const char* kPiOAuth = "export {};\n";
 const char* kEmptyModule = "export {};\n";
 
@@ -14146,7 +17325,7 @@ export default defaultExport;
 const char* kNodeModule = R"PIJS(export const builtinModules = [
   "assert", "assert/strict", "async_hooks", "buffer", "child_process", "console", "constants", "crypto",
   "diagnostics_channel", "dns", "dns/promises", "domain", "events", "fs", "fs/promises", "http", "https",
-  "inspector", "module", "net", "tls", "trace_events",
+  "inspector", "module", "net", "sqlite", "tls", "trace_events",
   "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "readline/promises", "stream", "stream/consumers",
   "stream/promises", "stream/web", "string_decoder", "test", "timers", "timers/promises", "tty", "url", "util",
   "util/types", "v8", "vm", "worker_threads", "zlib",
@@ -15447,7 +18626,14 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-tui", kPiTui);
   modules.addSource("@earendil-works/pi-coding-agent", kPiCodingAgent);
   modules.addSource("@earendil-works/pi-durable", kPiDurable);
-  modules.addSource("@earendil-works/pi-durable/storage/sqlite", "export {};\n");
+  modules.addSource("@earendil-works/pi-durable/internal/core", kPiDurableInternal);
+  modules.addSource("@earendil-works/pi-durable/storage/sqlite", kPiDurableSqlite);
+  modules.addSource("@earendil-works/pi-durable/storage/sqlite/node", kPiDurableSqliteNode);
+  modules.addSource("@earendil-works/pi-durable/storage/memory", kPiDurableMemory);
+  modules.addSource("@earendil-works/pi-durable/storage/jsonl", kPiDurableJsonl);
+  modules.addSource("@earendil-works/pi-durable/storage/jsonl/node", kPiDurableJsonlNode);
+  modules.addSource("@earendil-works/pi-durable/storage/indexeddb", kPiDurableIndexedDb);
+  modules.addSource("@earendil-works/pi-durable/storage/store", kPiDurableStore);
   modules.addSource("pi:host", kEmptyModule);
   modules.addSource("pi:unsupported", kUnsupportedTableJs);
 
@@ -15467,6 +18653,14 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("@mariozechner/pi-tui", "@earendil-works/pi-tui");
   modules.addAlias("@mariozechner/pi-coding-agent", "@earendil-works/pi-coding-agent");
   modules.addAlias("@mariozechner/pi-durable", "@earendil-works/pi-durable");
+  modules.addAlias("@mariozechner/pi-durable/storage/sqlite", "@earendil-works/pi-durable/storage/sqlite");
+  modules.addAlias("@mariozechner/pi-durable/storage/sqlite/node", "@earendil-works/pi-durable/storage/sqlite/node");
+  modules.addAlias("@mariozechner/pi-durable/storage/memory", "@earendil-works/pi-durable/storage/memory");
+  modules.addAlias("@mariozechner/pi-durable/storage/jsonl", "@earendil-works/pi-durable/storage/jsonl");
+  modules.addAlias("@mariozechner/pi-durable/storage/jsonl/node", "@earendil-works/pi-durable/storage/jsonl/node");
+  modules.addAlias("@mariozechner/pi-durable/internal/core", "@earendil-works/pi-durable/internal/core");
+  modules.addAlias("@mariozechner/pi-durable/storage/indexeddb", "@earendil-works/pi-durable/storage/indexeddb");
+  modules.addAlias("@mariozechner/pi-durable/storage/store", "@earendil-works/pi-durable/storage/store");
 
   // Vendored original Node compatibility JS libraries (punycode + minimatch
   // and its runtime dependencies), registered as virtual CommonJS modules.
@@ -15485,6 +18679,8 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   // Node built-in subset (M2-A/M3-A minimal).
   modules.addSource("node:path", kNodePath);
   modules.addAlias("path", "node:path");
+  modules.addSource("node:sqlite", kNodeSqlite);
+  modules.addAlias("sqlite", "node:sqlite");
   modules.addSource("node:events", kNodeEventsFinal);
   modules.addAlias("events", "node:events");
   modules.addSource("node:buffer", kNodeBuffer);
@@ -15577,7 +18773,7 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("assert/strict", "node:assert");
   // Built-in modules that are intentionally unsupported throw ERR_PI_UNSUPPORTED on import.
   static const char* const kUnsupportedBuiltins[] = {
-      "cluster", "dgram", "http2", "repl", "sqlite", "wasi"};
+      "cluster", "dgram", "http2", "repl", "wasi"};
   for (const char* name : kUnsupportedBuiltins) {
     std::string source = std::string("const err = new Error(\"") + name +
                          " is not supported in pi-cpp QuickJS extensions\");\n"

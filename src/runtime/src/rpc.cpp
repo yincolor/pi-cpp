@@ -354,6 +354,8 @@ class RpcServer {
     syncExtensionRegistrations();
     mcp_ = std::move(built.mcp);
     deferredTools_ = std::move(built.deferred);
+    toolCatalog_ = std::move(built.allTools);
+    if (built.pendingActiveTools) pendingActiveTools_ = std::move(built.pendingActiveTools);
     captureMcpToolNames();
 
     AgentOptions options;
@@ -394,6 +396,12 @@ class RpcServer {
     };
     agent_ = std::make_unique<Agent>(std::move(options));
     agent_->addEventListener([this](const AgentEvent& event) { onAgentEvent(event); });
+    if (pendingActiveTools_) {
+      applyActiveToolNames(*pendingActiveTools_);
+      pendingActiveTools_.reset();
+    } else {
+      captureActiveToolNames();
+    }
     applyToolSearchStateFromSession();
     if (sessionLoadedFromFile_) {
       syncStateFromSession();
@@ -971,6 +979,8 @@ class RpcServer {
     std::unique_ptr<detail::McpHost> mcp;
     std::shared_ptr<detail::DeferredToolRegistry> deferred;
     std::vector<pi::agent::ToolPtr> tools;
+    std::vector<pi::agent::ToolPtr> allTools;
+    std::optional<std::vector<std::string>> pendingActiveTools;
   };
 
   pi::tools::BashOptions bashOptionsForConfig(const detail::RuntimeConfig& cfg) const {
@@ -1013,6 +1023,10 @@ class RpcServer {
     built.piExtensions->setHostBridge([this](const std::string& op, const Json& params) {
       return piExtHostBridge(op, params);
     });
+    for (const auto& diagnostic : built.piExtensions->applyFlagValues(cliOptions_.extensionFlags)) {
+      std::cerr << "pi-cpp: extension flags: " << diagnostic << "\n";
+    }
+    built.pendingActiveTools = built.piExtensions->takePendingActiveTools();
     for (auto& tool : built.piExtensions->tools()) defaultTools.push_back(tool);
 
     std::set<std::string> mcpReservedToolNames = reservedToolNames;
@@ -1135,10 +1149,18 @@ class RpcServer {
     }
     pi::agent::ToolPtr toolSearchTool = detail::createToolSearchTool(
         built.deferred, [this](const pi::agent::ToolPtr& tool) {
-          if (agent_ && tool) agent_->addTool(tool);
+          if (agent_ && tool) {
+            agent_->addTool(tool);
+            activeToolNames_.insert(tool->name());
+            refreshPiExtSnapshot();
+          }
           if (tool) persistToolSearchLoaded(tool->name());
         });
     defaultTools.push_back(toolSearchTool);
+    built.allTools = defaultTools;
+    for (const auto& entry : built.deferred->entries()) {
+      if (entry.tool) built.allTools.push_back(entry.tool);
+    }
 
     std::vector<std::string> availableNames;
     availableNames.reserve(defaultTools.size());
@@ -1212,6 +1234,47 @@ class RpcServer {
     return built;
   }
 
+  void captureActiveToolNames() {
+    activeToolNames_.clear();
+    if (!agent_) return;
+    for (const auto& tool : agent_->tools()) {
+      if (tool) activeToolNames_.insert(tool->name());
+    }
+  }
+
+  void applyActiveToolNames(const std::vector<std::string>& names) {
+    if (!agent_) return;
+    std::map<std::string, pi::agent::ToolPtr> byName;
+    for (const auto& tool : toolCatalog_) {
+      if (tool) byName[tool->name()] = tool;
+    }
+    if (deferredTools_) {
+      for (const auto& entry : deferredTools_->entries()) {
+        if (entry.tool && !byName.count(entry.tool->name())) {
+          byName[entry.tool->name()] = entry.tool;
+        }
+      }
+    }
+    std::set<std::string> desired;
+    for (const auto& name : names) {
+      if (byName.count(name)) desired.insert(name);
+    }
+    std::set<std::string> existing;
+    for (const auto& tool : agent_->tools()) {
+      if (!tool) continue;
+      if (!desired.count(tool->name())) {
+        agent_->removeTool(tool->name());
+      } else {
+        existing.insert(tool->name());
+      }
+    }
+    for (const auto& name : desired) {
+      if (!existing.count(name)) agent_->addTool(byName[name]);
+    }
+    captureActiveToolNames();
+    refreshPiExtSnapshot();
+  }
+
   void captureMcpToolNames() {
     mcpToolNames_.clear();
     if (!mcp_) return;
@@ -1222,6 +1285,7 @@ class RpcServer {
 
   void syncMcpTools() {
     if (!mcp_ || !agent_) return;
+    const std::set<std::string> oldMcpNames = mcpToolNames_;
     mcp_->reconnectSignedIn();
     const auto current = mcp_->tools();
     const auto& exposures = mcp_->toolExposures();
@@ -1268,6 +1332,30 @@ class RpcServer {
       else ++it;
     }
     for (const auto& name : currentNames) mcpToolNames_.insert(name);
+    std::map<std::string, pi::agent::ToolPtr> catalog;
+    for (const auto& tool : toolCatalog_) {
+      if (!tool) continue;
+      if (oldMcpNames.count(tool->name())) continue;
+      catalog[tool->name()] = tool;
+    }
+    for (const auto& tool : current) {
+      if (!tool) continue;
+      std::string exposure = "direct";
+      if (const auto it = exposures.find(tool->name()); it != exposures.end()) exposure = it->second;
+      if (exposure == "hidden") continue;
+      catalog[tool->name()] = tool;
+    }
+    if (deferredTools_) {
+      for (const auto& entry : deferredTools_->entries()) {
+        if (entry.tool && !catalog.count(entry.tool->name())) {
+          catalog[entry.tool->name()] = entry.tool;
+        }
+      }
+    }
+    toolCatalog_.clear();
+    for (auto& kv : catalog) toolCatalog_.push_back(kv.second);
+    captureActiveToolNames();
+    refreshPiExtSnapshot();
   }
 
   bool performReload(std::string* error) {
@@ -1434,6 +1522,7 @@ class RpcServer {
     syncExtensionRegistrations();
     mcp_ = std::move(built.mcp);
     deferredTools_ = std::move(built.deferred);
+    toolCatalog_ = std::move(built.allTools);
     captureMcpToolNames();
     if (agent_) {
       std::set<std::string> newNames;
@@ -1445,6 +1534,11 @@ class RpcServer {
       }
       for (const auto& tool : built.tools) {
         if (tool) agent_->addTool(tool);
+      }
+      if (built.pendingActiveTools) {
+        applyActiveToolNames(*built.pendingActiveTools);
+      } else {
+        captureActiveToolNames();
       }
       agent_->setToolHooks(combinedBeforeToolHook(), combinedAfterToolHook());
       agent_->setMessageEndHook([this](const pi::agent::AgentMessage& message) {
@@ -2790,6 +2884,12 @@ class RpcServer {
       handleGetLastAssistantText(id);
     } else if (type == "set_session_name") {
       handleSetSessionName(id, command);
+    } else if (type == "set_label") {
+      handleSetLabel(id, command);
+    } else if (type == "get_shortcuts") {
+      handleGetShortcuts(id);
+    } else if (type == "invoke_shortcut") {
+      handleInvokeShortcut(id, command);
     } else if (type == "get_commands") {
       handleGetCommands(id);
     } else if (type == "get_mcp_status") {
@@ -3347,18 +3447,58 @@ class RpcServer {
         if (model) models.push(detail::modelToJson(*model));
       }
       patch.set("models", std::move(models));
-      const auto tools = agent_->tools();
-      Json toolsJson = Json::array();
-      for (const auto& tool : tools) {
-        if (!tool) continue;
+      auto toolJson = [](const pi::agent::ToolPtr& tool) {
         Json item = Json::object();
         item.set("name", tool->name());
         item.set("label", tool->label());
         item.set("description", tool->description());
         item.set("parameters", tool->parameters());
-        toolsJson.push(std::move(item));
+        const std::string snippet = tool->promptSnippet();
+        if (!snippet.empty()) item.set("promptSnippet", snippet);
+        const auto guidelines = tool->promptGuidelines();
+        if (!guidelines.empty()) {
+          Json arr = Json::array();
+          for (const auto& line : guidelines) arr.push(line);
+          item.set("promptGuidelines", std::move(arr));
+        }
+        const Json outputSchema = tool->outputSchema();
+        if (!outputSchema.isNull()) item.set("outputSchema", outputSchema);
+        const std::string ns = tool->namespaceName();
+        if (!ns.empty()) item.set("namespace", ns);
+        const std::string exposure = tool->exposure();
+        if (!exposure.empty()) item.set("exposure", exposure);
+        if (const auto defaultActive = tool->defaultActive()) {
+          item.set("defaultActive", *defaultActive);
+        }
+        const Json reaches = tool->reachesTools();
+        if (!reaches.isNull()) item.set("reachesTools", reaches);
+        return item;
+      };
+      const auto tools = agent_->tools();
+      Json toolsJson = Json::array();
+      Json activeNames = Json::array();
+      std::set<std::string> seen;
+      for (const auto& tool : tools) {
+        if (!tool) continue;
+        activeNames.push(tool->name());
+        seen.insert(tool->name());
+        toolsJson.push(toolJson(tool));
       }
       patch.set("tools", std::move(toolsJson));
+      patch.set("activeToolNames", std::move(activeNames));
+      Json allTools = Json::array();
+      std::set<std::string> allSeen;
+      for (const auto& tool : toolCatalog_) {
+        if (!tool || allSeen.count(tool->name())) continue;
+        allSeen.insert(tool->name());
+        allTools.push(toolJson(tool));
+      }
+      for (const auto& tool : tools) {
+        if (!tool || allSeen.count(tool->name())) continue;
+        allSeen.insert(tool->name());
+        allTools.push(toolJson(tool));
+      }
+      patch.set("allTools", std::move(allTools));
     }
     Json session = Json::object();
     session.set("id", session_ ? session_->sessionId() : config_.sessionId);
@@ -4207,6 +4347,27 @@ class RpcServer {
         refreshPiExtSnapshot();
         return Json::object();
       }
+      if (op == "session.setLabel") {
+        std::string error;
+        std::optional<std::string> label;
+        if (const Json* value = params.find("label"); value && value->isString()) {
+          label = value->asString();
+        }
+        if (!setSessionLabel(params.stringOr("entryId"), label, &error)) {
+          return Json::object({{ "error", Json(error) }});
+        }
+        return Json::object();
+      }
+      if (op == "tools.setActive") {
+        std::vector<std::string> names;
+        if (const Json* list = params.find("names"); list && list->isArray()) {
+          for (const auto& item : list->asArray()) {
+            if (item.isString()) names.push_back(item.asString());
+          }
+        }
+        applyActiveToolNames(names);
+        return Json::object();
+      }
       if (op == "session.boundaryContext") {
         const Json* entries = params.find("entries");
         return boundaryContextJson(entries && entries->isArray() ? *entries : Json::array());
@@ -4216,6 +4377,19 @@ class RpcServer {
           const std::string type = params.stringOr("type");
           const Json* data = params.find("data");
           persistEntry(session_->appendCustom(type, data ? *data : Json()));
+          refreshPiExtSnapshot();
+        }
+        return Json::object();
+      }
+      if (op == "session.appendUsage") {
+        if (session_ && sessionActive_) {
+          const std::string kind = params.stringOr("kind", "extension");
+          const std::string provider = params.stringOr("provider");
+          const std::string model = params.stringOr("model");
+          const std::string note = params.stringOr("note");
+          const Json* usage = params.find("usage");
+          persistEntry(session_->appendUsage(kind.empty() ? "extension" : kind, provider, model,
+                                             usage && usage->isObject() ? *usage : Json::object(), note));
           refreshPiExtSnapshot();
         }
         return Json::object();
@@ -4307,30 +4481,122 @@ class RpcServer {
           }
         }
         const Json* argsValue = params.find("args");
-        const Json args = argsValue ? *argsValue : Json::object();
+        const Json requestArgs = argsValue ? *argsValue : Json::object();
         const std::string toolCallId = params.stringOr("toolCallId") + "/nested";
         pi::agent::CancelToken cancel;
-        Json out = Json::object();
-        out.set("isError", true);
-        bool found = false;
+        pi::agent::ToolPtr target;
         for (const auto& tool : agent_->tools()) {
-          if (!tool || tool->name() != name) continue;
-          found = true;
-          pi::agent::ToolUpdateCallback onUpdate = [](const pi::agent::ToolResult&) {};
-          const auto result = tool->execute(toolCallId, args, cancel, onUpdate);
-          out = pi::agent::toolResultToJson(result);
-          break;
+          if (tool && tool->name() == name) { target = tool; break; }
         }
-        if (!found) {
+        if (!target) {
+          for (const auto& tool : toolCatalog_) {
+            if (tool && tool->name() == name) { target = tool; break; }
+          }
+        }
+        if (!target && deferredTools_) {
+          for (const auto& entry : deferredTools_->entries()) {
+            if (entry.tool && entry.tool->name() == name) { target = entry.tool; break; }
+          }
+        }
+        if (!target) {
           Json content = Json::array();
           Json item = Json::object();
           item.set("type", "text");
           item.set("text", "Tool not found: " + name);
           content.push(std::move(item));
+          Json out = Json::object();
           out.set("content", std::move(content));
           out.set("isError", true);
+          return out;
         }
-        return out;
+        bool isError = false;
+        bool immediate = false;
+        pi::agent::ToolResult result;
+        pi::ai::Json validatedArgs = requestArgs;
+        pi::ai::AssistantMessage assistant;
+        pi::ai::ContentBlock call = pi::ai::ContentBlock::makeToolCall(toolCallId, name, requestArgs);
+        try {
+          std::string validationError;
+          if (!pi::ai::validateToolArguments(name, target->parameters(), requestArgs,
+                                             &validatedArgs, &validationError)) {
+            result = pi::agent::ToolResult::error(validationError);
+            isError = true;
+            immediate = true;
+          }
+        } catch (const std::exception& error) {
+          result = pi::agent::ToolResult::error(
+              "Invalid arguments for tool \"" + name + "\": " + error.what());
+          isError = true;
+          immediate = true;
+        }
+        if (!immediate) {
+          auto hook = combinedBeforeToolHook();
+          if (hook) {
+            try {
+              pi::agent::BeforeToolCallContext context{&assistant, &call, &validatedArgs};
+              pi::agent::BeforeToolCallResult before = hook(context, cancel);
+              if (before.block) {
+                result = pi::agent::ToolResult::error(
+                    before.reason.empty() ? ("Tool call blocked: " + name) : before.reason);
+                result.terminate = before.terminate;
+                isError = true;
+                immediate = true;
+              } else if (before.args) {
+                if (!before.args->isObject()) {
+                  result = pi::agent::ToolResult::error("Invalid tool arguments override");
+                  isError = true;
+                  immediate = true;
+                } else {
+                  validatedArgs = *before.args;
+                }
+              }
+            } catch (const std::exception& error) {
+              result = pi::agent::ToolResult::error(error.what());
+              isError = true;
+              immediate = true;
+            } catch (...) {
+              result = pi::agent::ToolResult::error("Tool hook failed");
+              isError = true;
+              immediate = true;
+            }
+          }
+        }
+        if (!immediate) {
+          pi::agent::ToolUpdateCallback onUpdate = [](const pi::agent::ToolResult&) {};
+          try {
+            result = target->execute(toolCallId, validatedArgs, cancel, onUpdate);
+            isError = result.isError;
+          } catch (const std::exception& error) {
+            result = pi::agent::ToolResult::error(error.what());
+            isError = true;
+          } catch (...) {
+            result = pi::agent::ToolResult::error("Tool execution failed");
+            isError = true;
+          }
+          result.isError = isError;
+          auto after = combinedAfterToolHook();
+          if (after) {
+            try {
+              pi::agent::AfterToolCallContext context{&assistant, &call, &validatedArgs, &result, isError};
+              pi::agent::AfterToolCallResult overrideResult = after(context, cancel);
+              if (overrideResult.content) result.content = *overrideResult.content;
+              if (overrideResult.details) result.details = *overrideResult.details;
+              if (overrideResult.usage) result.usage = *overrideResult.usage;
+              if (overrideResult.isError) isError = *overrideResult.isError;
+              if (overrideResult.terminate) result.terminate = *overrideResult.terminate;
+              result.isError = isError;
+            } catch (const std::exception& error) {
+              result = pi::agent::ToolResult::error(error.what());
+              isError = true;
+              result.isError = true;
+            } catch (...) {
+              result = pi::agent::ToolResult::error("Tool hook failed");
+              isError = true;
+              result.isError = true;
+            }
+          }
+        }
+        return pi::agent::toolResultToJson(result);
       }
       if (op == "provider.register" || op == "provider.unregister") {
         syncExtensionRegistrations();
@@ -4370,6 +4636,53 @@ class RpcServer {
           refreshPiExtSnapshot();
         }
         return Json::object();
+      }
+      if (op == "mcp.manager") {
+        if (!mcp_) {
+          Json out = Json::object();
+          out.set("servers", Json::array());
+          out.set("serverCount", static_cast<int64_t>(0));
+          out.set("toolCount", static_cast<int64_t>(0));
+          return out;
+        }
+        Json out = mcp_->statusJson();
+        out.set("projectTrusted", config_.projectTrusted);
+        return out;
+      }
+      if (op == "mcp.reconnect") {
+        if (mcp_) {
+          mcp_->reconnectSignedIn();
+          mcp_->refreshDirty();
+          syncMcpTools();
+          refreshPiExtSnapshot();
+          return mcp_->statusJson();
+        }
+        return Json::object();
+      }
+      if (op == "mcp.resources.list") {
+        if (!mcp_) {
+          Json out = Json::object();
+          Json content = Json::array();
+          content.push(Json::object({{"type", Json("text")}, {"text", Json("MCP is disabled")}}));
+          out.set("content", std::move(content));
+          out.set("isError", true);
+          return out;
+        }
+        pi::agent::CancelToken cancel;
+        const bool templates = params.boolOr("templates", false);
+        return pi::agent::toolResultToJson(mcp_->listMcpResources(params, templates, cancel));
+      }
+      if (op == "mcp.resources.read") {
+        if (!mcp_) {
+          Json out = Json::object();
+          Json content = Json::array();
+          content.push(Json::object({{"type", Json("text")}, {"text", Json("MCP is disabled")}}));
+          out.set("content", std::move(content));
+          out.set("isError", true);
+          return out;
+        }
+        pi::agent::CancelToken cancel;
+        return pi::agent::toolResultToJson(mcp_->readMcpResource(params, cancel));
       }
       if (op == "resources.refresh") {
         loadResources();
@@ -4599,6 +4912,30 @@ class RpcServer {
     data.set("enabledModels", stringArray(config_.enabledModels));
     data.set("disabledProviders", stringArray(config_.disabledProviders));
     data.set("trustDiagnostics", stringArray(config_.trustDiagnostics));
+    {
+      Json packages = Json::array();
+      for (const auto& pkg : config_.packages) {
+        if (!pkg.hasFilter) {
+          packages.push(pkg.source);
+        } else {
+          Json item = Json::object();
+          item.set("source", pkg.source);
+          item.set("autoload", pkg.autoload);
+          auto optionalArray = [](const std::optional<std::vector<std::string>>& values) {
+            if (!values) return Json();
+            Json array = Json::array();
+            for (const auto& value : *values) array.push(value);
+            return array;
+          };
+          if (pkg.extensions) item.set("extensions", optionalArray(pkg.extensions));
+          if (pkg.skills) item.set("skills", optionalArray(pkg.skills));
+          if (pkg.prompts) item.set("prompts", optionalArray(pkg.prompts));
+          if (pkg.themes) item.set("themes", optionalArray(pkg.themes));
+          packages.push(item);
+        }
+      }
+      data.set("packages", packages);
+    }
     data.set("extensionCount", static_cast<int64_t>(
                                    piExtensions_ ? piExtensions_->commands().size() : 0));
     data.set("skillCount", static_cast<int64_t>(skills_.skills().size()));
@@ -6369,6 +6706,75 @@ class RpcServer {
     emitSuccess(id, "get_last_assistant_text", &data);
   }
 
+  bool setSessionLabel(const std::string& entryId, std::optional<std::string> label,
+                       std::string* error) {
+    if (!session_ || !sessionActive_) {
+      if (error) *error = "No active session";
+      return false;
+    }
+    if (entryId.empty() || !session_->findEntry(entryId)) {
+      if (error) *error = "Entry not found: " + entryId;
+      return false;
+    }
+    if (label && label->empty()) label.reset();
+    try {
+      persistEntry(session_->appendLabel(entryId, label));
+    } catch (const std::exception& ex) {
+      if (error) *error = ex.what();
+      return false;
+    }
+    refreshPiExtSnapshot();
+    return true;
+  }
+
+  void handleSetLabel(const std::optional<Json>& id, const Json& command) {
+    const std::string entryId = command.stringOr("entryId");
+    std::optional<std::string> label;
+    if (const Json* value = command.find("label"); value && value->isString()) {
+      label = value->asString();
+    } else if (value && !value->isNull()) {
+      emitError(id, "set_label", "Invalid arguments: 'label' must be a string");
+      return;
+    }
+    std::string error;
+    if (!setSessionLabel(entryId, label, &error)) {
+      emitError(id, "set_label", error);
+      return;
+    }
+    emitSuccess(id, "set_label");
+  }
+
+  void handleGetShortcuts(const std::optional<Json>& id) {
+    Json shortcuts = Json::array();
+    if (piExtensions_) {
+      for (const auto& item : piExtensions_->registeredShortcuts()) shortcuts.push(item);
+    }
+    Json data = Json::object();
+    data.set("shortcuts", std::move(shortcuts));
+    emitSuccess(id, "get_shortcuts", &data);
+  }
+
+  void handleInvokeShortcut(const std::optional<Json>& id, const Json& command) {
+    const std::string key = command.stringOr("shortcut");
+    if (key.empty()) {
+      emitError(id, "invoke_shortcut", "Missing shortcut key");
+      return;
+    }
+    Json context = Json::object();
+    if (const Json* value = command.find("context"); value && value->isObject()) {
+      context = *value;
+    }
+    Json result = piExtensions_ ? piExtensions_->invokeShortcut(key, context) : Json();
+    if (result.isObject()) {
+      const std::string error = result.stringOr("error");
+      if (!error.empty()) {
+        emitError(id, "invoke_shortcut", error);
+        return;
+      }
+    }
+    emitSuccess(id, "invoke_shortcut", result.isNull() ? nullptr : &result);
+  }
+
   void handleSetSessionName(const std::optional<Json>& id, const Json& command) {
     const Json* nameValue = command.find("name");
     if (!nameValue || !nameValue->isString()) {
@@ -6951,13 +7357,21 @@ class RpcServer {
       std::string failure;
       try {
         bool handledByExtension = false;
+        auto emitDelta = [&](const std::string& delta) {
+          if (delta.empty()) return;
+          Json event = Json::object();
+          event.set("type", "bash_execution_update");
+          if (id) event.set("id", *id);
+          event.set("delta", delta);
+          emitLine(event);
+        };
         if (piExtensions_) {
           Json bashEvent = Json::object();
           bashEvent.set("type", "user_bash");
           bashEvent.set("command", commandText);
           bashEvent.set("cwd", config_.cwd);
           bashEvent.set("excludeFromContext", exclude);
-          Json hookResult = piExtensions_->runHook("user_bash", bashEvent);
+          Json hookResult = piExtensions_->runUserBashHook(bashEvent);
           if (hookResult.isObject()) {
             if (const Json* replacement = hookResult.find("result");
                 replacement && replacement->isObject()) {
@@ -6977,6 +7391,32 @@ class RpcServer {
                 result.fullOutputError = err->asString();
               }
               handledByExtension = true;
+            } else if (const Json* opsHandle = hookResult.find("operationsHandle");
+                       opsHandle && opsHandle->isString()) {
+              std::string rawOutput;
+              auto onChunk = [&](const std::string& chunk) {
+                std::string cleaned;
+                cleaned.reserve(chunk.size());
+                for (char ch : chunk) {
+                  if (ch != '\r') cleaned.push_back(ch);
+                }
+                if (cleaned.empty()) return;
+                rawOutput += cleaned;
+                emitDelta(cleaned);
+              };
+              Json opsResult = piExtensions_->executeUserBashOperations(
+                  opsHandle->asString(), commandText, config_.cwd, cancel.get(), onChunk);
+              const bool cancelled =
+                  cancel->isCancelled() || opsResult.boolOr("cancelled", false);
+              std::optional<int> exitCode;
+              if (!cancelled) {
+                if (const Json* code = opsResult.find("exitCode");
+                    code && code->isNumber()) {
+                  exitCode = static_cast<int>(code->asDouble());
+                }
+              }
+              result = pi::tools::finalizeBashCommandResult(rawOutput, exitCode, cancelled);
+              handledByExtension = true;
             } else if (const Json* operations = hookResult.find("operations");
                        operations && !operations->isNull()) {
               throw std::runtime_error(
@@ -6987,13 +7427,7 @@ class RpcServer {
         if (!handledByExtension) {
           pi::tools::BashOptions options = bashOptionsForConfig();
           result = pi::tools::executeBashCommand(
-              commandText, options, *cancel, [&](const std::string& delta) {
-                Json event = Json::object();
-                event.set("type", "bash_execution_update");
-                if (id) event.set("id", *id);
-                event.set("delta", delta);
-                emitLine(event);
-              });
+              commandText, options, *cancel, emitDelta);
         }
       } catch (const std::exception& error) {
         failed = true;
@@ -7394,6 +7828,9 @@ class RpcServer {
   std::unique_ptr<detail::PiExtHost> piExtensions_;
   std::unique_ptr<detail::McpHost> mcp_;
   std::set<std::string> mcpToolNames_;
+  std::vector<pi::agent::ToolPtr> toolCatalog_;
+  std::set<std::string> activeToolNames_;
+  std::optional<std::vector<std::string>> pendingActiveTools_;
   std::shared_ptr<detail::DeferredToolRegistry> deferredTools_;
   std::unique_ptr<pi::session::SessionStore> session_;
   std::string sessionFile_;

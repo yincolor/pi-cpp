@@ -291,6 +291,20 @@ std::string keyDataFromEvent(const Event& event) {
   return input;
 }
 
+std::string extensionShortcutKey(const std::string& data) {
+  if (data.size() == 1) {
+    const unsigned char c = static_cast<unsigned char>(data[0]);
+    if (c >= 1 && c <= 26) {
+      return "ctrl+" + std::string(1, static_cast<char>('a' + c - 1));
+    }
+  }
+  if (data == "\r") return "enter";
+  if (data == "\t") return "tab";
+  if (data == "\x1b") return "escape";
+  if (data == "\x7f") return "backspace";
+  return "";
+}
+
 
 bool isNewlineEvent(const Event& event) {
   return event == Event::Return || event == Event::Special("\x1b\r");
@@ -641,6 +655,7 @@ struct TuiState {
   std::string hiddenThinkingLabel;
   std::string title;
   std::map<std::string, size_t> activeTools;
+  std::map<std::string, std::string> shortcuts;
   std::vector<SlashEntry> commands;
   PendingUi pendingUi;
   Selector selector;
@@ -648,6 +663,9 @@ struct TuiState {
   bool branchSummarySkipPrompt = false;
   std::string treeLeafId;
   std::map<std::string, std::string> treeEntryKinds;
+  std::map<std::string, std::string> treeLabels;
+  bool labelEditActive = false;
+  std::string labelEditEntryId;
   std::string pendingTreeEntryId;
   std::string treeReturnSelection;
   bool summaryCustomActive = false;
@@ -1067,6 +1085,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     sendSimpleRequest("sync_state", "get_state");
     sendSimpleRequest("sync_messages", "get_messages");
     sendSimpleRequest("sync_commands", "get_commands");
+    sendSimpleRequest("sync_shortcuts", "get_shortcuts");
   };
 
   auto settingText = [](const Json* value) -> std::string {
@@ -1409,6 +1428,19 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         ensureSelectorVisible(selector);
         state.selector = std::move(selector);
         state.notice.clear();
+      } else if ((id.rfind("init_shortcuts", 0) == 0 ||
+                  id.rfind("sync_shortcuts", 0) == 0) && data && data->isObject()) {
+        state.shortcuts.clear();
+        if (const Json* shortcuts = data->find("shortcuts"); shortcuts && shortcuts->isArray()) {
+          for (const auto& item : shortcuts->asArray()) {
+            if (!item.isObject()) continue;
+            std::string key = item.stringOr("shortcut");
+            for (char& c : key) {
+              c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (!key.empty()) state.shortcuts[key] = item.stringOr("description");
+          }
+        }
       } else if (id == "sel_tree" && data && data->isObject()) {
         Selector selector;
         selector.active = true;
@@ -1418,6 +1450,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         state.treeLeafId = leafId;
         state.branchSummarySkipPrompt = data->boolOr("branchSummarySkipPrompt", false);
         state.treeEntryKinds.clear();
+        state.treeLabels.clear();
         std::function<void(const Json&, int)> walk = [&](const Json& nodes, int depth) {
           if (!nodes.isArray()) return;
           for (const auto& node : nodes.asArray()) {
@@ -1440,6 +1473,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
               summary = (role.empty() ? std::string("message") : role) +
                         (textValue.empty() ? std::string() : ": " + textValue);
             } else if (const Json* label = node.find("label"); label && label->isString()) {
+              state.treeLabels[entryId] = label->asString();
               summary = entryType + " [" + label->asString() + "]";
             } else if (const Json* summaryValue = entry->find("summary");
                        summaryValue && summaryValue->isString()) {
@@ -1591,6 +1625,9 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           addNoticeLocked(hadSummary ? "Navigated with branch summary." : "Switched branch.",
                           false);
         }
+      } else if (id == "sel_set_label") {
+        sendSimpleRequest("sel_tree", "get_tree");
+        addNoticeLocked("Session label updated.", false);
       } else if (id == "sel_switch_session") {
         refreshSessionLocked();
         addNoticeLocked("Session resumed.", false);
@@ -1919,6 +1956,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
   std::string input;
   int inputCursor = 0;
   int transcriptScroll = 0;
+  int shortcutRequestSeq = 0;
   bool inputModal = false;
   std::string modalDraft;
   std::string modalPrefill;
@@ -2794,6 +2832,43 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       }
     }
 
+    // Inline label editing inside the session tree selector.
+    {
+      bool labelEditActive = false;
+      std::string labelEntryId;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        labelEditActive = state.labelEditActive;
+        labelEntryId = state.labelEditEntryId;
+      }
+      if (labelEditActive) {
+        if (event == Event::Escape) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.labelEditActive = false;
+          state.labelEditEntryId.clear();
+          setInput("");
+          return true;
+        }
+        if (isEnterEvent(event)) {
+          {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            state.labelEditActive = false;
+            state.labelEditEntryId.clear();
+            state.treeReturnSelection = labelEntryId;
+          }
+          Json request = Json::object();
+          request.set("id", "sel_set_label");
+          request.set("type", "set_label");
+          request.set("entryId", labelEntryId);
+          request.set("label", input);
+          sendRaw(request);
+          setInput("");
+          return true;
+        }
+        return false;
+      }
+    }
+
     // Local selector overlay.
     Selector selectorCopy;
     {
@@ -2856,6 +2931,21 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           current = state.selector;
         }
         activateSelector(current);
+        return true;
+      }
+      if (selectorCopy.kind == "tree" && !selectorCopy.readOnly &&
+          event == Event::Character('r')) {
+        const int selected = selectorCopy.selected;
+        if (selected >= 0 && selected < static_cast<int>(selectorCopy.items.size())) {
+          const std::string entryId = selectorCopy.items[static_cast<size_t>(selected)].value;
+          if (!entryId.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            state.labelEditActive = true;
+            state.labelEditEntryId = entryId;
+            auto it = state.treeLabels.find(entryId);
+            setInput(it == state.treeLabels.end() ? std::string() : it->second);
+          }
+        }
         return true;
       }
       if (event == Event::CtrlC) return false;
@@ -3011,6 +3101,24 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         return true;
       }
       return false;
+    }
+
+    {
+      const std::string shortcutKey =
+          extensionShortcutKey(keyDataFromEvent(event));
+      bool matched = false;
+      if (!shortcutKey.empty()) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        matched = state.shortcuts.find(shortcutKey) != state.shortcuts.end();
+      }
+      if (matched) {
+        Json request = Json::object();
+        request.set("id", "shortcut_invoke_" + std::to_string(++shortcutRequestSeq));
+        request.set("type", "invoke_shortcut");
+        request.set("shortcut", shortcutKey);
+        sendRaw(request);
+        return true;
+      }
     }
 
     if (event == Event::CtrlR) {
@@ -3565,13 +3673,21 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       if (end < total) {
         inputArea.push_back(text("   ↓ " + std::to_string(total - end) + " more") | dim);
       }
-      inputArea.push_back(
-          text(selector.readOnly
-                   ? "Up/Down scroll, Enter/Esc close"
-                   : (selector.kind == "settings"
-                          ? "Up/Down select, Enter edit, Esc close"
-                          : "Up/Down select, Enter confirm, Esc cancel")) |
-          dim);
+      if (state.labelEditActive) {
+        inputArea.push_back(text("Edit label (Enter save, Esc cancel):") | bold |
+                            color(Color::Cyan));
+        inputArea.push_back(hbox({text(" > ") | bold, inputComponent->Render() | flex}));
+      } else {
+        inputArea.push_back(
+            text(selector.readOnly
+                     ? "Up/Down scroll, Enter/Esc close"
+                     : (selector.kind == "settings"
+                            ? "Up/Down select, Enter edit, Esc close"
+                            : (selector.kind == "tree"
+                                   ? "Up/Down select, Enter confirm, r rename, Esc cancel"
+                                   : "Up/Down select, Enter confirm, Esc cancel"))) |
+            dim);
+      }
     }
 
     // Slash command suggestions.
@@ -3612,7 +3728,8 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
                           (state.noticeError ? color(Color::Red) : color(Color::Yellow)));
     }
     inputArea.push_back(separator());
-    if (!state.customActive && !state.login.active && !state.summaryCustomActive) {
+    if (!state.customActive && !state.login.active && !state.summaryCustomActive &&
+        !state.labelEditActive) {
       if (state.customEditorEnabled) {
         if (state.editorDirty) {
           Json request = Json::object();
@@ -3752,6 +3869,10 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     request = Json::object();
     request.set("id", "init_commands");
     request.set("type", "get_commands");
+    sendRaw(request);
+    request = Json::object();
+    request.set("id", "init_shortcuts");
+    request.set("type", "get_shortcuts");
     sendRaw(request);
     request = Json::object();
     request.set("id", "init_ui_settings");

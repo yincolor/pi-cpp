@@ -157,6 +157,11 @@ function resolveExtensionlessFile(specifier, context) {
 }
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "node:sqlite" || specifier === "sqlite") {
+      if (Object.prototype.hasOwnProperty.call(virtualSources, "node:sqlite")) {
+        return { url: "pi-virtual:" + encodeURIComponent("node:sqlite"), shortCircuit: true };
+      }
+    }
     if (!isBuiltin(specifier)) {
       let canonical = specifier;
       if (Object.prototype.hasOwnProperty.call(aliases, specifier)) canonical = aliases[specifier];
@@ -723,9 +728,11 @@ size_t NodeBackend::loadedCount() const {
   return impl_->loadedCount;
 }
 
-Json NodeBackend::callGlobal(const std::string& name, const Json& args, int timeoutMs) {
+Json NodeBackend::callGlobalStrict(const std::string& name, const Json& args, int timeoutMs) {
 #ifndef _WIN32
-  if (!impl_ || !impl_->running.load() || impl_->writeFd < 0) return Json();
+  if (!impl_ || !impl_->running.load() || impl_->writeFd < 0) {
+    throw std::runtime_error("Node extension runtime is not running");
+  }
   auto waiter = std::make_shared<Pending>();
   const uint64_t id = impl_->nextId++;
   {
@@ -741,35 +748,62 @@ Json NodeBackend::callGlobal(const std::string& name, const Json& args, int time
   argsArray.push(args);
   frame.set("args", std::move(argsArray));
   const std::string line = frame.dump() + "\n";
+  bool writeFailed = false;
   {
     std::lock_guard<std::mutex> lock(impl_->writeMutex);
-    if (impl_->writeFd < 0) return Json();
-    const char* data = line.data();
-    size_t remaining = line.size();
-    while (remaining > 0) {
-      ssize_t written = ::write(impl_->writeFd, data, remaining);
-      if (written <= 0) {
-        if (errno == EINTR) continue;
-        break;
+    if (impl_->writeFd < 0) {
+      writeFailed = true;
+    } else {
+      const char* data = line.data();
+      size_t remaining = line.size();
+      while (remaining > 0) {
+        ssize_t written = ::write(impl_->writeFd, data, remaining);
+        if (written <= 0) {
+          if (errno == EINTR) continue;
+          writeFailed = true;
+          break;
+        }
+        data += written;
+        remaining -= static_cast<size_t>(written);
       }
-      data += written;
-      remaining -= static_cast<size_t>(written);
     }
+  }
+  if (writeFailed) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->pending.erase(id);
+    throw std::runtime_error("Failed to send command to Node extension runtime");
   }
   std::unique_lock<std::mutex> lock(impl_->mutex);
   bool completed = impl_->cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
                                       [&]() { return waiter->done || !impl_->running.load(); });
   impl_->pending.erase(id);
-  if (!completed || !waiter->done) return Json();
+  if (!completed || !waiter->done) {
+    throw std::runtime_error("Node global call '" + name + "' timed out");
+  }
   if (!waiter->ok) {
-    std::cerr << "pi-cpp: extension: Node global call '" << name << "' failed: "
-              << waiter->error << "\n";
-    return Json();
+    throw std::runtime_error(waiter->error.empty() ? ("Node global call '" + name + "' failed")
+                                                   : waiter->error);
   }
   return waiter->result;
 #else
   (void)name; (void)args; (void)timeoutMs;
+  throw std::runtime_error("Node extension backend is not supported on Windows builds");
+#endif
+}
+
+Json NodeBackend::callGlobal(const std::string& name, const Json& args, int timeoutMs) {
+#ifdef _WIN32
+  (void)name; (void)args; (void)timeoutMs;
   return Json();
+#else
+  if (!impl_ || !impl_->running.load() || impl_->writeFd < 0) return Json();
+  try {
+    return callGlobalStrict(name, args, timeoutMs);
+  } catch (const std::exception& error) {
+    std::cerr << "pi-cpp: extension: Node global call '" << name << "' failed: "
+              << error.what() << "\n";
+    return Json();
+  }
 #endif
 }
 
@@ -878,6 +912,13 @@ Json NodeBackend::dispatchHook(const std::string& eventName, const Json& event) 
   args.push(Json(eventName));
   args.push(event);
   return callGlobal("__pi_dispatch_hook", args, 30000);
+}
+
+Json NodeBackend::dispatchHookStrict(const std::string& eventName, const Json& event) {
+  Json args = Json::array();
+  args.push(Json(eventName));
+  args.push(event);
+  return callGlobalStrict("__pi_dispatch_hook", args, 30000);
 }
 
 void NodeBackend::dispatchEvent(const std::string& eventName, const Json& payload) {

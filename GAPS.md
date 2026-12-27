@@ -44,14 +44,14 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   `models-store.json` ETag/Last-Modified 刷新、`pi-cpp update models` 网络刷新、GitHub Copilot/
   OpenRouter 账户模型个性化，以及 provider 级重试与 Retry-After/Retry-After-Ms 解析。
 - 扩展事件/压缩/重试/校验（P0-3/P0-4）已补齐：`message_end` 替换、`turn_end` boundary 草稿与
-  continuation、`provider_stream_event`、`user_bash` result 替换（custom operations 明确不支持）、
-  `ui_prompt_start/end`、`resources_discover` 资源消费（skills/prompts 路径）、`session_compact`
+  continuation、`provider_stream_event`、`user_bash` result 替换与 custom `operations` 执行
+  （流式 `onData`、取消、fail-closed）、`ui_prompt_start/end`、`resources_discover` 资源消费（skills/prompts 路径）、`session_compact`
   自定义 `firstKeptEntryId`/`tokensBefore`、`session_compact_failed`、摘要 retry 细粒度事件、
   手动 compact 后台线程与 abort、tool_search 加载状态持久化（`pi.tool-search-loaded`）、
   JSON Schema `dependentRequired`/`dependentSchemas`/`contains`/`propertyNames` 等。
 - 仍缺：**真实账号/provider 实机验收**（已建 opt-in 脚本 `scripts/real_provider_e2e.py`，待真实
-  key/账号执行）、部分 provider compat/错误分类、扩展 SDK 细节（flags CLI 解析/shortcuts TUI/
-  codemode 执行/pi-durable 持久化/extension storage/packages API/tree label rename）、Node 后端
+  key/账号执行）、部分 provider compat/错误分类、扩展 SDK 边缘（pi-durable 完整任务/存储边界、
+  复杂 package 依赖解析）、Node 后端
   Windows 实机验收（GitHub Actions Windows portable CI 已通过；macOS CI 已按需求移除）、预编译发布与
   自研 packages 远程能力；MCP CIMD/step-up/外部登录重连/removeServer 清理/结构化 `mcp list --json`
   已补齐（P0-7），RPC `/share`/`/bug`/`/trust` 与跨平台 CI 已补齐。
@@ -98,7 +98,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 | `grep` / `find` | 外部/内置完整语义 | `ignore` 对齐 | 🟡 集成 vendored `mtgrep`/`fnd`（Linux 构建，JSON/glob/.git/截断；依赖系统 pcre2/lzma/zlib/liburing/jemalloc；无原生时回退内部实现；AGPL-3.0 约束） |
 | `ls` | 排序/dotfiles/截断 | 对齐 | ✅ |
 | `powershell` | ✅ | ✅ | 🚫 按用户决定暂不做 |
-| `codemode` | JS 工具编排 | ✅ | 🚫/🟡 核心无 codemode JS 脚本工具；扩展 shim 提供 `createCodemodeExtension` 最小面，`codemode` exposure 由 `tool_search` 加载替代 |
+| `codemode` | JS 工具编排 | ✅ | 🟡 核心仍不内建独立 codemode JS 工具（codemode exposure 由 `tool_search` 加载替代）；扩展 shim `createCodemodeExtension` 可在扩展 JS 域内实际执行脚本并注入工具/模型/搜索 API |
 | `tool_search` / deferred | ✅ | ✅ | ✅ BM25 工具搜索、按次加载、MCP/扩展 exposure；MCP lazy 延迟连接、动态 list_changed 刷新与缓存已实现；加载结果持久化到 session custom entry（`pi.tool-search-loaded`）并在启动/重载恢复；MCP 默认 direct |
 | JSON Schema 校验 | 完整 | 对齐 | 🟡 常用子集 + pi 风格 coercion + 格式化错误；支持 if/then/else、not、default、format、patternProperties、propertyNames、dependentRequired、dependentSchemas、dependencies、contains/minContains/maxContains；缺预加载外部 schema 的 remote `$ref` 与 unevaluated* 等边缘关键字 |
 | CLI/settings 工具过滤 | ✅ | ✅ | ✅ `--tools/-t`、`--exclude-tools/-xt`、`--no-tools/-nt`、`--no-builtin-tools/-nbt`、`defaultTools`、modifier 语法 |
@@ -124,7 +124,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 | 扩展工具/wrapper | 完整 | 对齐 | ✅ QuickJS `registerTool`、exposure direct/deferred/codemode/hidden、`prepareArguments`、`wrapToolDefinition(s)`、嵌套 `ctx.executeTool`、`tool_call`/`tool_result` 钩子 |
 | 扩展命令 | ✅ | ✅ | ✅ `registerCommand`、`ctx.ui`、命令返回 string/`{prompt}`/`{error}`、prompt/handled/error、get_commands/sourceInfo |
 | 扩展 UI 协议 | 完整 ExtensionUIContext | 对齐 + 扩展 | 🟡 9 方法 + custom 行式面板、terminalInput、working indicator、footer/header、editor component/editorRender/editorEvent、autocomplete、paste/editor text/setToolsExpanded、theme/getAllThemes/getTheme/setTheme；无完整主题/键位管理器、真悬浮/坐标焦点/鼠标/富组件（明确不做） |
-| 扩展通用 API / SDK shim | 极大 | 对齐 | 🟡 pi-agent-core `Agent` 运行语义完整（队列/工具/hooks/streamProxy 真流式/onPayload/onResponse/provider 选项）；pi-coding-agent `AgentSession`/`createAgentSession`/`ModelRuntime`/`SessionManager`/ExtensionRunner/ModelRegistry/AgentSessionRuntime/compaction/skills/tool_search/trust 等可运行并通过宿主 `sdk.streamStart/Continue` 走真实流式后端；`onPayload` 改写请求体、`onResponse` 真实 HTTP 状态/头、sampling/cache/metadata/timeout 已透传；扩展事件已补 `message_end` 替换、`turn_end` boundary 草稿/continue、`provider_stream_event`、`user_bash` result 替换、`ui_prompt_start/end`、`resources_discover` 消费；pi-durable 仅描述符/Entry/错误常量，Harness 等真实持久化入口明确抛 `ERR_PI_UNSUPPORTED`；仍缺 flags 额外 CLI 解析、shortcuts TUI 绑定、extensions storage/packages API、完整 codemode 执行（MCP remove resource 清理/运行时 reserved 冲突已在 P0-7 补齐） |
+| 扩展通用 API / SDK shim | 极大 | 对齐 | 🟡 pi-agent-core `Agent` 运行语义完整（队列/工具/hooks/streamProxy 真流式/onPayload/onResponse/provider 选项）；pi-coding-agent `AgentSession`/`createAgentSession`/`ModelRuntime`/`SessionManager`/ExtensionRunner/ModelRegistry/AgentSessionRuntime/compaction/skills/tool_search/trust 等可运行并通过宿主 `sdk.streamStart/Continue` 走真实流式后端；`onPayload` 改写请求体、`onResponse` 真实 HTTP 状态/头、sampling/cache/metadata/timeout 已透传；扩展事件已补 `message_end` 替换、`turn_end` boundary 草稿/continue、`provider_stream_event`、`user_bash` result 替换与 custom `operations` 执行、`ui_prompt_start/end`、`resources_discover` 消费；扩展 flags CLI、shortcuts TUI、activeTools 真实联动与 tree label rename 已补齐；`pi-durable` 已补 `configure`/`Harness`/`createFileStorage`/`createRegistry`/`registryReader`/`ConversationTranscript`/signal 与 `storage/memory`/`storage/jsonl`/`storage/sqlite`（SQLite 3.50.4 静态库 + `node:sqlite` DatabaseSync/StatementSync shim，schema v3 迁移）及 `.node` 入口；packages/settings API（Get/SetPackages、trust gating、resolve onMissing、update 检查）已补；`createMcpExtension` 已补资源 3 工具、`/mcp` 状态/重连/启停/exposure 管理与配置回写；工具元数据（promptSnippet/promptGuidelines/outputSchema/namespace/exposure/defaultActive/reachesTools）已透传，`tools.execute` 走参数校验与 before/after hooks；codemode 扩展执行改为独立 worker 线程/QuickJS 运行时（内存上限、硬超时、取消与宿主工具桥），MCP remove resource 清理/运行时 reserved 冲突已在 P0-7 补齐 |
 | 实施安全/信任 | 项目扩展受 trust 限制、明确提示 | 对齐 | 🟡 项目 `.pi/extensions` 与项目 packages 按 trust 门控并输出诊断；旧 `.pi-cpp/extensions` 不再扫描；无沙箱，扩展按用户权限运行 |
 | MCP stdio | ✅ | ✅ | ✅ 分页 tools/list、tools/call、env/cwd/timeout、JSONL 复用、自动重连/重新握手 |
 | MCP Streamable HTTP | ✅ | ✅ | ✅ JSON/SSE、session/protocol header、headers/`!command`、provider auth Bearer、流内 ping/roots、重试、旧式 SSE 拒绝、自动重连 |
@@ -151,7 +151,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 
 | 能力 | pi 1.11 | pi-rust | pi-cpp 当前 |
 | --- | --- | --- | --- |
-| 构建/依赖 | Node/npm | Cargo + 大量 crate | ✅ C++17/CMake + FetchContent simdjson/asio/ftxui/quickjs-ng（`cmake/`，SHA256 锁定；quickjs-ng 为上游原版）+ vendored reproc/ts-strip/node-js（+ Linux 下 mtgrep/fnd；可选 OpenSSL/PNG/JPEG/WebP）；无 JS 依赖 |
+| 构建/依赖 | Node/npm | Cargo + 大量 crate | ✅ C++17/CMake + FetchContent simdjson/asio/ftxui/quickjs-ng/sqlite3 3.50.4（`cmake/`，SHA256 锁定；quickjs-ng 为上游原版，SQLite 为 public domain amalgamation）+ vendored reproc/ts-strip/node-js（+ Linux 下 mtgrep/fnd；可选 OpenSSL/PNG/JPEG/WebP）；无 JS 依赖 |
 | 测试 | 大型 vitest + 真实 fixtures | 大规模测试 + 每日 parity | 🟡 ctest 12/12（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc）；`portable` 标签覆盖 9 项跨平台测试；`compare_rpc.py` 默认场景 6 records 0 diff；mock_http_test、npm runtime smoke、examples、导出审计；`.github/workflows/ci.yml`（Linux 全量 + Debian 12 打包 + Windows MSVC portable）远端已通过；无真实 provider 全量 wire fixture |
 | 跨平台 | Linux/macOS/Windows/Termux 完整 | 完整 | 🟡 代码按跨平台编写；GitHub Actions Linux/Windows/Debian 12 CI 已通过（Windows MSVC portable 9 项、Linux 全量 12 项）；macOS 构建已按需求移出 CI、实机未验收；Windows 无 PowerShell/Node 子进程（用 WSL/Git Bash）；mtgrep/fnd 仅 Linux |
 | 分发/安装/更新 | npm/安装脚本/Nix/更新 | 安装脚本/Homebrew/更新 | 🟡 CMake install + `scripts/install.sh` + `pi-cpp update`（配置命令/本地 packages）；无预编译发布包/Homebrew/npm 配方/内置远程自更新 |
@@ -164,10 +164,13 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 - **真实 provider/账号验收**：OpenAI/Anthropic/Google/Copilot/Azure/Vertex/Bedrock/Cloudflare/llama.cpp
   的真实 key、OAuth 与 wire 行为仍以 mock 验证为主；运行 `scripts/real_provider_e2e.py` 执行真实
   key 验收，模型目录 live pi.dev 刷新与账户列表待实机验证。
-- **扩展 SDK/宿主剩余运行面**：`pi-durable` 真实持久化/任务调度、`codemode` 实际脚本执行、
-  `createMcpExtension` 资源工具/完整管理器、flags 额外 CLI 参数解析、shortcuts TUI 绑定、
-  extension storage/packages API、tree label/rename UI、`user_bash` custom operations（当前明确报错，
-  仅支持 `{result}` 替换）、`runToolCall` 边缘语义（并行/错误/校验特例）。
+- **扩展 SDK/宿主剩余运行面**：`runToolCall` 边缘语义（并行/错误/校验特例）、Node 后端嵌套扩展工具
+  `ctx.executeTool` 限制。`pi-durable` 已补齐完整 Storage/IndexedDB/store 适配与复杂任务调度
+  （defineTask/defineSignal、phases/checkpoint、waiting/join policy、sleeping/signal、abort、重试/重启、任务图）。
+  本批已补齐 extension storage/packages API、`pi-durable` 文件/SQLite 持久化（configure/Harness/storage/registry/transcript/signal、`storage/sqlite`、`storage/memory`、`storage/jsonl` 及 `node:sqlite` shim）、
+  `createMcpExtension` 资源工具与管理器（状态/重连/启停/exposure/配置回写）、
+  工具元数据透传、`tools.execute` 完整校验与 hooks、codemode 扩展独立 worker 隔离/内存上限/硬超时执行（工具/模型注入与嵌套调用）；此前扩展 flags CLI、shortcuts TUI、
+  `setActiveTools` 真实联动、tree label rename、`user_bash` custom operations、SDK helpers 与 `appendUsage` 均已落地。
 - **MCP 剩余**：MCPApps UI 渲染与 codemode JS exposure（明确不做 codemode）、真实 OAuth/MCP 服务
   实机验收；CIMD、step-up scope 合并、外部重新登录自动重连、`removeServer` 清理、reserved 冲突与
   `mcp list --json` 结构化字段已在 P0-7 补齐。
@@ -181,7 +184,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   provider 错误分类剩余边缘（Azure/Google 错误边界）；Cloudflare/Bedrock cache/strict 与
   Anthropic/Bedrock strict-tool fallback/response-failure 诊断已在后续批次补齐。
 - 压缩/分支：branchSummary 模型覆盖、摘要调用强制 disable prompt cache、provider 级重试更多边界。
-- 扩展事件剩余：`user_bash` custom `operations` 执行、tree label/rename UI、extension storage/packages API。
+- 扩展事件剩余：扩展 storage/packages API 的高级依赖解析/远程更新边界。
 - 模型/设置边缘：`packages` 设置数组、`builtin:` 扩展名、TUI settings 完整分类、`bash.path` 旧键。
 - TUI：粘贴图片、终端实机验收、扩展 select 搜索框/长列表交互。
 
@@ -199,8 +202,8 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 - 🚫 **ACP 模式**：永久不做；保留 interactive/print/text/json/rpc。
 - 🚫 **native 扩展协议**（pi-rust native-protocol.md）：不做（`pi.native` 仅输出不支持诊断）。
 - 🚫 **PowerShell 工具**：按用户决定暂不做；Windows 用户使用 WSL 或 Git Bash。
-- 🚫 **codemode JS 脚本工具**：核心不做；`codemode` exposure 由 `tool_search` 加载工具替代
-  （扩展 shim 仅提供最小 `createCodemodeExtension` 兼容面）。
+- 🚫 **核心独立 codemode JS 工具**：C++ 核心不新增；`codemode` exposure 由 `tool_search` 加载替代
+  （扩展 `createCodemodeExtension` 已支持在扩展 JS 域内执行并注入工具/模型/搜索 API）。
 - ✅ **原版 pi-agent 扩展 package 包**：直接复用（settings `packages` + npm/git/本地目录 + `pi.extensions`）；自研 `pi-package.json` 已废弃（2026-12-27）。
 - 🟡 **MCP 默认 exposure**：当前 direct，上游默认 codemode；后续可评估调整默认行为。
 - ✅ **Linux/Windows CI**：GitHub Actions Linux 全量 + Debian 12 打包 + Windows MSVC portable 已远端通过；macOS CI 已按需求移除，Windows 实机人工验收仍待。

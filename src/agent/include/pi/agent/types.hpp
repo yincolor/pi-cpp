@@ -54,6 +54,14 @@ class Tool {
   virtual pi::ai::Json parameters() const = 0;
   // Per-tool override; nullopt uses the agent's default mode.
   virtual std::optional<ToolExecutionMode> executionMode() const { return std::nullopt; }
+  // Optional metadata surfaced to extensions via snapshots/tool search.
+  virtual std::string promptSnippet() const { return {}; }
+  virtual std::vector<std::string> promptGuidelines() const { return {}; }
+  virtual pi::ai::Json outputSchema() const { return pi::ai::Json(); }
+  virtual std::string namespaceName() const { return {}; }
+  virtual std::string exposure() const { return {}; }
+  virtual std::optional<bool> defaultActive() const { return std::nullopt; }
+  virtual pi::ai::Json reachesTools() const { return pi::ai::Json(); }
   virtual ToolResult execute(const std::string& toolCallId, const pi::ai::Json& args,
                              CancelToken& cancel, const ToolUpdateCallback& onUpdate) = 0;
 };

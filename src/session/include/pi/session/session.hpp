@@ -128,6 +128,9 @@ class SessionStore {
   SessionEntry appendCustom(const std::string& customType, const pi::ai::Json& data);
   SessionEntry appendCustomMessage(const std::string& customType, const pi::ai::Json& content,
                                    bool display, const pi::ai::Json* details = nullptr);
+  SessionEntry appendUsage(const std::string& kind, const std::string& provider,
+                           const std::string& model, const pi::ai::Json& usage,
+                           const std::string& note = "");
   SessionEntry appendContextEdit(const std::string& targetId,
                                  const std::optional<pi::ai::Json>& replacementContent);
   SessionEntry appendLabel(const std::string& targetId, const std::optional<std::string>& label);

@@ -12089,9 +12089,11 @@ def test_pi_ext_advanced(binary: str, server: MockServer) -> None:
     write_config(agent_dir, server.port)
     log_path = os.path.join(temp, "adv.jsonl").replace("\\", "\\\\")
     source = r'''import fs from "node:fs";
+import { createCodemodeExtension } from "@earendil-works/pi-coding-agent";
 const LOG = "__LOG_PATH__";
 const log = (entry) => { try { fs.appendFileSync(LOG, JSON.stringify(entry) + "\n"); } catch (_) {} };
 export default function (pi) {
+  createCodemodeExtension({ timeoutMs: 500, memoryLimitMb: 32 })(pi);
   pi.registerFlag("advflag", { description: "adv flag", type: "boolean", default: true });
   pi.registerShortcut("ctrl+x", { description: "adv shortcut" });
   pi.registerProvider("ext-prov", {
@@ -12103,6 +12105,9 @@ export default function (pi) {
   pi.registerMcpServer("adv-mcp", { url: "http://127.0.0.1:1/mcp" });
   pi.registerTool({
     name: "adv_echo", label: "Adv Echo", description: "echo", parameters: { type: "object" },
+    promptSnippet: "ADV_SNIPPET_MARK",
+    promptGuidelines: ["ADV_GUIDELINE_1", "ADV_GUIDELINE_2"],
+    outputSchema: { type: "string" },
     execute: async (id, params, signal, onUpdate, ctx) => ({ content: [{ type: "text", text: "echo:" + String((params || {}).text || "") }] }),
   });
   pi.registerTool({
@@ -12116,6 +12121,23 @@ export default function (pi) {
       const out = await ctx.executeTool("adv_echo", { text: "nested" });
       const text = (out.content || []).map((b) => b.type === "text" ? b.text : "").join("");
       return { content: [{ type: "text", text: "nested:" + text }] };
+    },
+  });
+  pi.registerTool({
+    name: "adv_strict", label: "Adv Strict", description: "strict",
+    parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"], additionalProperties: false },
+    execute: async (id, params) => ({ content: [{ type: "text", text: "strict:" + String(params.value) }] }),
+  });
+  pi.registerTool({
+    name: "adv_hook_chain", label: "Adv Hook Chain", description: "hook chain", parameters: { type: "object" },
+    execute: async (id, params, signal, onUpdate, ctx) => {
+      return await ctx.executeTool("bash", { command: "echo prehook" });
+    },
+  });
+  pi.registerTool({
+    name: "adv_hook_block", label: "Adv Hook Block", description: "hook block", parameters: { type: "object" },
+    execute: async (id, params, signal, onUpdate, ctx) => {
+      return await ctx.executeTool("bash", { command: "echo BLOCKADV" });
     },
   });
   pi.registerCommand("sessinfo", {
@@ -12142,6 +12164,41 @@ export default function (pi) {
     description: "adv metadata",
     handler: async () => {
       return { prompt: "ADVMETA|" + String(pi.getMcpServers().length) + "|" + String(pi.getFlag("advflag")) };
+    },
+  });
+  pi.registerCommand("advsnap", {
+    description: "adv tool metadata",
+    handler: async () => {
+      const tool = pi.getAllTools().find((item) => item.name === "adv_echo");
+      return { prompt: "ADVSNAP|" + JSON.stringify(tool) };
+    },
+  });
+  pi.registerCommand("advhooktest", {
+    description: "adv executeTool pipeline",
+    handler: async (_args, ctx) => {
+      const textOf = (result) => (result && result.content ? result.content : [])
+        .map((block) => block && block.type === "text" ? String(block.text || "") : "").join("");
+      const chained = await ctx.executeTool("adv_hook_chain", {});
+      const blocked = await ctx.executeTool("adv_hook_block", {});
+      const invalid = await ctx.executeTool("adv_strict", { value: 123 });
+      const valid = await ctx.executeTool("adv_strict", { value: "yes" });
+      return { prompt: "HOOKTEST|" + textOf(chained) + "|" + String(!!(chained && chained.isError)) +
+        "|" + String(!!(blocked && blocked.isError)) + "|" + textOf(blocked) +
+        "|" + String(!!(invalid && invalid.isError)) + "|" + textOf(invalid) +
+        "|" + String(!!(valid && valid.isError)) + "|" + textOf(valid) };
+    },
+  });
+  pi.registerCommand("advcodemode", {
+    description: "adv codemode worker",
+    handler: async (_args, ctx) => {
+      const textOf = (result) => (result && result.content ? result.content : [])
+        .map((block) => block && block.type === "text" ? String(block.text || "") : "").join("");
+      const ok = await ctx.executeTool("codemode", { code: "const out = await tools.bash({ command: 'echo CODEMODE_OK' }); return 'RES:' + out;" });
+      const timeoutRes = await ctx.executeTool("codemode", { code: "while (true) {}" });
+      const memoryRes = await ctx.executeTool("codemode", { code: "const buf = new ArrayBuffer(100 * 1024 * 1024); return buf.byteLength;" });
+      return { prompt: "CODEMODE|" + textOf(ok) + "|" + String(!!(ok && ok.isError)) +
+        "|" + textOf(timeoutRes) + "|" + String(!!(timeoutRes && timeoutRes.isError)) +
+        "|" + textOf(memoryRes) + "|" + String(!!(memoryRes && memoryRes.isError)) };
     },
   });
   pi.on("tool_call", (event) => {
@@ -12250,6 +12307,92 @@ export default function (pi) {
               parts[4] == "off" and parts[5] == "true" and int(parts[6]) >= 5 and
               int(parts[7]) > 0 and parts[8] == "1",
               f"adv sessinfo text {sess_text!r} all={texts!r}")
+
+        # Tool metadata passthrough via getAllTools snapshot.
+        rpc.send({"id": "advsnap", "type": "prompt", "message": "/advsnap"})
+        resp = None
+        settled = False
+        deadline = time.time() + 10
+        while time.time() < deadline and (resp is None or not settled):
+            try:
+                rec = rpc.next_record(1.0)
+            except TimeoutError:
+                continue
+            if rec.get("type") == "response" and rec.get("id") == "advsnap":
+                resp = rec
+            elif rec.get("type") == "agent_settled":
+                settled = True
+        check(resp is not None and resp.get("success") is True and settled,
+              f"adv toolmeta response {resp!r} settled={settled}")
+        pipe = response_for(rpc, {"id": "advsnap-msg", "type": "get_messages"})
+        texts = [content_text(m.get("content")) for m in pipe.get("data", {}).get("messages", [])]
+        meta_text = next((t for t in texts if t.startswith("ADVSNAP|")), "")
+        check(bool(meta_text), f"adv toolmeta text {texts!r}")
+        try:
+            meta = json.loads(meta_text.split("|", 1)[1])
+        except Exception as error:
+            meta = {}
+            check(False, f"adv toolmeta json: {error}")
+        check(meta.get("promptSnippet") == "ADV_SNIPPET_MARK" and
+              meta.get("promptGuidelines") == ["ADV_GUIDELINE_1", "ADV_GUIDELINE_2"] and
+              meta.get("outputSchema") == {"type": "string"},
+              f"adv toolmeta fields {meta!r}")
+
+        # executeTool runs validation and before/after tool hooks.
+        rpc.send({"id": "advhooktest", "type": "prompt", "message": "/advhooktest"})
+        resp = None
+        settled = False
+        deadline = time.time() + 10
+        while time.time() < deadline and (resp is None or not settled):
+            try:
+                rec = rpc.next_record(1.0)
+            except TimeoutError:
+                continue
+            if rec.get("type") == "response" and rec.get("id") == "advhooktest":
+                resp = rec
+            elif rec.get("type") == "agent_settled":
+                settled = True
+        check(resp is not None and resp.get("success") is True and settled,
+              f"adv hooktest response {resp!r} settled={settled}")
+        pipe = response_for(rpc, {"id": "advhooktest-msg", "type": "get_messages"})
+        texts = [content_text(m.get("content")) for m in pipe.get("data", {}).get("messages", [])]
+        hook_text = next((t for t in texts if t.startswith("HOOKTEST|")), "")
+        hook_parts = hook_text.split("|") if hook_text else []
+        check(len(hook_parts) == 9 and hook_parts[1] == "ADV_RESULT posthook" and hook_parts[2] == "false",
+              f"adv hooktest chain {hook_text!r} all={texts!r}")
+        check(hook_parts and hook_parts[3] == "true" and "adv blocked" in hook_parts[4],
+              f"adv hooktest block {hook_text!r}")
+        check(hook_parts and hook_parts[5] == "true" and "strict:123" not in hook_parts[6],
+              f"adv hooktest validation {hook_text!r}")
+        check(hook_parts and hook_parts[7] == "false" and hook_parts[8] == "strict:yes",
+              f"adv hooktest valid {hook_text!r}")
+
+        # isolated codemode worker: tool bridge, hard timeout, memory limit.
+        rpc.send({"id": "advcodemode", "type": "prompt", "message": "/advcodemode"})
+        resp = None
+        settled = False
+        deadline = time.time() + 20
+        while time.time() < deadline and (resp is None or not settled):
+            try:
+                rec = rpc.next_record(1.0)
+            except TimeoutError:
+                continue
+            if rec.get("type") == "response" and rec.get("id") == "advcodemode":
+                resp = rec
+            elif rec.get("type") == "agent_settled":
+                settled = True
+        check(resp is not None and resp.get("success") is True and settled,
+              f"adv codemode response {resp!r} settled={settled}")
+        pipe = response_for(rpc, {"id": "advcodemode-msg", "type": "get_messages"})
+        texts = [content_text(m.get("content")) for m in pipe.get("data", {}).get("messages", [])]
+        code_text = next((t for t in texts if t.startswith("CODEMODE|")), "")
+        code_parts = code_text.split("|") if code_text else []
+        check(len(code_parts) == 7 and "CODEMODE_OK" in code_parts[1] and code_parts[2] == "false",
+              f"adv codemode tool call {code_text!r} all={texts!r}")
+        check(bool(code_parts) and code_parts[4] == "true" and "timed out" in code_parts[3],
+              f"adv codemode timeout {code_text!r}")
+        check(bool(code_parts) and code_parts[6] == "true" and bool(code_parts[5]),
+              f"adv codemode memory limit {code_text!r}")
 
         # sendUserMessage bridge: message runs and is recorded.
         rpc.send({"id": "adv9", "type": "prompt", "message": "/sendmsgcmd"})
@@ -12651,6 +12794,134 @@ export default function (pi) {
 
 
 
+def test_pi_ext_flags_shortcuts_active_labels(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-pi-sdk-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi", "extensions", "sdk-ext")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    log_path = os.path.join(temp, "sdk.jsonl").replace("\\", "\\\\")
+    source = r'''import fs from "node:fs";
+const LOG = "__LOG_PATH__";
+const log = (entry) => { try { fs.appendFileSync(LOG, JSON.stringify(entry) + "\n"); } catch (_) {} };
+export default function (pi) {
+  pi.registerFlag("advstr", { description: "adv str", type: "string", default: "def" });
+  pi.registerFlag("advbool", { description: "adv bool", type: "boolean", default: false });
+  pi.registerShortcut("ctrl+x", {
+    description: "adv shortcut",
+    handler: async (ctx) => {
+      log({ event: "shortcut", advstr: pi.getFlag("advstr"), sessionId: ctx.sessionManager.getSessionId() });
+    },
+  });
+  pi.registerTool({
+    name: "adv_echo", label: "Adv Echo", description: "echo", parameters: { type: "object" },
+    execute: async () => ({ content: [{ type: "text", text: "echo" }] }),
+  });
+  pi.on("session_start", (event) => {
+    log({ event: "session_start", reason: event.reason, advstr: pi.getFlag("advstr"), advbool: pi.getFlag("advbool") });
+    pi.appendUsage({ kind: "sdk-test", provider: "mock", model: "mock-model",
+      usage: { input: 7, output: 3, cacheRead: 1, cacheWrite: 2 }, note: "sdk note" });
+    pi.setActiveTools(["adv_echo"]);
+    log({ event: "active", active: pi.getActiveTools(), all: pi.getAllTools().length });
+  });
+}
+'''
+    source = source.replace("__LOG_PATH__", log_path)
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(source)
+
+    def read_log() -> list[dict[str, Any]]:
+        path = os.path.join(temp, "sdk.jsonl")
+        if not os.path.exists(path):
+            return []
+        out = []
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except Exception:
+                        pass
+        return out
+
+    def wait_log(predicate, timeout: float = 4.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for entry in read_log():
+                if predicate(entry):
+                    return entry
+            time.sleep(0.03)
+        return None
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False,
+                  extra_args=["--approve", "--advstr=fromcli", "--advbool"])
+    try:
+        sess = wait_log(lambda e: e.get("event") == "session_start")
+        check(sess is not None, f"sdk session_start log {read_log()!r}")
+        check(sess.get("advstr") == "fromcli" and sess.get("advbool") is True,
+              f"sdk flags applied {sess!r}")
+        active = wait_log(lambda e: e.get("event") == "active")
+        check(active is not None and active.get("active") == ["adv_echo"] and int(active.get("all", 0)) > 1,
+              f"sdk active tools {active!r}")
+        stats = response_for(rpc, {"id": "sdkstats", "type": "get_session_stats"})
+        tokens = stats.get("data", {}).get("tokens", {})
+        check(tokens.get("input", 0) >= 7 and tokens.get("output", 0) >= 3 and
+              tokens.get("cacheRead", 0) >= 1 and tokens.get("cacheWrite", 0) >= 2,
+              f"sdk appendUsage stats {stats!r}")
+
+        sc = response_for(rpc, {"id": "sdk1", "type": "get_shortcuts"})
+        shortcuts = sc.get("data", {}).get("shortcuts", [])
+        check(any(isinstance(item, dict) and str(item.get("shortcut", "")).lower() == "ctrl+x"
+                  for item in shortcuts), f"sdk shortcuts {sc!r}")
+        inv = response_for(rpc, {"id": "sdk2", "type": "invoke_shortcut", "shortcut": "ctrl+x"})
+        check(inv.get("success") is True, f"sdk invoke shortcut {inv!r}")
+        shot = wait_log(lambda e: e.get("event") == "shortcut")
+        check(shot is not None and shot.get("advstr") == "fromcli" and shot.get("sessionId"),
+              f"sdk shortcut handler log {read_log()!r}")
+
+        prompt_and_collect(rpc, "sdk3", "label test prompt")
+        tree = response_for(rpc, {"id": "sdk4", "type": "get_tree"})
+        nodes = []
+        def walk(items):
+            if not isinstance(items, list):
+                return
+            for node in items:
+                if isinstance(node, dict):
+                    nodes.append(node)
+                    walk(node.get("children", []))
+        walk(tree.get("data", {}).get("tree", []))
+        entry_id = None
+        for node in nodes:
+            entry = node.get("entry")
+            if isinstance(entry, dict) and entry.get("id"):
+                entry_id = entry.get("id")
+                break
+        check(bool(entry_id), f"sdk tree has entry {nodes!r}")
+        labeled = response_for(rpc, {"id": "sdk5", "type": "set_label",
+                                     "entryId": entry_id, "label": "sdk-label"})
+        check(labeled.get("success") is True, f"sdk set_label {labeled!r}")
+        tree2 = response_for(rpc, {"id": "sdk6", "type": "get_tree"})
+        nodes2 = []
+        def walk2(items):
+            if not isinstance(items, list):
+                return
+            for node in items:
+                if isinstance(node, dict):
+                    nodes2.append(node)
+                    walk2(node.get("children", []))
+        walk2(tree2.get("data", {}).get("tree", []))
+        matched = next((n for n in nodes2 if isinstance(n.get("entry"), dict) and
+                        n["entry"].get("id") == entry_id), None)
+        check(matched is not None and matched.get("label") == "sdk-label",
+              f"sdk tree label {matched!r} all={nodes2!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def test_p0_extension_semantics(binary: str, server: MockServer) -> None:
     temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-p03-")
     agent_dir = os.path.join(temp, "agent")
@@ -12710,6 +12981,41 @@ export default function (pi) {
     log({ event: "user_bash", command: event.command });
     if (String(event.command || "").includes("USERBASH_REPLACE")) {
       return { result: { output: "EXT_BASH_OUT", exitCode: 0, cancelled: false, truncated: false } };
+    }
+    if (String(event.command || "").includes("USERBASH_OPS")) {
+      return {
+        operations: {
+          exec: async (command, cwd, { onData, signal }) => {
+            log({ event: "user_bash_ops", command, cwd, hasOnData: typeof onData === "function", hasSignal: !!signal });
+            onData(Buffer.from("HELLO_"));
+            onData("OPS");
+            return { exitCode: 7 };
+          },
+        },
+      };
+    }
+    if (String(event.command || "").includes("USERBASH_SLOW")) {
+      return {
+        operations: {
+          exec: async (command, cwd, { onData, signal }) => {
+            onData("PARTIAL_");
+            await new Promise((resolve) => {
+              if (signal.aborted) return resolve();
+              signal.addEventListener("abort", resolve, { once: true });
+            });
+            return { exitCode: 0 };
+          },
+        },
+      };
+    }
+    if (String(event.command || "").includes("USERBASH_EXEC_THROW")) {
+      return { operations: { exec: async () => { throw new Error("EXEC_FAIL"); } } };
+    }
+    if (String(event.command || "").includes("USERBASH_THROW")) {
+      throw new Error("ROUTE_FAIL");
+    }
+    if (String(event.command || "").includes("USERBASH_INVALID")) {
+      return {};
     }
   });
   pi.on("resources_discover", (event) => {
@@ -12825,6 +13131,52 @@ export default function (pi) {
         r = response_for(rpc, {"id": "p03_bash", "type": "bash", "command": "USERBASH_REPLACE"})
         check(r.get("success") is True and r.get("data", {}).get("output") == "EXT_BASH_OUT",
               f"p03 user_bash replacement {r!r}")
+
+        rpc.send({"id": "p03_bash_ops", "type": "bash", "command": "USERBASH_OPS"})
+        rec, records = rpc.wait_response("p03_bash_ops")
+        data = rec.get("data", {})
+        deltas = [str(r.get("delta", "")) for r in records if r.get("type") == "bash_execution_update"]
+        check(rec.get("success") is True and data.get("output") == "HELLO_OPS" and
+              data.get("exitCode") == 7 and data.get("cancelled") is False and
+              data.get("truncated") is False,
+              f"p03 custom ops result {rec!r}")
+        check(deltas and "".join(deltas) == "HELLO_OPS",
+              f"p03 custom ops streaming {deltas!r}")
+        check(wait_log(lambda e: e.get("event") == "user_bash_ops" and
+                       e.get("hasOnData") is True and e.get("hasSignal") is True) is not None,
+              f"p03 custom ops context {read_log()!r}")
+
+        rpc.send({"id": "p03_bash_slow", "type": "bash", "command": "USERBASH_SLOW"})
+        partial_seen = False
+        slow_response = None
+        deadline = time.time() + 8
+        while time.time() < deadline and slow_response is None:
+            rec = rpc.next_record(2.0)
+            if rec.get("type") == "bash_execution_update" and "PARTIAL_" in str(rec.get("delta", "")):
+                partial_seen = True
+                rpc.send({"id": "p03_bash_abort", "type": "abort_bash"})
+            elif rec.get("type") == "response" and rec.get("id") == "p03_bash_slow":
+                slow_response = rec
+        check(partial_seen and slow_response is not None,
+              f"p03 custom ops cancel stream {slow_response!r}")
+        slow_data = slow_response.get("data", {}) if slow_response else {}
+        check(slow_response is not None and slow_response.get("success") is True and
+              slow_data.get("cancelled") is True and slow_data.get("output") == "PARTIAL_" and
+              "exitCode" not in slow_data,
+              f"p03 custom ops cancel response {slow_response!r}")
+
+        r = response_for(rpc, {"id": "p03_bash_throw", "type": "bash", "command": "echo USERBASH_THROW"})
+        check(r.get("success") is False and "ROUTE_FAIL" in r.get("error", ""),
+              f"p03 custom ops handler throw fail-closed {r!r}")
+        r = response_for(rpc, {"id": "p03_bash_exec_throw", "type": "bash", "command": "echo USERBASH_EXEC_THROW"})
+        check(r.get("success") is False and "EXEC_FAIL" in r.get("error", ""),
+              f"p03 custom ops exec throw fail-closed {r!r}")
+        r = response_for(rpc, {"id": "p03_bash_invalid", "type": "bash", "command": "USERBASH_INVALID"})
+        check(r.get("success") is False and "Invalid user_bash handler result" in r.get("error", ""),
+              f"p03 custom ops invalid result fail-closed {r!r}")
+        check(wait_log(lambda e: e.get("event") == "user_bash" and
+                       "USERBASH_EXEC_THROW" in e.get("command", "")) is not None,
+              f"p03 custom ops exec throw dispatched {read_log()!r}")
 
         rpc.send({"id": "p03_ui", "type": "prompt", "message": "/p03ui"})
         select_seen = False
@@ -14148,6 +14500,7 @@ def main() -> int:
         test_extension_commands_and_ui(binary, server)
         test_pi_ext_quickjs(binary, server)
         test_pi_ext_advanced(binary, server)
+        test_pi_ext_flags_shortcuts_active_labels(binary, server)
         test_p0_extension_semantics(binary, server)
         test_p0_summarization_retry(binary, server)
         test_p0_manual_compact_abort(binary, server)

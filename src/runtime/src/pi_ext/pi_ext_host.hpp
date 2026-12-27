@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -77,12 +78,30 @@ class PiExtHost {
   // handlers and returns the combined JSON result (null when no handler
   // produced a value). Thread-safe.
   pi::ai::Json runHook(const std::string& eventName, const pi::ai::Json& event) const;
+  // Strict user_bash dispatch: handler errors / invalid results propagate as
+  // exceptions (fail-closed) instead of falling back to local execution.
+  pi::ai::Json runUserBashHook(const pi::ai::Json& event) const;
+  // Runs operations.exec stored in the bootstrap by a user_bash handler.
+  pi::ai::Json executeUserBashOperations(
+      const std::string& handle, const std::string& command, const std::string& cwd,
+      pi::agent::CancelToken* cancel,
+      const std::function<void(const std::string&)>& onData) const;
   // M2-B remaining: routes a request for a virtual model registered via
   // pi.registerVirtualModel(). Returns the extension's route result.
   pi::ai::Json routeVirtualModel(const pi::ai::Json& request) const;
   std::vector<pi::ai::Json> registeredProviders() const;
   std::vector<pi::ai::Json> registeredVirtualModels() const;
   std::vector<pi::ai::Json> registeredMcpServers() const;
+  std::vector<pi::ai::Json> registeredFlags() const;
+  std::vector<pi::ai::Json> registeredShortcuts() const;
+  // Applies raw CLI extension flag values (name -> optional string value) to
+  // the effective flag values after extensions have registered their flags.
+  // Returns user-facing diagnostics for unknown flags / missing string values.
+  std::vector<std::string> applyFlagValues(
+      const std::map<std::string, std::optional<std::string>>& provided);
+  std::optional<std::vector<std::string>> takePendingActiveTools();
+  pi::ai::Json invokeShortcut(const std::string& shortcut,
+                              const pi::ai::Json& context = pi::ai::Json()) const;
 
   // Dispatches an upstream-style extension event (`session_start`, `tool_call`,
   // agent events, ...). Runs asynchronously on the JS loop thread.

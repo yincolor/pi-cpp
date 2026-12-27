@@ -9,8 +9,8 @@
 > 分类、摘要禁用 prompt cache、branchSummary 语义澄清）、原版 packages 复用，以及真实 npm
 > registry/GitHub git packages 安装/加载/更新/移除验收（同时补齐扩展 `agent_settled` 事件）。
 > 剩余差距集中在 **其他 provider 真实账号验收（用户仅有 DeepSeek key，已实机通过；其余按用户
-> 要求仅逻辑复刻不实测）、扩展 SDK 余项（`pi-durable`/扩展 storage 等）、跨平台实机，以及
-> 后续 deb/rpm 打包（用户计划上传 GitHub 后用 Debian 12 CI 容器构建分发）**。
+> 要求仅逻辑复刻不实测）、扩展 SDK 高级边缘（`pi-durable` sqlite/复杂调度、复杂 package 依赖解析）、跨平台实机；
+> deb/rpm 打包已接入 Debian 12 CI。**
 
 ## 一、AI Provider / 协议 / 认证
 
@@ -41,7 +41,7 @@
 | --- | --- | --- |
 | read/write/edit/bash/grep/find/ls | ✅ 已对齐（含截断/取消/hook） | — |
 | PowerShell 工具 | 🚫 按用户决定不做（Windows 走 WSL/Git Bash） | 保持不做 |
-| codemode JS | 🚫 核心不做，`codemode` exposure 由 tool_search 替代 | 保持不做 |
+| codemode JS | 🟡 核心不内建独立工具；扩展 shim `createCodemodeExtension` 已可实际执行 JS、注入工具/模型/搜索 API，并在独立 worker/QuickJS 运行时中带内存上限与硬超时执行 | 保持核心不内建，扩展继续补边缘 |
 | MCP 默认 exposure | 当前 direct，上游默认 codemode | 评估是否改为默认 codemode |
 
 ## 四、扩展运行时（QuickJS / Node）
@@ -49,9 +49,9 @@
 | 域 | 差距 | 补足计划 |
 | --- | --- | --- |
 | 扩展加载（pi.extensions / 目录 / 显式路径 / 排除） | ✅ 已对齐；真实 npm 包（pi-squeeze/billion-context-pi/pi-caveman）隔离加载与命令注册通过 | 持续用真实包回归 |
-| SDK parity | pi-agent-core 值导出基本 parity；pi-coding-agent 扩展必需面已覆盖；`DefaultPackageManager` 已从抛不支持改为最小可运行语义（settings/安装路径/资源发现/install/update）；`agent_settled` 已转发到扩展事件；真实 npm packages（pi-squeeze/billion-context-pi/pi-caveman）隔离加载零 stderr 且命令注册正常；`pi-durable`/codemode 等明确抛不支持 | `pi-durable` 持久化、extension storage/packages API 按真实包需求评估；其余按需 |
-| 事件/UI/命令/tool/wrapper | ✅ 已对齐（message_end/turn_end/user_bash/provider_stream_event 等） | `user_bash` custom operations 明确报错（保留）；tree label/rename |
-| 第三类 Node 内建（sqlite/http2/cluster/wasi/WebAssembly/tls.connect/完整 worker/vm 隔离） | 交系统 Node 兜底 | 保持兜底；Windows Node 后端仍不做 |
+| SDK parity | pi-agent-core 值导出基本 parity；pi-coding-agent 扩展必需面已覆盖；`DefaultPackageManager` 支持 settings/安装路径/资源发现/install/update/onMissing/update 检查；`agent_settled` 已转发；真实 npm packages 隔离加载正常；缺失 SDK helpers、`appendUsage`、`createMcpExtension` 资源工具与管理器、codemode 扩展执行、`pi-durable` 文件/SQLite 持久化（Harness/transcript/signal、`storage/sqlite`、`storage/memory`、`storage/jsonl`、`node:sqlite` shim）、packages API 已补齐；工具元数据透传与 `tools.execute` 完整校验/hooks 已补齐 | `pi-durable` 上游完整 Storage/IndexedDB/store 边缘、复杂 package 依赖解析、Node 后端嵌套扩展工具限制；其余按需 |
+| 事件/UI/命令/tool/wrapper | ✅ 已对齐（message_end/turn_end/user_bash custom operations/provider_stream_event 等） | 继续按真实包回归 |
+| 第三类 Node 内建（http2/cluster/wasi/WebAssembly/tls.connect/完整 worker/vm 隔离） | 交系统 Node 兜底 | 保持兜底；`node:sqlite` 已提供 DatabaseSync/StatementSync shim；Windows Node 后端仍不做 |
 | ts-strip | 自研，支持主流 TS；不支持 enum/runtime namespace/decorator/JSX | 按需补 enum 等高频语法 |
 
 ## 五、MCP
@@ -88,12 +88,12 @@
    修采样窗口（真实 HOME 下 0.2s grace 未收齐 agent events）。
 2. **真实验收（按可用账号）**：DeepSeek key 已通过 `real_provider_e2e.py`；其他 provider 暂按用户
    条件只复刻逻辑不实测，待有 key/账号后补真实 OAuth/MCP/`update models`。
-3. **扩展 SDK 余项**：按真实包需求评估 `pi-durable` 持久化/extension storage/packages API。
+3. **扩展 SDK 余项**：核心扩展项已补齐（packages API、MCP 资源/管理器、pi-durable 文件/SQLite/memory/jsonl 持久化与完整 Storage/IndexedDB/store 适配、任务调度 phases/signal/waiting/abort/重试、`node:sqlite` shim、codemode 独立 worker 执行、工具元数据/`tools.execute` 管线）；仍余复杂 package 依赖解析与 Node 后端嵌套扩展工具限制。
 4. **跨平台/分发**：GitHub Actions Linux/Windows/Debian 12 已通过（macOS CI 已移除），
    Windows 实机与 tag Release 流程待最终确认；Windows/macOS 安装包不在当前范围。
 
 ## 九、明确不做（不变）
 
-themes、ACP、PowerShell、codemode JS、MCPApps UI/codemode exposure、pi-rust native 扩展协议、
+themes、ACP、PowerShell、核心独立 codemode JS 工具、MCPApps UI/codemode exposure、pi-rust native 扩展协议、
 TUI 真 overlay/坐标焦点/完整主题组件库/富编辑器、TUI Markdown 表格/链接/斜体与选择器搜索、
 自研 pi-package 资源包格式与自研远程市场（改为复用原版）。

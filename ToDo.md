@@ -3,7 +3,24 @@
 > Goal 见 `Goal.md`（保持不变）；完成历史见 `Done.md`（追加-only）。
 > 基线：构建无告警；`ctest --test-dir build --output-on-failure` 12/12（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc）；`compare_rpc.py` 0 diff。
 
-## 最新状态（2026-12-27 CI 双端收敛：Linux/Windows/Debian 12 全绿）
+## 最新状态（2026-12-27 扩展 SDK：flags / shortcuts / activeTools / tree label）
+
+- 扩展 CLI flags：`CliOptions` 收集未知参数 `--name=value`/`--name value`/`--name`，
+  扩展加载后由 `PiExtHost::applyFlagValues` 按 registeredFlags 校验并覆盖 `Core::flagValues`；
+  reload 保留覆盖值，未知/缺值输出诊断。
+- 扩展 shortcuts：bootstrap 增加 `__pi_call_shortcut`，`PiExtHost::invokeShortcut` 安全调用
+  handler；RPC 增加 `get_shortcuts`/`invoke_shortcut`；TUI 启动/刷新拉取快捷键并在输入分发前
+  匹配 `ctrl+<letter>` 等按键。
+- Active tools：`RpcServer` 保存完整工具目录 `toolCatalog_`；`applyActiveToolNames` 实际同步
+  `agent_` 工具集合并刷新快照；snapshot 增加 `activeToolNames`/`allTools`，修复 `tools.listActive`、
+  `tools.listAll`、`tools.setActive`，保留扩展加载阶段 pending 语义。
+- Tree label：`ctx.setLabel`/`pi.setLabel` 接入 `session.setLabel` bridge，RPC 增加 `set_label`，
+  写入 `SessionStore::appendLabel` 并刷新快照；TUI tree 选择器支持 `r` 编辑 label。
+- 测试：新增 `test_pi_ext_flags_shortcuts_active_labels`（rpc_test.py）覆盖 CLI 覆盖、shortcut
+  注册/调用、active tools、label 持久化；`ctest --test-dir build --output-on-failure` 12/12 通过
+  （rpc 119.22s）。
+
+## 历史状态（2026-12-27 CI 双端收敛：Linux/Windows/Debian 12 全绿）
 
 - 远端 CI `5164434` 结果：Linux (GCC, full ctest) success；package-debian12（全量 ctest +
   deb/rpm 打包 + DEB 安装冒烟 + RPM 元数据检查）success；Windows (MSVC, portable ctest) success；
@@ -266,7 +283,8 @@
   - 扩展事件：`message_end` 同步替换（Agent hook + JS 同角色校验，状态/事件/session 同步）；
     `turn_end` boundary（entries 草稿 `custom`/`custom_message`/`context_edit`/`compaction`、
     context preview、`continue` 继续 agent run）；`provider_stream_event`；`user_bash` `{result}`
-    替换（custom `operations` 明确报错）；`ui_prompt_start/end`（select/confirm/input/editor）；
+    替换与 custom `operations` 执行（流式 `onData`、取消、fail-closed）；`ui_prompt_start/end`
+    （select/confirm/input/editor）；
     `resources_discover` 启动/重载同步消费 skillPaths/promptPaths 并重新加载资源。
   - Compaction：`session_before_compact` 自定义 `firstKeptEntryId`/`tokensBefore` 生效；
     `session_compact_failed`（cancel/abort/error/fromExtension）；手动 compact 移入后台线程并支持
@@ -282,6 +300,25 @@
   70/70 event_errors=0、`audit_pi_ext_exports.py` 1161 文件 0 missing。
 - 下一步：继续路线剩余项（真实 key 实机验收、P0-5 provider compat 矩阵、P0-7 MCP 收尾、TUI 可交付增强、
   分发/跨平台；真实环境允许时执行 `real_provider_e2e.py` 与 live 目录刷新）。
+- 后续补充（扩展 SDK 余项）：已补齐 `pi-coding-agent` 缺失 SDK helpers 导出与 `appendUsage`
+  （session migrations/context/source-info/auth/trust/local bash、SessionStore.appendUsage + 宿主桥/
+  local AgentSession），测试覆盖 `pi_ext_host` shim 与 RPC appendUsage 统计。
+- 扩展 SDK 余项第二批已完成：extension storage/packages API（SettingsManager 包设置与 trust gating、
+  DefaultPackageManager resolve/onMissing/update 检查）、`pi-durable` 文件持久化与
+  configure/Harness/storage/registry/transcript/signal 原语、`createMcpExtension` resources 3 工具与
+  `/mcp` 状态/重连/启停/exposure/配置回写管理器、codemode 扩展 JS 执行（注入工具/模型/搜索 API 与
+  嵌套调用）；`tests/test_pi_ext_host.cpp` 新增 14 项断言覆盖。
+- 扩展 SDK/宿主层后续批次已完成（2026-12-28）：
+  - SQLite 3.50.4 amalgamation 静态库（`cmake/sqlite.cmake` + `pi_sqlite3`）、宿主 `SqliteBridge` 与
+    `node:sqlite` shim；`pi-durable` `storage/sqlite`（schema v3 迁移）、`storage/memory`、`storage/jsonl`
+    与 `.node` 入口及别名均已落地；
+  - 工具元数据透传（`promptSnippet`/`promptGuidelines`/`outputSchema`/`namespace`/`exposure`/
+    `defaultActive`/`reachesTools`）与 `tools.execute` 完整校验 + before/after hooks；
+  - `createCodemodeExtension` 改为独立 worker 线程/QuickJS 运行时执行（硬超时、内存上限、宿主工具桥）。
+  - pi-durable 存储/调度后续已完成：内部完整 Storage 核心、IndexedDB/Store 适配、
+    memory/jsonl/sqlite 统一绑定、defineTask/defineSignal/SubmissionSettled、Harness 复杂任务调度
+    （phases/checkpoint、waiting/join policy、sleeping/signal、abort、重试/重启、任务图）。
+  - 仍余：复杂 package 依赖解析、Node 后端嵌套 `ctx.executeTool` 限制。
 
 ## 历史状态（2026-12-26 P0-1/P0-2 批次）
 
@@ -376,7 +413,7 @@
   compaction、`session_compact` 事件；测试 `test_pi_ext_net_worker` + `test_pi_ext_m2b_remaining`；
   剩余：npm 抽样兼容缺口（crypto createSign、CJS 命名导出、createRequire、TS parameter
   properties/runtime namespace）已在 P1 定向修复；QuickJS 兼容层已按用户决策冻结扩张，
-  剩余未支持模块（dgram/http2/sqlite/repl/wasi/cluster/WebAssembly）等由系统 Node 兜底；
+  剩余未支持模块（dgram/http2/repl/wasi/cluster/WebAssembly）等由系统 Node 兜底（`node:sqlite` 已补 shim）；
   Node 后端 Windows、HTTP chunked/keep-alive、tls.connect、worker 完整语义未做；补充：P1 后
   定向复测 rpiv-ask-user-question/ponytail/context-mode 已 loaded，pi-web-access/pi-claude-bridge
   仍需系统 Node 兜底；
@@ -489,8 +526,8 @@
   get_ui_settings）与安全只读斜杠命令（自动取消交互 UI）；网络恢复后已验证 pi-lens、pi-web-access、
   pi-subagents、pi-intercom、@plannotator/pi-extension、pi-mcp-extension、@gotgenes/pi-permission-system、
   @tintinweb/pi-subagents、pi-schedule-prompt、pi-optchat、pi-context-view 均 runtime_ok=true。
-- QuickJS 未支持的模块（dgram/http2/sqlite/repl/wasi/WebAssembly 等）按约定交由系统 Node 兜底，
-  不再主动扩张；Node 后端 Windows、真实 provider 账号、跨平台实机/CI 仍缺。
+- QuickJS 未支持的模块（dgram/http2/repl/wasi/WebAssembly 等）按约定交由系统 Node 兜底，
+  不再主动扩张（`node:sqlite` 已补宿主桥接 shim）；Node 后端 Windows、真实 provider 账号、跨平台实机/CI 仍缺。
 
 ### pi-agent / pi-coding-agent SDK 差距审计（2026-12-26）
 
@@ -530,8 +567,8 @@
   `stripFrontmatter`/`formatReadLineRange`/`formatSize`/`withFileMutationQueue`、8 个 `is*ToolResult`/
   `isToolCallEventType`、`resizeImage`/`convertToPng`/`formatDimensionNote`、`Theme`（简化）/
   `createEventBus`/`ProjectTrustStore`（持久化）。仍为近似：`AgentSession` session resume/extension
-  bindings 细节、内建工具固定主会话 cwd、`DefaultPackageManager.resolve` 明确抛不支持、完整
-  `createMcpExtension` 资源/管理器、codemode 实际执行。
+  bindings 细节、内建工具固定主会话 cwd；此前缺失的 `DefaultPackageManager.resolve`、
+  完整 `createMcpExtension` 资源/管理器与 codemode 实际执行已补齐（codemode 现为独立 worker 执行）。
 - B2 空实现/占位（2026-12-26 P0 后）：**已补** `createMcpExtension`（最小配置注册/`mcp` 命令）、
   `createToolSearchExtension`（真实搜索并激活 deferred/codemode 工具）、`createCodemodeExtension`
   （注册并明确抛不支持）、`loadSkills`/`loadSkillsFromDir`/`formatSkillsForPrompt`/`parseSkillBlock`、

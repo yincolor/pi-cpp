@@ -976,6 +976,18 @@ SessionEntry SessionStore::appendCustom(const std::string& customType, const Jso
   return appendEntry("custom", fields);
 }
 
+SessionEntry SessionStore::appendUsage(const std::string& kind, const std::string& provider,
+                                       const std::string& model, const Json& usage,
+                                       const std::string& note) {
+  Json fields = Json::object();
+  fields.set("kind", kind.empty() ? "extension" : kind);
+  fields.set("provider", provider);
+  fields.set("model", model);
+  fields.set("usage", usage.isObject() ? usage : Json::object());
+  if (!note.empty()) fields.set("note", note);
+  return appendEntry("usage", fields);
+}
+
 SessionEntry SessionStore::appendCustomMessage(const std::string& customType, const Json& content,
                                                bool display, const Json* details) {
   Json fields = Json::object();

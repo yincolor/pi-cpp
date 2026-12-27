@@ -14,10 +14,30 @@ namespace pi::tools {
 using pi::agent::CancelToken;
 namespace fs = std::filesystem;
 
+BashCommandResult finalizeBashCommandResult(const std::string& output,
+                                            std::optional<int> exitCode,
+                                            bool cancelled) {
+  BashCommandResult result;
+  result.cancelled = cancelled;
+  result.exitCode = cancelled ? std::nullopt : exitCode;
+  TruncationResult truncation = truncateTail(output);
+  result.output = truncation.content;
+  result.truncated = truncation.truncated;
+  if (truncation.truncated) {
+    try {
+      const std::string fullPath = detail::tempFilePath("pi-bash", ".log");
+      detail::writeFileBytes(fullPath, output);
+      result.fullOutputPath = fullPath;
+    } catch (const std::exception& error) {
+      result.fullOutputError = error.what();
+    }
+  }
+  return result;
+}
+
 BashCommandResult executeBashCommand(const std::string& command, const BashOptions& options,
                                      CancelToken& cancel,
                                      const std::function<void(const std::string&)>& onChunk) {
-  BashCommandResult result;
   BashResolution resolved = resolveBash(options);
   if (!resolved.found) throw std::runtime_error(resolved.error);
 
@@ -133,21 +153,7 @@ BashCommandResult executeBashCommand(const std::string& command, const BashOptio
     }
   }
 
-  result.cancelled = cancelled;
-  result.exitCode = cancelled ? std::nullopt : std::optional<int>(exitStatus);
-  TruncationResult truncation = truncateTail(output);
-  result.output = truncation.content;
-  result.truncated = truncation.truncated;
-  if (truncation.truncated) {
-    try {
-      const std::string fullPath = detail::tempFilePath("pi-bash", ".log");
-      detail::writeFileBytes(fullPath, output);
-      result.fullOutputPath = fullPath;
-    } catch (const std::exception& error) {
-      result.fullOutputError = error.what();
-    }
-  }
-  return result;
+  return finalizeBashCommandResult(output, std::optional<int>(exitStatus), cancelled);
 }
 
 }  // namespace pi::tools

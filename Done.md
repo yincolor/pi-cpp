@@ -2727,4 +2727,150 @@
   - GitHub Actions 远端运行结果见仓库 Actions（修复 run `cccff44` 与后续打包 run）。
 - **遗留风险**：
   - RPM 在 Debian 12 容器生成，其他 RPM 发行版的 glibc/依赖兼容性需实机确认；
+
+## 2026-12-27 — 扩展 SDK：CLI flags、shortcuts TUI、activeTools、tree label
+
+- **完成项**：
+  - `src/runtime/src/config.hpp/.cpp`：`CliOptions.extensionFlags` 记录未知扩展参数，支持
+    `--name=value`、`--name value`、裸 `--name`，不再把 flag 值误当 prompt；
+    `PiExtHost::applyFlagValues` 在扩展加载后按注册表校验/覆盖默认值，reload 保留。
+  - `src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp`：`ctx.setLabel`/`pi.setLabel` 接入
+    `session.setLabel`；新增 `__pi_call_shortcut` 调用注册的 shortcut handler。
+  - `src/runtime/src/rpc.cpp`：`toolCatalog_` + `applyActiveToolNames` 真实同步 Agent 工具；
+    snapshot 增加 `activeToolNames`/`allTools`；`tools.listActive`/`listAll`/`setActive` 生效；
+    新增 `session.setLabel`、`get_shortcuts`、`invoke_shortcut`、`set_label` 桥接/RPC。
+  - `src/runtime/src/tui.cpp`：拉取并匹配扩展快捷键；tree 选择器 `r` 进入 label 编辑、Enter
+    提交、Esc 取消，成功后刷新 tree。
+  - 测试新增 `test_pi_ext_flags_shortcuts_active_labels`（rpc_test.py）。
+- **验证**：
+  - `cmake --build build -j2` 成功；`ctest --test-dir build --output-on-failure` 12/12 通过
+    （rpc 119.22s，总 123.71s）。
+- **遗留风险**：
+  - 扩展快捷键目前 TUI 只处理 `ctrl+<letter>` 与 Enter/Tab/Escape/Backspace 等可映射按键；
+    `user_bash` custom operations、extension storage/packages API 仍待后续。
   - 真实厂商 E2E 需要用户在仓库 Secrets 中配置对应 API key 后才能手动运行，未配置厂商自动 skip。
+
+## 2026-12-27 — 扩展 SDK：user_bash custom operations
+
+- **完成项**：
+  - `src/tools/include/pi/tools/tools.hpp` / `src/tools/src/bash_command.cpp`：抽出
+    `finalizeBashCommandResult`，复用 tail truncation 与 full-output 临时文件逻辑。
+  - `src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp`：bootstrap `user_bash` 结果校验对齐上游
+    `{operations}|{result}` 互斥与字段校验；`operations` 存入 JS Map 并返回句柄；新增
+    `__pi_run_user_bash_operations` 执行 `operations.exec`，支持 `onData` 流式转发、25ms
+    轮询取消并通过 `AbortSignal` 通知扩展；局部 ExtensionRunner 同步校验。
+  - `src/runtime/src/pi_ext/pi_ext_host.cpp/.hpp`：新增严格 `runUserBashHook`（不吞异常，fail-closed）与
+    `executeUserBashOperations`（execId 状态、`bash.onData`/`bash.isCancelled` 内部宿主操作）。
+  - `src/runtime/src/pi_ext/node_backend.cpp/.hpp`：新增 `callGlobalStrict`/`dispatchHookStrict`，
+    Node 后端同样传播扩展错误与无效结果。
+  - `src/runtime/src/rpc.cpp`：`handleBash` 支持 `operationsHandle` 执行、流式 update、取消、
+    CR 清理、最终 truncation/full-output 落盘，保留 `{result}` 替换与旧版不支持报错；
+    扩展 handler/exec 异常或无效结果返回 RPC error，不回落本机 bash。
+  - `tests/rpc_test.py`：扩展 p03 用例覆盖 custom operations 流式输出/exitCode、abort 取消、
+    handler 抛错 fail-closed、exec 抛错 fail-closed、无效结果 fail-closed。
+  - 文档同步：`GAPS.md`、`docs/gap-analysis.md`、`docs/pi-extensions.md`、`ToDo.md`。
+- **验证**：
+  - `cmake --build build -j2` 成功。
+  - 定向 `test_p0_extension_semantics` 通过。
+- **遗留风险**：
+  - `operations.exec` 的 `timeout`/`env` 选项尚未透传（当前传 `onData` 与 `signal`）；
+    大输出截断复用 `finalizeBashCommandResult`；extension storage/packages API 仍待后续。
+
+## 2026-12-27 — 扩展 SDK：缺失 helpers 与 appendUsage
+
+- **完成项**：
+  - `src/session/include/pi/session/session.hpp` / `src/session/src/session.cpp`：新增
+    `SessionStore::appendUsage(kind, provider, model, usage, note)`，写入顶层 `usage` entry。
+  - `src/runtime/src/rpc.cpp` / `pi_ext_host.cpp`：新增 `session.appendUsage` 宿主桥并加入扩展
+    host 转发列表；`get_session_stats` 现有逻辑自动统计该 entry。
+  - `src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp`：补充导出
+    `CURRENT_SESSION_VERSION`、`VIRTUAL_MODEL_STATE_ENTRY`、`migrateSessionEntries`、
+    `getLatestCompactionEntry`、`buildContextEntries`、`createSyntheticSourceInfo`、
+    `readStoredCredential`、`hasTrustRequiringProjectResources`、`createLocalBashOperations`；
+    direct ExtensionAPI/local AgentSession 增加 `appendUsage`，SessionManager 增加 appendUsage。
+  - 测试：`tests/test_pi_ext_host.cpp` 扩展 shim 行为覆盖上述 helpers；
+    `tests/rpc_test.py::test_pi_ext_flags_shortcuts_active_labels` 覆盖 `pi.appendUsage` 持久化统计。
+  - 文档同步：`GAPS.md`、`docs/gap-analysis.md`、`docs/pi-extensions.md`、`ToDo.md`。
+- **验证**：
+  - `cmake --build build -j2` 成功；`ctest --test-dir build -R '^pi_ext$' --output-on-failure` 通过。
+  - 定向 `test_pi_ext_flags_shortcuts_active_labels` 通过。
+  - `ctest --test-dir build --output-on-failure`：**12/12 通过**（rpc 119.16s，总 123.66s）；
+    `git diff --check` 通过。
+- **遗留风险**：
+  - `createLocalBashOperations` 为简化实现（不包含上游 killProcessTree/shell 配置缓存细节）；
+    extension storage/packages API、完整 `createMcpExtension` 管理器与 codemode 仍待后续。
+
+## 2026-12-27 — 扩展 SDK 余项：packages/storage、MCP 资源管理器、pi-durable、codemode
+
+- **extension storage/packages API**：`SettingsManager` 增加 packages 读写与项目 trust gating；
+  `DefaultPackageManager` 支持 `resolve(onMissing)`、本地/已安装包解析、缺失包 skip/error 回调、
+  `checkForAvailableUpdates` 更新检查；settings 中 packages 配置保持持久化。
+- **pi-durable 真实持久化**：新增 `createFileStorage`/`durableStorageAdapter`，实现
+  `configure`/`Harness`/`createRegistry`/`registryReader`/`ConversationTranscript` 分页/
+  `deliverSignal`/`readSignal` 等文件持久化与任务原语，替代加载级抛错占位；
+  `storage/sqlite` 子路径仍为占位。
+- **MCP 资源工具/完整管理器**：bootstrap `createMcpExtension` 接入 `list_mcp_resources`/
+  `list_mcp_resource_templates`/`read_mcp_resource` 三个资源工具；实现 `/mcp` 查看状态、
+  reconnect、enable/disable、exposure 切换与配置回写，并补齐宿主 `mcp.manager`/
+  `mcp.reconnect`/`mcp.resources.list`/`mcp.resources.read`/`mcp.update` 桥接。
+- **codemode 扩展执行**：`createCodemodeExtension` 不再抛不支持，改为在扩展 JS 域执行脚本，
+  注入 `tools`/`text`/`image`/`exit`/`console`/`store`/`load`/`api`/`searchTools`/
+  `describeTool`/`describeNamespace`/`models`；嵌套工具调用经 `ctx.executeTool` 并透传宿主桥。
+- **测试/验证**：`tests/test_pi_ext_host.cpp` 新增 durable/packages/MCP/codemode 夹具与 14 项断言；
+  `cmake --build build -j2` 成功、`./build/pi-cpp-test-pi-ext` 通过、`ctest` 12/12 全通过。
+
+## 2026-12-28 — 扩展 SDK/宿主层补齐：SQLite、工具元数据/pipeline、codemode 隔离 worker
+
+- **SQLite 存储**：新增 `cmake/sqlite.cmake` 拉取固定版本 SQLite 3.50.4 amalgamation（SHA256 锁定），
+  构建内部静态库 `pi_sqlite3`（`SQLITE_THREADSAFE=1`、`SQLITE_OMIT_LOAD_EXTENSION=1`、
+  `SQLITE_DQS=0`、`SQLITE_DEFAULT_FOREIGN_KEYS=1`），新增 `resources/sqlite3-NOTICE.txt`。
+  新增 `src/runtime/src/pi_ext/pi_ext_sqlite.{hpp,cpp}`：`SqliteBridge` 提供
+  `sqlite.open/close/exec/run/query`（参数绑定、BLOB、事务、changes/lastInsertRowid、句柄校验、
+  mutex 串行化）；宿主 `Core` 持有一个桥实例并处理所有 `sqlite.*` host op。
+- **pi-durable / node:sqlite**：bootstrap 实现 `node:sqlite`（`DatabaseSync`/`StatementSync`，
+  `run/get/all/iterate/exec/close`）并经宿主 SQLite 静态库桥接；`@earendil-works/pi-durable/storage/sqlite`
+  实现 schema v3 迁移（durable_schema/metadata/ids/conversations/entries/kv/tasks/submissions/
+  record_ids/documents/document_revisions）、`SqliteStorage`（KV/metadata/document/revision/close 与
+  durableStorageAdapter load/save）；`storage/sqlite/node` 提供 `openNodeSqliteStorage`；另补
+  `storage/memory`、`storage/jsonl`、`storage/jsonl/node` 及 `@mariozechner/*` 别名。
+  Node 后端 resolve hook 对 `node:sqlite`/`sqlite` 强制走虚拟 shim，保证两种运行时语义一致。
+- **工具元数据与 executeTool 管线**：`Tool` 基类/`ToolRecord`/`ExtTool`/bootstrap direct+local API
+  透传 `promptSnippet`/`promptGuidelines`/`outputSchema`/`namespace`/`exposure`/`defaultActive`/
+  `reachesTools`，RPC `buildPiExtSnapshot` 输出到 allTools/tools；`tools.execute` 改为先执行
+  JSON schema 参数校验（含 required/type/anyOf 等），依次调用 `beforeToolCall`（block/args 覆盖）与
+  `afterToolCall`（content/details/isError/terminate 覆盖），保留旧有错误结果结构；嵌套扩展工具
+  仍在 Node 后端返回明确错误以防同步桥死锁。
+- **codemode 隔离执行**：新增 `src/runtime/src/pi_ext/pi_ext_codemode_worker.{hpp,cpp}`（嵌入
+  `__pi_run_codemode_job`），`createCodemodeExtension` 在宿主环境委托 `piHost.call` 的
+  `codemode.start/poll/dispose`；`PiExtHost` 为每次执行创建独立 `JsLoop`/`JsRuntime` worker 线程，
+  设置 `JsRuntime::setMemoryLimit`（`memoryLimitMb`，默认 256，16..2048）与硬超时
+  （`timeoutMs`，默认 30000，100..600000，轮询超时 `requestInterrupt`）；worker 通过
+  `codemode.tool` 桥调用主扩展环 `tools.execute`，保留 `tools/text/image/exit/console/store/load/api/
+  searchTools/describeTool/describeNamespace/models` 注入；非宿主环境保留原扩展 JS 域 fallback。
+- **测试/验证**：`tests/test_pi_ext_host.cpp` 增加 SQLite、memory/jsonl、prefix 校验、损坏检测等
+  断言（p0_extra 30 项）；`tests/rpc_test.py::test_pi_ext_advanced` 增加工具元数据字段、
+  `tools.execute` 校验/阻断/参数改写/after 覆盖断言，以及 codemode worker 工具桥、硬超时、
+  内存限制断言；`ctest --test-dir build --output-on-failure` 12/12 通过（rpc ~118.9s）。
+- **遗留限制**：`pi-durable` 上游完整 Storage/IndexedDB/store/复杂调度仍为简化实现；
+  Node 后端嵌套扩展工具 `ctx.executeTool` 仍返回明确错误；MCPApps UI/MCP codemode exposure 保持明确不做。
+
+## 2026-12-28 — pi-durable 完整 Storage/IndexedDB/store 与复杂任务调度
+
+- **完整 Storage 核心**：新增内部虚拟模块 `@earendil-works/pi-durable/internal/core`，统一实现
+  `Storage` 记录接口：`mintId`/`commit`（原子 batch、refused 校验）、conversations/entries
+  （fork cutoff/head marker）、tasks/submissions、documents（create/copy/change/retire、
+  base+delta revision、materialize、at/current 查询、scan 与 cursor 分页）、`publishing`/`close`；
+  memory/jsonl/sqlite 均绑定该核心，并新增通用 KV `read/write` 回退适配。
+- **IndexedDB / Store 适配**：新增 `@earendil-works/pi-durable/storage/indexeddb`
+  （`IndexedDbStorage.open/delete`、version 1 对象仓库与索引定义、真实 indexedDB 与内存 fallback）
+  及 `@earendil-works/pi-durable/storage/store`（`StoreStorage.open(store, owner)`、owner 命名空间
+  key、store get/put/read/write/set 适配与 fallback），并注册 `@mariozechner/*` 别名。
+- **任务调度与信号**：`defineTask` 校验并返回 definition 包装；`createRegistry` 支持
+  install/uninstall/register/snapshot/subscribe；新增 `defineSignal`/`SubmissionSettled` 与
+  规范化 `deliverSignal`/`readSignal`；`Harness` 支持 `createTask/startTask/submitTask/runTask`、
+  phases/checkpoint 驱动、memo/readSignal、sleepUntil/sleeping、waiting + join policy
+  （allSettled/any/failFast）、abort/abortTask、重试/重启、任务图观察、waitForTask/waitForIdle、
+  resume/root/conversation/createConversation 与 close 清理。
+- **测试**：`tests/test_pi_ext_host.cpp` `p0_extra` 扩至 40 项，覆盖 IndexedDB/Store 持久化、
+  完整 Storage commit/entry/document/refused、quick task、信号唤醒、abort、waiting 依赖及
+  任务图/registry/defineSignal/SubmissionSettled；`./build/pi-cpp-test-pi-ext` 通过。

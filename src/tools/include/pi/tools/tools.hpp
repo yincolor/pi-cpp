@@ -92,6 +92,12 @@ BashCommandResult executeBashCommand(const std::string& command, const BashOptio
                                      pi::agent::CancelToken& cancel,
                                      const std::function<void(const std::string&)>& onChunk = {});
 
+// Finalizes already-captured output (e.g. from extension-provided bash
+// operations) using the same truncation / full-output file behavior.
+BashCommandResult finalizeBashCommandResult(const std::string& output,
+                                            std::optional<int> exitCode,
+                                            bool cancelled);
+
 // ---------------------------------------------------------------------------
 // Built-in tools
 // ---------------------------------------------------------------------------

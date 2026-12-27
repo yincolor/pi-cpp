@@ -278,7 +278,15 @@ import { promises as fsp } from "node:fs";
 import { contentText, getDeclaredTools, renderSystemMessageUpdate, createAssistantMessageEventStream, validateToolArguments, validateToolCall } from "@earendil-works/pi-ai";
 import { Agent, AgentHarness, InMemorySessionRepo, runToolCall, wrapToolDefinition, streamProxy } from "@earendil-works/pi-agent-core";
 import { Theme, buildSessionProjection, convertToLlm, estimateTokens, shouldCompact, formatDimensionNote, parseSessionEntries, resizeImage, convertToPng, AgentSession, createAgentSession, SessionManager, ModelRuntime, DefaultResourceLoader, SettingsManager, createReadTool, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, prepareCompaction, compact, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, generateSummary, generateSummaryWithUsage, generateBranchSummary, prepareBranchEntries, collectEntriesForBranchSummary, serializeConversation, ProjectTrustStore, createToolSearchExtension, createCodemodeExtension, createMcpExtension, loadMcpConfig, DefaultPackageManager, getAgentDir, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, wrapRegisteredTool, wrapRegisteredTools, ModelRegistry, resolveCliModel, resolveModelScopeWithDiagnostics, AgentSessionRuntime, createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeTypeFromFile, detectSupportedImageMimeType } from "@earendil-works/pi-coding-agent";
-import { defineDoc, defineTask, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { defineDoc, defineTask, defineSignal, SubmissionSettled, ROOT_CONVERSATION_ID, configure, Harness, createFileStorage, createRegistry, registryReader, ConversationTranscript, deliverSignal, readSignal } from "@earendil-works/pi-durable";
+import { IndexedDbStorage } from "@earendil-works/pi-durable/storage/indexeddb";
+import { StoreStorage } from "@earendil-works/pi-durable/storage/store";
+import { DatabaseSync, StatementSync } from "node:sqlite";
+import { SqliteStorage, CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { MemoryStorage, createMemoryStorage } from "@earendil-works/pi-durable/storage/memory";
+import { JsonlStorage, JsonlCorruptionError } from "@earendil-works/pi-durable/storage/jsonl";
+import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
 import { ERR_PI_UNSUPPORTED, UNSUPPORTED_MODULES, UNSUPPORTED_APIS, DIFFERENCES, unsupportedError } from "pi:unsupported";
 
 export default function m3Extension(pi) {
@@ -624,16 +632,277 @@ export default function m3Extension(pi) {
         const p0SearchDef = p0SearchRegs[0];
         const p0SearchResult = p0SearchDef ? await p0SearchDef.execute("t1", { query: "echo" }) : null;
         const p0CodeRegs = [];
-        createCodemodeExtension()({ registerTool(def) { p0CodeRegs.push(def); }, on() {} });
+        createCodemodeExtension()({
+          registerTool(def) { p0CodeRegs.push(def); }, on() {},
+          getAllTools() { return [{ name: "echo", description: "echo tool" }]; },
+        });
         let p0CodeError = "";
-        try { await p0CodeRegs[0].execute("c1", { code: "return 1" }); } catch (e) { p0CodeError = String(e && e.message || e); }
+        let p0CodeResult = null;
+        try {
+          p0CodeResult = await p0CodeRegs[0].execute("c1", { code: "const v = await tools.echo({ x: 1 }); return text('code:' + v)" }, undefined, undefined, {
+            executeTool: async (name) => ({ content: [{ type: "text", text: name + "-ok" }] }),
+          });
+        } catch (e) { p0CodeError = String(e && e.message || e); }
         const p0McpDir = path.join(p0Root, "mcpagent");
         fs.mkdirSync(p0McpDir, { recursive: true });
         fs.writeFileSync(path.join(p0McpDir, "mcp.json"), JSON.stringify({ mcpServers: { testsrv: { command: "echo", args: ["hi"] } } }));
         const p0McpLoaded = loadMcpConfig({ agentDir: p0McpDir, cwd: p0Root, projectTrusted: false });
         const p0McpServers = [];
         const p0McpCommands = [];
-        createMcpExtension({ loadConfig: () => p0McpLoaded })({ registerMcpServer(name, config) { p0McpServers.push([name, config]); }, registerCommand(name) { p0McpCommands.push(name); } });
+        const p0McpTools = [];
+        let p0McpCommand = null;
+        createMcpExtension({ loadConfig: () => p0McpLoaded })({
+          registerMcpServer(name, config) { p0McpServers.push([name, config]); },
+          registerCommand(name, def) { p0McpCommands.push(name); p0McpCommand = def; },
+          registerTool(def) { p0McpTools.push(def && def.name); },
+        });
+        const p0McpStatus = p0McpCommand ? String(await p0McpCommand.handler("status", {})) : "";
+        const p0DurableStorage = createFileStorage(path.join(p0Root, "durable"));
+        const p0DurableRegistry = createRegistry({ notes: defineDoc({ kind: "notes", initial: () => ({ count: 0 }) }) });
+        const p0Harness = await Harness.open(p0DurableStorage, { conversationId: "conv-1", registry: p0DurableRegistry }, {});
+        await p0Harness.setDoc("notes", { count: 3 });
+        p0Harness.appendEntry({ id: "e1", type: "message" });
+        p0Harness.appendEntry({ id: "e2", type: "message" });
+        await p0Harness.save();
+        const p0Harness2 = await Harness.open(p0DurableStorage, { conversationId: "conv-1", registry: p0DurableRegistry }, {});
+        const p0DurableDoc = p0Harness2.getDoc("notes");
+        const p0DurableReader = registryReader(p0DurableRegistry, { storage: p0DurableStorage, conversationId: "conv-1" });
+        const p0DurableRead = await p0DurableReader.read("notes");
+        const p0Configured = await configure(p0DurableStorage, "conv-1", (draft) => { draft.docs.extra = { ok: true }; });
+        const p0Transcript = new ConversationTranscript(p0DurableStorage, { conversationId: "conv-1", pageSize: 1 });
+        const p0TranscriptPage = await p0Transcript.loadPage();
+        const p0TranscriptPage2 = await p0Transcript.loadPage({ cursor: p0TranscriptPage.nextCursor });
+        const p0Signal1 = deliverSignal({}, "tok", "key", 42, 100);
+        const p0Signal2 = deliverSignal(p0Signal1, "tok", "key", 99, 200);
+        const p0SignalValue = readSignal(p0Signal2, "tok", "key");
+        const p0SqliteMem = new DatabaseSync(":memory:");
+        p0SqliteMem.exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)");
+        const p0SqliteInsert = p0SqliteMem.prepare("INSERT INTO items (name) VALUES (?)");
+        const p0SqliteRun = p0SqliteInsert.run("alice");
+        const p0SqliteRow = p0SqliteMem.prepare("SELECT id, name FROM items WHERE name = ?").get("alice");
+        const p0SqliteAll = p0SqliteMem.prepare("SELECT id, name FROM items ORDER BY id").all();
+        p0SqliteMem.prepare("UPDATE items SET name = ? WHERE id = ?").run("bob", 1);
+        const p0SqliteNamed = p0SqliteMem.prepare("SELECT :name AS n").get({ name: "named" });
+        p0SqliteMem.exec("CREATE TABLE bin (b BLOB)");
+        p0SqliteMem.prepare("INSERT INTO bin (b) VALUES (?)").run(new Uint8Array([1, 2, 3]));
+        const p0SqliteBlob = p0SqliteMem.prepare("SELECT b FROM bin").get();
+        p0SqliteMem.close();
+        let p0SqliteClosedError = "";
+        try { p0SqliteInsert.run("x"); } catch (e) { p0SqliteClosedError = String(e && e.message || e); }
+        const p0SqlitePath = path.join(p0Root, "durable-sqlite.db");
+        fs.rmSync(p0SqlitePath, { force: true });
+        const p0SqliteStorage = await openNodeSqliteStorage(p0SqlitePath, { prefix: "pi_test" });
+        await p0SqliteStorage.write("k1", { v: 7 });
+        const p0SqliteRead = await p0SqliteStorage.read("k1");
+        await p0SqliteStorage.setMetadata("meta", { ok: true });
+        const p0SqliteMeta = await p0SqliteStorage.getMetadata("meta");
+        const p0SqliteDocRev = await p0SqliteStorage.putDocument("conv-sqlite", "notes", { count: 9 });
+        const p0SqliteDocRead = await p0SqliteStorage.getDocument("conv-sqlite", "notes");
+        await configure(p0SqliteStorage, "conv-sqlite", (draft) => { draft.docs.notes = { count: 11 }; draft.docs.extra = { ok: true }; });
+        await configure(p0SqliteStorage, "conv-sqlite", (draft) => { draft.docs.notes.count += 1; });
+        const p0SqliteHarness = await Harness.open(p0SqliteStorage, { conversationId: "conv-sqlite", registry: p0DurableRegistry }, {});
+        const p0SqliteHarnessDoc = p0SqliteHarness.getDoc("notes");
+        const p0SqliteCoreConv = await p0SqliteStorage.mintId();
+        const p0SqliteCoreEntry = await p0SqliteStorage.mintId();
+        const p0SqliteCoreCommit = await p0SqliteStorage.commit([[
+          { type: "conversation", value: { id: p0SqliteCoreConv } },
+          { type: "entry", value: { id: p0SqliteCoreEntry, conversationId: p0SqliteCoreConv, kind: "note" } },
+        ]]);
+        await p0SqliteStorage.close();
+        const p0SqliteReopen = await openNodeSqliteStorage(p0SqlitePath, { prefix: "pi_test" });
+        const p0SqliteRead2 = await p0SqliteReopen.read("k1");
+        const p0SqliteMeta2 = await p0SqliteReopen.getMetadata("meta");
+        const p0SqliteReopenDoc = await p0SqliteReopen.getDocument("conv-sqlite", "notes");
+        const p0SqliteCoreConvReopen = await p0SqliteReopen.conversation(p0SqliteCoreConv, {});
+        const p0SqliteCoreEntryReopen = await p0SqliteReopen.entry(p0SqliteCoreConv, p0SqliteCoreEntry, {});
+        await p0SqliteReopen.close();
+        const p0SqliteCheckDb = new DatabaseSync(p0SqlitePath);
+        const p0SqliteTables = p0SqliteCheckDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'pi_test_%' ORDER BY name").all().map((r) => r.name);
+        const p0SqliteSchemaVersion = p0SqliteCheckDb.prepare("SELECT MAX(version) AS version FROM pi_test_durable_schema").get();
+        const p0SqliteDocCount = p0SqliteCheckDb.prepare("SELECT COUNT(*) AS count FROM pi_test_durable_documents").get();
+        const p0SqliteCoreConvRow = p0SqliteCheckDb.prepare("SELECT COUNT(*) AS count FROM pi_test_durable_conversations").get();
+        const p0SqliteCoreEntryRow = p0SqliteCheckDb.prepare("SELECT COUNT(*) AS count FROM pi_test_durable_entries").get();
+        const p0SqliteCoreIdRow = p0SqliteCheckDb.prepare("SELECT COUNT(*) AS count FROM pi_test_durable_ids").get();
+        p0SqliteCheckDb.close();
+        let p0SqlitePrefixError = "";
+        try { await SqliteStorage.open(new DatabaseSync(":memory:"), { prefix: "bad-name" }); } catch (e) { p0SqlitePrefixError = String(e && e.message || e); }
+        const p0MemStorage = createMemoryStorage();
+        await p0MemStorage.write("mk", { v: 3 });
+        const p0MemRead = await p0MemStorage.read("mk");
+        await configure(p0MemStorage, "conv-mem", (draft) => { draft.docs.notes = { count: 4 }; });
+        const p0MemHarness = await Harness.open(p0MemStorage, { conversationId: "conv-mem", registry: p0DurableRegistry }, {});
+        const p0MemDoc = p0MemHarness.getDoc("notes");
+        const p0MemRev = await p0MemStorage.putDocument("conv-mem", "doc", { ok: true });
+        await p0MemStorage.close();
+        const p0JsonlPath = path.join(p0Root, "durable-jsonl");
+        fs.rmSync(p0JsonlPath, { recursive: true, force: true });
+        const p0Jsonl = await openNodeJsonlStorage(p0JsonlPath, { fsync: false });
+        await p0Jsonl.write("jk", { v: 5 });
+        await p0Jsonl.setMetadata("meta", { ok: true });
+        await configure(p0Jsonl, "conv-jsonl", (draft) => { draft.docs.notes = { count: 6 }; });
+        const p0JsonlRead = await p0Jsonl.read("jk");
+        await p0Jsonl.close();
+        const p0JsonlReopen = await openNodeJsonlStorage(p0JsonlPath);
+        const p0JsonlRead2 = await p0JsonlReopen.read("jk");
+        const p0JsonlMeta = await p0JsonlReopen.getMetadata("meta");
+        const p0JsonlHarness = await Harness.open(p0JsonlReopen, { conversationId: "conv-jsonl", registry: p0DurableRegistry }, {});
+        const p0JsonlDoc = p0JsonlHarness.getDoc("notes");
+        await p0JsonlReopen.close();
+        fs.appendFileSync(path.join(p0JsonlPath, "main.jsonl"), "not-json\n");
+        let p0JsonlCorruptionError = "";
+        try { await openNodeJsonlStorage(p0JsonlPath); } catch (e) { p0JsonlCorruptionError = String(e && e.message || e); }
+        const p0JsonlTypes = typeof JsonlStorage === "function" && typeof MemoryStorage === "function";
+        const p0IdxStorage = await IndexedDbStorage.open("pi-test-idb", { forceMemory: true });
+        await p0IdxStorage.write("ik", { v: 9 });
+        const p0IdxRead = await p0IdxStorage.read("ik");
+        await configure(p0IdxStorage, "conv-idb", (draft) => { draft.docs.notes = { count: 1 }; });
+        await p0IdxStorage.close();
+        await IndexedDbStorage.delete("pi-test-idb", { forceMemory: true });
+        const p0IdxDeleted = await IndexedDbStorage.open("pi-test-idb", { forceMemory: true });
+        const p0IdxAfterDelete = await p0IdxDeleted.read("ik");
+        await p0IdxDeleted.close();
+        const p0IdxCore = await IndexedDbStorage.open("pi-test-idb-core", { forceMemory: true });
+        const p0IdxCoreConv = await p0IdxCore.mintId();
+        const p0IdxCoreEntry = await p0IdxCore.mintId();
+        await p0IdxCore.commit([[
+          { type: "conversation", value: { id: p0IdxCoreConv } },
+          { type: "entry", value: { id: p0IdxCoreEntry, conversationId: p0IdxCoreConv, kind: "note" } },
+        ]]);
+        await p0IdxCore.close();
+        const p0IdxCoreReopen = await IndexedDbStorage.open("pi-test-idb-core", { forceMemory: true });
+        const p0IdxCoreConvRead = await p0IdxCoreReopen.conversation(p0IdxCoreConv, {});
+        const p0IdxCoreEntryRead = await p0IdxCoreReopen.entry(p0IdxCoreConv, p0IdxCoreEntry, {});
+        const p0IdxCoreBucket = globalThis.__piDurableIndexedDbStores.get("pi-test-idb-core");
+        await p0IdxCoreReopen.close();
+        await IndexedDbStorage.delete("pi-test-idb-core", { forceMemory: true });
+        const p0StoreBacking = new Map();
+        const p0FakeStore = { async get(k) { return p0StoreBacking.get(k); }, async put(k, v) { p0StoreBacking.set(k, v); } };
+        const p0StoreStorage = await StoreStorage.open(p0FakeStore, "owner-1");
+        await p0StoreStorage.write("sk", { v: 10 });
+        const p0StoreCoreId = await p0StoreStorage.mintId();
+        const p0StoreCommit = await p0StoreStorage.commit([[{ type: "conversation", value: { id: p0StoreCoreId } }]]);
+        await p0StoreStorage.close();
+        const p0StoreReopen = await StoreStorage.open(p0FakeStore, "owner-1");
+        const p0StoreRead = await p0StoreReopen.read("sk");
+        const p0StoreConv = await p0StoreReopen.conversation(p0StoreCoreId, {});
+        await p0StoreReopen.close();
+        const p0CoreStorage = createMemoryStorage();
+        const p0CoreMinted = await p0CoreStorage.mintId();
+        const p0CoreConv = await p0CoreStorage.commit([[
+          { type: "conversation", value: { id: p0CoreMinted } },
+          { type: "entry", value: { id: p0CoreMinted + 1, conversationId: p0CoreMinted, kind: "message", data: { text: "hi" } } },
+        ]]);
+        const p0CoreEntry = await p0CoreStorage.entry(p0CoreMinted + 1, {});
+        const p0CoreEntries = await p0CoreStorage.scanEntries({ conversationId: p0CoreMinted, order: "ascending" }, 10, undefined, {});
+        await p0CoreStorage.commit([[{ type: "document.create", record: { kind: "notes", key: "main", scope: { conversationId: p0CoreMinted } }, content: { kind: "base", version: 1, value: { count: 1 } } }]]);
+        const p0CoreDocRec = await p0CoreStorage.findDocument({ kind: "notes", key: "main", scope: { conversationId: p0CoreMinted } }, "current", {});
+        const p0CoreDoc = p0CoreDocRec ? await p0CoreStorage.document(p0CoreDocRec.id, "current", {}) : undefined;
+        const p0CoreRefused = await p0CoreStorage.commit([[{ type: "conversation", value: { id: p0CoreMinted } }]]);
+        await p0CoreStorage.close();
+        const p0TaskSignal = defineSignal({ name: "pi.test.signal", version: 1 });
+        const p0QuickDef = defineTask({
+          name: "quick",
+          version: 1,
+          initial: (input) => ({ phase: "run", n: input && input.n ? input.n : 0 }),
+          phases: {
+            run: async (task, runtime, ctx) => {
+              await runtime.commit((tx, current) => {
+                const prev = tx.getDoc("notes") || { count: 0 };
+                tx.setDoc("notes", { count: prev.count + 1 });
+                return { status: "terminal", outcome: { status: "completed", result: current.state.checkpoint.n + 1 } };
+              }, ctx);
+            },
+          },
+        });
+        const p0SleepDef = defineTask({
+          name: "sleeper",
+          initial: () => ({ phase: "wait" }),
+          phases: {
+            wait: async (task, runtime, ctx) => {
+              await runtime.commit(() => ({ status: "sleeping", until: Date.now() + 100000, signals: [p0TaskSignal.key("sig1")], checkpoint: { phase: "after" } }), ctx);
+            },
+            after: async (task, runtime, ctx) => {
+              const value = await runtime.readSignal(p0TaskSignal, "sig1", ctx);
+              await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: value && value.kind === "value" ? value.value : null } }), ctx);
+            },
+          },
+        });
+        const p0AbortDef = defineTask({
+          name: "aborter",
+          initial: () => ({ phase: "run" }),
+          phases: { run: async (task, runtime, ctx) => { await runtime.sleepUntil(Date.now() + 100000, { phase: "run" }, ctx); } },
+        });
+        const p0WaitDef = defineTask({
+          name: "waiter",
+          initial: (input) => ({ phase: "wait", child: input.child }),
+          phases: {
+            wait: async (task, runtime, ctx) => {
+              await runtime.commit(() => ({ status: "waiting", on: [task.input.child], policy: "allSettled", checkpoint: { phase: "after", child: task.input.child } }), ctx);
+            },
+            after: async (task, runtime, ctx) => {
+              const outcomes = await runtime.outcomes([task.state.checkpoint.child]);
+              await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: outcomes[0] ? outcomes[0].status : null } }), ctx);
+            },
+          },
+        });
+        const p0TaskRegistry = createRegistry({ quick: p0QuickDef, sleeper: p0SleepDef, aborter: p0AbortDef, waiter: p0WaitDef });
+        const p0TaskStorage = createMemoryStorage();
+        const p0TaskHarness = await Harness.open(p0TaskStorage, { conversationId: "conv-task", registry: p0TaskRegistry }, {});
+        const p0QuickTask = await p0TaskHarness.startTask("quick", { n: 4 });
+        const p0QuickDone = await p0TaskHarness.waitForTask(p0QuickTask.id);
+        const p0QuickDoc = p0TaskHarness.getDoc("notes");
+        const p0SleepTask = await p0TaskHarness.startTask("sleeper", {});
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const p0SleepMid = await p0TaskHarness.getTask(p0SleepTask.id);
+        const p0SignalFirst = await p0TaskHarness.signal(p0SleepTask.id, p0TaskSignal, "sig1", { ok: 3 }, {});
+        const p0SignalSecond = await p0TaskHarness.signal(p0SleepTask.id, p0TaskSignal, "sig1", { ok: 4 }, {});
+        const p0SleepDone = await p0TaskHarness.waitForTask(p0SleepTask.id);
+        const p0AbortTask = await p0TaskHarness.startTask("aborter", {});
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const p0AbortMarked = await p0TaskHarness.abortTask(p0AbortTask.id);
+        const p0AbortDone = await p0TaskHarness.waitForTask(p0AbortTask.id);
+        const p0WaitChild = await p0TaskHarness.startTask("quick", { n: 9 });
+        const p0WaitParent = await p0TaskHarness.startTask("waiter", { child: p0WaitChild.id });
+        const p0WaitChildDone = await p0TaskHarness.waitForTask(p0WaitChild.id);
+        const p0WaitParentDone = await p0TaskHarness.waitForTask(p0WaitParent.id);
+        await p0TaskHarness.waitForIdle();
+        const p0TaskSnapshot = p0TaskHarness.snapshot();
+        const p0TaskGraph = p0TaskHarness._taskGraph();
+        const p0RegistrySnap = p0TaskRegistry.snapshot();
+        const p0SignalObj = SubmissionSettled.key("x");
+        await p0TaskHarness.close();
+        await p0TaskStorage.close();
+        const p0PkgSettings = new SettingsManager(p0Root, path.join(p0Root, "agent"), { projectTrusted: false });
+        p0PkgSettings.setPackages(["npm:demo-pkg"]);
+        const p0UserSettings = JSON.parse(String(fs.readFileSync(path.join(p0Root, "agent", "settings.json"), "utf-8")));
+        let p0PkgTrustError = "";
+        try { p0PkgSettings.setProjectPackages(["local:bad"]); } catch (e) { p0PkgTrustError = String(e && e.message || e); }
+        p0PkgSettings.setProjectTrusted(true);
+        p0PkgSettings.setProjectPackages(["packages/localpkg"]);
+        const p0ProjectSettings = JSON.parse(String(fs.readFileSync(path.join(p0Root, ".pi", "settings.json"), "utf-8")));
+        const p0LocalPkg = path.join(p0Root, ".pi", "packages", "localpkg");
+        fs.mkdirSync(path.join(p0LocalPkg, "extensions"), { recursive: true });
+        fs.writeFileSync(path.join(p0LocalPkg, "package.json"), JSON.stringify({ name: "localpkg", version: "1.0.0", pi: { extensions: ["./extensions/index.js"] } }));
+        fs.writeFileSync(path.join(p0LocalPkg, "extensions", "index.js"), "export default function () {}\n");
+        const p0LocalDpm = new DefaultPackageManager({ cwd: p0Root, agentDir: path.join(p0Root, "agent"), projectTrusted: true, settingsManager: p0PkgSettings });
+        const p0LocalResolved = await p0LocalDpm.resolve();
+        const p0MissingRoot = path.join(p0Root, "missingroot");
+        fs.mkdirSync(path.join(p0MissingRoot, ".pi"), { recursive: true });
+        fs.writeFileSync(path.join(p0MissingRoot, ".pi", "settings.json"), JSON.stringify({ packages: ["packages/absent"] }));
+        const p0MissingDpm = new DefaultPackageManager({ cwd: p0MissingRoot, agentDir: path.join(p0MissingRoot, "agent"), projectTrusted: true });
+        const p0MissingSkipped = await p0MissingDpm.resolve(async () => "skip");
+        let p0MissingError = "";
+        try {
+          await new DefaultPackageManager({ cwd: p0MissingRoot, agentDir: path.join(p0MissingRoot, "agent"), projectTrusted: true }).resolve(async () => "error");
+        } catch (e) { p0MissingError = String(e && e.message || e); }
+        const p0UpdateDir = path.join(p0Root, "updateagent");
+        const p0UpdatePkg = path.join(p0UpdateDir, "npm", "node_modules", "updatable");
+        fs.mkdirSync(p0UpdatePkg, { recursive: true });
+        fs.writeFileSync(path.join(p0UpdatePkg, "package.json"), JSON.stringify({ name: "updatable", version: "1.0.0" }));
+        fs.writeFileSync(path.join(p0UpdateDir, "settings.json"), JSON.stringify({ packages: ["npm:updatable"] }));
+        const p0UpdateDpm = new DefaultPackageManager({ cwd: p0Root, agentDir: p0UpdateDir, projectTrusted: true });
+        p0UpdateDpm._run = () => ({ stdout: "\"2.0.0\"\n", stderr: "" });
+        const p0Updates = await p0UpdateDpm.checkForAvailableUpdates();
         const p0ExtEvents = [];
         const p0ExtFactory = (pi) => {
           pi.on("session_start", (event) => { p0ExtEvents.push("start:" + event.reason); });
@@ -775,6 +1044,53 @@ export default function m3Extension(pi) {
           p1ForkRes && p1ForkRes.cancelled === false,
           Array.isArray(p1Diagnostics) && Array.isArray(p1SecondDiagnostics),
         ];
+        out.p0_extra = [
+          p0DurableDoc && p0DurableDoc.count === 3,
+          p0DurableReader && p0DurableRead && p0DurableRead.count === 3,
+          p0Configured && p0Configured.docs && p0Configured.docs.extra && p0Configured.docs.extra.ok === true && p0Configured.docs.notes.count === 3,
+          p0TranscriptPage.entries.length === 1 && p0TranscriptPage.nextCursor === "1" && p0TranscriptPage2.entries.length === 1 && p0TranscriptPage2.entries[0].id === "e2" && p0TranscriptPage2.nextCursor === null,
+          p0SignalValue === 42 && p0Signal2.signals.length === 1,
+          p0UserSettings.packages && p0UserSettings.packages[0] === "npm:demo-pkg",
+          p0PkgTrustError.includes("not trusted"),
+          p0ProjectSettings.packages && p0ProjectSettings.packages[0] === "packages/localpkg",
+          p0LocalResolved.extensions.length === 1 && p0LocalResolved.extensions[0].path.endsWith("index.js"),
+          p0MissingSkipped.installFailures.length === 1,
+          p0MissingError.includes("Package is not installed"),
+          p0Updates.length === 1 && p0Updates[0].type === "npm" && p0Updates[0].displayName === "updatable",
+          p0McpTools.includes("list_mcp_resources") && p0McpTools.includes("list_mcp_resource_templates") && p0McpTools.includes("read_mcp_resource"),
+          p0McpStatus.includes("testsrv"),
+          p0SqliteRun && p0SqliteRun.changes === 1 && p0SqliteRun.lastInsertRowid === 1 && p0SqliteRow && p0SqliteRow.id === 1 && p0SqliteRow.name === "alice" && p0SqliteAll.length === 1,
+          p0SqliteNamed && p0SqliteNamed.n === "named",
+          p0SqliteBlob && p0SqliteBlob.b && p0SqliteBlob.b.length === 3 && p0SqliteBlob.b[0] === 1 && p0SqliteBlob.b[1] === 2 && p0SqliteBlob.b[2] === 3,
+          typeof StatementSync === "function" && p0SqliteClosedError.includes("database is not open"),
+          p0SqliteRead && p0SqliteRead.v === 7 && p0SqliteRead2 && p0SqliteRead2.v === 7,
+          p0SqliteMeta && p0SqliteMeta.ok === true && p0SqliteMeta2 && p0SqliteMeta2.ok === true,
+          p0SqliteDocRev === 1 && p0SqliteDocRead && p0SqliteDocRead.count === 9 && p0SqliteReopenDoc && p0SqliteReopenDoc.count === 9,
+          p0SqliteHarnessDoc && p0SqliteHarnessDoc.count === 12,
+          CURRENT_SQLITE_SCHEMA_VERSION === 3 && p0SqliteSchemaVersion && p0SqliteSchemaVersion.version === 3,
+          p0SqliteDocCount && p0SqliteDocCount.count === 1,
+          !!(p0SqliteCoreCommit && p0SqliteCoreCommit.kind === "stored"),
+          !!(p0SqliteCoreConvReopen && p0SqliteCoreConvReopen.id === p0SqliteCoreConv),
+          !!(p0SqliteCoreEntryReopen && p0SqliteCoreEntryReopen.entry && p0SqliteCoreEntryReopen.entry.id === p0SqliteCoreEntry && Number(p0SqliteCoreEntryReopen.commitSeq) >= 1),
+          !!(p0SqliteCoreConvRow && p0SqliteCoreConvRow.count === 1 && p0SqliteCoreEntryRow && p0SqliteCoreEntryRow.count === 1 && p0SqliteCoreIdRow && p0SqliteCoreIdRow.count >= 3),
+          !!(p0IdxCoreConvRead && p0IdxCoreConvRead.id === p0IdxCoreConv && p0IdxCoreEntryRead && p0IdxCoreEntryRead.entry && p0IdxCoreEntryRead.entry.id === p0IdxCoreEntry && p0IdxCoreBucket && Array.isArray(p0IdxCoreBucket.conversations) && p0IdxCoreBucket.conversations.length === 1 && Array.isArray(p0IdxCoreBucket.entries) && p0IdxCoreBucket.entries.length === 1),
+          p0SqliteTables.includes("pi_test_durable_schema") && p0SqliteTables.includes("pi_test_durable_kv") && p0SqliteTables.includes("pi_test_durable_documents") && p0SqliteTables.includes("pi_test_durable_document_revisions") && p0SqliteTables.includes("pi_test_durable_tasks"),
+          p0SqlitePrefixError.includes("Invalid SQLite prefix"),
+          p0MemRead && p0MemRead.v === 3 && p0MemDoc && p0MemDoc.count === 4 && p0MemRev === 1 && p0JsonlTypes,
+          p0JsonlRead && p0JsonlRead.v === 5 && p0JsonlRead2 && p0JsonlRead2.v === 5,
+          p0JsonlMeta && p0JsonlMeta.ok === true && p0JsonlDoc && p0JsonlDoc.count === 6,
+          p0JsonlCorruptionError.includes("Invalid JSONL record"),
+          !!(p0IdxRead && p0IdxRead.v === 9 && p0IdxAfterDelete === undefined),
+          p0StoreRead && p0StoreRead.v === 10 && p0StoreCommit && p0StoreCommit.kind === "stored" && p0StoreConv && p0StoreConv.id === p0StoreCoreId,
+          p0CoreConv.kind === "stored" && p0CoreConv.stored === 1 && p0CoreEntry && p0CoreEntry.entry.data.text === "hi" && p0CoreEntries.items.length === 1,
+          !!p0CoreDocRec && p0CoreDoc && p0CoreDoc.value.count === 1 && p0CoreRefused.kind === "refused" && p0CoreRefused.stored === 0,
+          p0QuickDone.state.outcome.status === "completed" && p0QuickDone.state.outcome.result === 5 && p0QuickDoc && p0QuickDoc.count === 1,
+          p0SleepMid && p0SleepMid.state.status === "sleeping" && p0SignalFirst === "delivered" && p0SignalSecond === "duplicate" && p0SleepDone.state.outcome.status === "completed" && p0SleepDone.state.outcome.result && p0SleepDone.state.outcome.result.ok === 3,
+          p0AbortMarked === "marked" && p0AbortDone.state.outcome.status === "aborted",
+          p0WaitChildDone.state.outcome.status === "completed" && p0WaitParentDone.state.outcome.status === "completed" && p0WaitParentDone.state.outcome.result === "completed",
+          !!p0TaskSnapshot.tasks && Object.keys(p0TaskSnapshot.tasks).length >= 5 && p0TaskGraph.nodes.length === Object.keys(p0TaskSnapshot.tasks).length && !!p0RegistrySnap.quick && !!p0RegistrySnap.waiter,
+          !!p0SignalObj && p0SignalObj.signal === "pi.submission-settled" && p0SignalObj.key === "x" && !!p0TaskHarness && !!p0SleepDef.definition && !!p0SleepDef.phases,
+        ];
         out.p0 = [
           p0DirLoaded.skills.length, p0DirLoaded.skills[0] && p0DirLoaded.skills[0].name,
           p0DirLoaded.skills[0] && p0DirLoaded.skills[0].disableModelInvocation,
@@ -793,7 +1109,8 @@ export default function m3Extension(pi) {
             Array.isArray(p0PkgResolved.themes),
           p0SearchRegs.length === 1 && p0SearchRegs[0].defaultActive === false,
           p0SearchResult && contentText(p0SearchResult.content).startsWith("Loaded 1 tool"),
-          p0SearchActive.join(","), p0CodeRegs.length === 1, p0CodeError.includes("not supported"),
+          p0SearchActive.join(","), p0CodeRegs.length === 1,
+          p0CodeError === "" && p0CodeResult && contentText(p0CodeResult.content) === "code:echo-ok",
           p0McpLoaded.servers.length, p0McpLoaded.servers[0] && p0McpLoaded.servers[0].name,
           p0McpServers.length, p0McpCommands.join(","),
           p0ExtEvents.join("|"), p0AllTools.some((t) => t.name === "tool_search"),
@@ -1380,6 +1697,10 @@ export default function m3Extension(pi) {
         check(ah.size() == 4 && ah[0].asString() == "hm" && ah[1].asString() == "ctx_tool" &&
                   ah[2].asString() == "call:ctx_tool,result:ctx_tool" && ah[3].asBool(),
               "pi-agent-core AgentHarness/InMemorySessionRepo hooks");
+        const auto& p0x = parsed.at("p0_extra").asArray();
+        bool p0ExtraAllTrue = p0x.size() == 45;
+        for (const auto& item : p0x) p0ExtraAllTrue = p0ExtraAllTrue && item.isBool() && item.asBool();
+        check(p0ExtraAllTrue, "P0 extension durable/packages/MCP/sqlite extras");
         const auto& p0 = parsed.at("p0").asArray();
         check(p0.size() == 39 &&
                   p0[0].asInt() == 2 && p0[1].asString() == "demo-skill" && !p0[2].asBool() &&
@@ -1588,7 +1909,10 @@ export default function (pi) {
     "createWriteToolDefinition", "createFindToolDefinition", "createGrepToolDefinition",
     "createLsToolDefinition", "BorderedLoader", "DynamicBorder", "getMarkdownTheme",
     "getSettingsListTheme", "parseFrontmatter", "formatSize", "truncateHead", "truncateLine",
-    "convertToLlm", "serializeConversation", "KeybindingsManager", "CustomEditor"];
+    "convertToLlm", "serializeConversation", "KeybindingsManager", "CustomEditor",
+    "CURRENT_SESSION_VERSION", "VIRTUAL_MODEL_STATE_ENTRY", "migrateSessionEntries",
+    "getLatestCompactionEntry", "buildContextEntries", "createSyntheticSourceInfo",
+    "readStoredCredential", "hasTrustRequiringProjectResources", "createLocalBashOperations"];
   for (const name of requiredCoding) {
     if (!(name in coding)) throw new Error("missing pi-coding-agent export: " + name);
   }
@@ -1617,6 +1941,25 @@ export default function (pi) {
       const v8Round = v8.deserialize(v8.serialize({ a: 1 }));
       const httpOk = typeof http.request === "function" && typeof https.request === "function" &&
         typeof http.createServer === "function" && typeof https.createServer === "function";
+      const migrated = [
+        { type: "session", id: "s1", timestamp: "t0", cwd: process.cwd(), version: 1 },
+        { type: "message", timestamp: "t1", message: { role: "hookMessage", content: "a" } },
+        { type: "compaction", timestamp: "t2", firstKeptEntryIndex: 1, summary: "sum" },
+      ];
+      coding.migrateSessionEntries(migrated);
+      const authFile = process.cwd() + "/shim-auth.json";
+      fs.writeFileSync(authFile, JSON.stringify({ prov: { type: "api_key", key: "sk-test" } }));
+      const trustDir = process.cwd() + "/shim-trust";
+      fs.mkdirSync(trustDir + "/.pi", { recursive: true });
+      const trustBefore = coding.hasTrustRequiringProjectResources(trustDir);
+      fs.writeFileSync(trustDir + "/.pi/settings.json", "{}");
+      const trustAfter = coding.hasTrustRequiringProjectResources(trustDir);
+      let localBashOut = "";
+      const bashOps = coding.createLocalBashOperations();
+      const bashRes = await bashOps.exec("printf LOCAL_OPS", process.cwd(), {
+        onData: (chunk) => { localBashOut += Buffer.from(chunk).toString("utf8"); },
+      });
+      const synthetic = coding.createSyntheticSourceInfo("/x/y.js", { source: "ext", changelogPath: "/x/log" });
       return JSON.stringify({
         text: text.render(10)[0],
         key: tui.Key.ctrlShift("u"),
@@ -1631,6 +1974,25 @@ export default function (pi) {
         v8: v8Round && v8Round.a,
         tty: tty.isatty(0),
         http: httpOk,
+        sessionVersion: coding.CURRENT_SESSION_VERSION,
+        virtualEntry: coding.VIRTUAL_MODEL_STATE_ENTRY,
+        migratedVersion: migrated[0].version,
+        migratedIds: migrated.slice(1).every((e) => typeof e.id === "string" && e.id.length === 8 && "parentId" in e),
+        migratedRole: migrated[1].message.role,
+        compactionId: migrated[2].firstKeptEntryId === migrated[1].id,
+        latestCompaction: coding.getLatestCompactionEntry(migrated) === migrated[2],
+        contextBuilt: (() => {
+          const built = coding.buildContextEntries(migrated, migrated[2].id);
+          return Array.isArray(built) && built.length === 2 && built[0].id === migrated[2].id &&
+            built[1].id === migrated[1].id;
+        })(),
+        authKey: coding.readStoredCredential("prov", authFile)?.key,
+        authMissing: coding.readStoredCredential("nope", authFile) === undefined,
+        trust: trustBefore === false && trustAfter === true,
+        localBashCode: bashRes.exitCode,
+        localBashOut,
+        synthetic: synthetic.scope === "temporary" && synthetic.origin === "top-level" &&
+          synthetic.source === "ext" && synthetic.changelogPath === "/x/log",
       });
     },
   });
@@ -1668,7 +2030,15 @@ function balance(pi, tui, coding) {
                 parsed.boolOr("stream", false) && parsed.boolOr("ai", false) &&
                 parsed.intOr("als", 0) == 42 && parsed.stringOr("dc") == "hello" &&
                 parsed.intOr("vm", 0) == 5 && parsed.intOr("v8", 0) == 1 &&
-                !parsed.boolOr("tty", true) && parsed.boolOr("http", false),
+                !parsed.boolOr("tty", true) && parsed.boolOr("http", false) &&
+                parsed.intOr("sessionVersion", 0) == 3 &&
+                parsed.stringOr("virtualEntry") == "pi.virtual-model-state" &&
+                parsed.intOr("migratedVersion", 0) == 3 && parsed.boolOr("migratedIds", false) &&
+                parsed.stringOr("migratedRole") == "custom" && parsed.boolOr("compactionId", false) &&
+                parsed.boolOr("latestCompaction", false) && parsed.boolOr("contextBuilt", false) &&
+                parsed.stringOr("authKey") == "sk-test" && parsed.boolOr("authMissing", false) &&
+                parsed.boolOr("trust", false) && parsed.intOr("localBashCode", -1) == 0 &&
+                parsed.stringOr("localBashOut") == "LOCAL_OPS" && parsed.boolOr("synthetic", false),
             "pi-tui/coding-agent/M3-B shim behavior");
     }
     // QuickJS bytecode cache (M5): first load writes .qjs files, second host

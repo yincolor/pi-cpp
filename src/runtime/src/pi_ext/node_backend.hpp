@@ -38,6 +38,8 @@ class NodeBackend {
 
   pi::ai::Json callGlobal(const std::string& name, const pi::ai::Json& args,
                           int timeoutMs = 30000);
+  pi::ai::Json callGlobalStrict(const std::string& name, const pi::ai::Json& args,
+                                int timeoutMs = 30000);
   pi::ai::Json callTool(int handle, const std::string& toolCallId,
                         const pi::ai::Json& params, const pi::ai::Json& context,
                         int timeoutMs = 30000);
@@ -45,6 +47,7 @@ class NodeBackend {
                            const std::string& rawInput, const pi::ai::Json& context,
                            int timeoutMs = 30000);
   pi::ai::Json dispatchHook(const std::string& eventName, const pi::ai::Json& event);
+  pi::ai::Json dispatchHookStrict(const std::string& eventName, const pi::ai::Json& event);
   void dispatchEvent(const std::string& eventName, const pi::ai::Json& payload);
 
   static std::string findNodeExecutable();
