@@ -16,7 +16,7 @@
 
 | 域 | pi-cpp 现状 | 与原版差距 | 补足计划 |
 | --- | --- | --- | --- |
-| 协议适配器 | Completions/Responses/Codex(SSE+WS)、Anthropic、Google GenAI/Vertex/Interactions、Bedrock ConverseStream、Azure、Mistral、Cloudflare、llama.cpp、图像 3 API、分类器 5 API；OpenAI thinkingFormat 全量、Google/Interactions/Azure/Cloudflare compat 与错误分类边界已补 | 协议面基本齐全；除 DeepSeek 外真实 provider 未实机（逻辑已复刻） | 有真实 key 后按 `real_provider_e2e.py` 验证 wire |
+| 协议适配器 | Completions/Responses/Codex(SSE+WS)、Anthropic、Google GenAI/Vertex/Interactions、Bedrock ConverseStream、Azure、Mistral、Cloudflare、llama.cpp、图像 3 API、分类器 5 API；OpenAI thinkingFormat 全量、OpenAI Completions compat 全量字段（tool/thinking/system-message 重放、zaiToolStream、vllmPriority、finish_reason 容错）、Google/Interactions/Azure/Cloudflare compat 与错误分类边界已补 | 协议面基本齐全；除 DeepSeek 外真实 provider 未实机（逻辑已复刻） | 有真实 key 后按 `real_provider_e2e.py` 验证 wire |
 | 模型目录 | 内嵌 44 provider / 1964 模型 + overrides + models-store ETag/304 刷新 + Copilot/OpenRouter 账户个性化 | 与原版目录生成器基本对齐；live pi.dev 刷新与真实账户未实机 | 真实网络 `update models` 与账户列表实机验收 |
 | Prompt caching / strict | OpenAI 全矩阵、Anthropic cache/strict、Bedrock cachePoint/strict、Cloudflare 矩阵、Google VALIDATED 已补；摘要调用强制 `cacheRetention=none` | 基本对齐；仅 DeepSeek 实机验证 | 其他 provider 有 key 时验证 wire |
 | 认证/OAuth | 10 个登录 flow + API key/env/!command + Bedrock 完整凭据链 + Vertex ADC + Azure Entra | flow 数量对齐；DeepSeek API key 已实机通过，其他账号/OAuth 未实机；Radius 动态 gateway 仅 env 入口 | 其余 provider 有账号后实机验收；Radius product/gatewayConfig 动态化 |
@@ -33,7 +33,7 @@
 | 压缩/摘要 | ✅ 摘要请求强制 `cacheRetention=none` + 独立 fresh sessionId；上游无 branchSummary 模型覆盖设置，固定使用当前 active model（已在 docs/compaction.md 澄清）；摘要 retry 已补 | — |
 | 会话树/投影/fork/clone/import | ✅ 已对齐（含 v1/v2 迁移） | — |
 | prompt history | ✅ 持久化 + Ctrl+R | — |
-| 工具校验/schema | JSON Schema 大部分关键字 + dependent* + contains/propertyNames；缺 unevaluated*、远程 $ref | 按需补 unevaluated*/远程 $ref |
+| 工具校验/schema | JSON Schema 常用关键字 + dependent* + contains/propertyNames + prefixItems；支持预加载外部 schema 的 URI/#fragment `$ref`、`unevaluatedProperties`/`unevaluatedItems`；不自动联网抓取远程 schema，未实现 `$dynamicRef`/`$dynamicAnchor` | — |
 
 ## 三、工具系统
 

@@ -575,6 +575,48 @@ int main() {
     ok = ok && !validateJsonSchema(dangling, Json::parse(R"json({"x":1})json"), nullptr, &schemaError) &&
          schemaError.find("x: Unresolved reference") == 0;
 
+    const std::unordered_map<std::string, Json> externalSchemas = {
+        {"https://example.test/schemas/name.json", Json::parse(R"json({"type":"string","minLength":3})json")},
+        {"urn:example:point", Json::parse(R"json({"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false})json")},
+    };
+    const Json externalRef = Json::parse(R"json({
+      "type":"object",
+      "properties":{
+        "name":{"$ref":"https://example.test/schemas/name.json"},
+        "point":{"$ref":"urn:example:point"}
+      },
+      "required":["name","point"]
+    })json");
+    ok = ok && validateJsonSchema(externalRef, Json::parse(R"json({"name":"abc","point":{"x":1}})json"),
+                                  nullptr, &schemaError, &externalSchemas);
+    ok = ok && !validateJsonSchema(externalRef, Json::parse(R"json({"name":"ab"})json"),
+                                   nullptr, &schemaError, &externalSchemas);
+    ok = ok && !validateJsonSchema(externalRef, Json::parse(R"json({"name":"abc","point":{"y":1}})json"),
+                                   nullptr, &schemaError, &externalSchemas);
+    ok = ok && !validateJsonSchema(externalRef, Json::parse(R"json({"name":"abc"})json"),
+                                   nullptr, &schemaError, nullptr);
+    const Json externalFragment = Json::parse(R"json({"$ref":"https://example.test/schemas/name.json#"})json");
+    ok = ok && validateJsonSchema(externalFragment, Json::parse(R"json("abcd")json"), nullptr, &schemaError,
+                                  &externalSchemas);
+    const Json unevaluated = Json::parse(R"json({
+      "type":"object",
+      "properties":{"name":{"type":"string"}},
+      "patternProperties":{"^x-":{"type":"string"}},
+      "unevaluatedProperties":false
+    })json");
+    ok = ok && validateJsonSchema(unevaluated, Json::parse(R"json({"name":"a","x-tag":"b"})json"),
+                                  nullptr, &schemaError);
+    ok = ok && !validateJsonSchema(unevaluated, Json::parse(R"json({"name":"a","extra":1})json"),
+                                   nullptr, &schemaError);
+    const Json unevaluatedItems = Json::parse(R"json({
+      "type":"array",
+      "prefixItems":[{"type":"string"}],
+      "items":false,
+      "unevaluatedItems":false
+    })json");
+    ok = ok && validateJsonSchema(unevaluatedItems, Json::parse(R"json(["a"])json"), nullptr, &schemaError);
+    ok = ok && !validateJsonSchema(unevaluatedItems, Json::parse(R"json(["a",1])json"), nullptr, &schemaError);
+
     const Json extended = Json::parse(R"json({
       "type":"object",
       "properties":{

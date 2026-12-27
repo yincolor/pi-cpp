@@ -673,7 +673,8 @@
   `lazy: true` 延迟连接 + `mcp-cache.json` 工具缓存 + `list_mcp_servers`/`list_mcp_tools`/
   `call_mcp_tool`、prompts（`list_mcp_prompts`/`get_mcp_prompt`）、sampling（当前模型回调）、
   elicitation（handler 或 decline）；
-- 仍余：CIMD、session 内 step-up scope 浏览器流程、图片/分类 extensions codemode 高层入口。
+- ✅ 图片/分类 extensions codemode 高层入口（`models.classify`/`models.generateImages` 及模型类型查询桥接）；
+- 仍余：CIMD、session 内 step-up scope 浏览器流程。
 
 ### P6：维护、发布与跨平台（原 P3）
 

@@ -2357,7 +2357,7 @@ Json modelToJson(const Model& model) {
   }
   ensure("contextWindow", Json(model.contextWindow));
   ensure("maxTokens", Json(model.maxTokens));
-  ensure("type", Json("chat"));
+  out.set("type", Json(model.type.empty() ? "chat" : model.type));
   return out;
 }
 
@@ -2403,6 +2403,25 @@ bool isProviderDisabled(const RuntimeConfig& config, const std::string& provider
 std::vector<const pi::ai::Model*> availableModels(const RuntimeConfig& config) {
   std::vector<const pi::ai::Model*> all;
   for (const Model* model : config.registry.chatModels()) {
+    if (!model) continue;
+    if (isProviderDisabled(config, model->provider)) continue;
+    if (const auto* provider = config.registry.findProvider(model->provider);
+        provider && !provider->available) {
+      continue;
+    }
+    all.push_back(model);
+  }
+  if (config.enabledModels.empty()) return all;
+  std::vector<const pi::ai::Model*> result;
+  for (const auto& match : matchModelScope(all, config.enabledModels)) {
+    if (match.model) result.push_back(match.model);
+  }
+  return result;
+}
+
+std::vector<const pi::ai::Model*> availableAllModels(const RuntimeConfig& config) {
+  std::vector<const pi::ai::Model*> all;
+  for (const Model* model : config.registry.allModels()) {
     if (!model) continue;
     if (isProviderDisabled(config, model->provider)) continue;
     if (const auto* provider = config.registry.findProvider(model->provider);

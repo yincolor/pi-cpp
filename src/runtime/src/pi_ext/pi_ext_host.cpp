@@ -1297,6 +1297,10 @@ JSValue codemodeHostCallFunction(JSContext* ctx, JSValueConst, int argc, JSValue
       Json out = wctx->core->dispatchHostBridgeOnMainLoop("tools.setActive", params);
       return rt->fromJson(out).release();
     }
+    if (op == "models.classify" || op == "models.generateImages") {
+      Json out = wctx->core->dispatchHostBridgeOnMainLoop(op, params);
+      return rt->fromJson(out).release();
+    }
     return JS_ThrowInternalError(ctx, "operation is not available in codemode sandbox: %s", op.c_str());
   } catch (const std::exception& error) {
     throwHostError(ctx, error.what());
@@ -3533,6 +3537,7 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
       op == "host.reload" || op == "host.shutdown" || op == "host.sendMessage" ||
       op == "host.sendUserMessage" || op == "host.abort" || op == "host.compact" ||
       op == "model.set" || op == "thinking.set" || op == "tools.execute" ||
+      op == "models.classify" || op == "models.generateImages" ||
       op == "settings.get" || op == "resources.refresh" ||
       op == "mcp.manager" || op == "mcp.reconnect" || op == "mcp.resources.list" ||
       op == "mcp.resources.read" || op == "mcp.update" || op == "sdk.streamSimple" ||

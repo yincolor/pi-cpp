@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <regex>
+#include <set>
+#include <unordered_map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -15,6 +17,20 @@ namespace {
 struct ValidationError {
   std::vector<std::string> path;
   std::string message;
+};
+
+thread_local const std::unordered_map<std::string, Json>* gExternalSchemas = nullptr;
+
+struct ResolvedRef {
+  const Json* schema = nullptr;
+  const Json* root = nullptr;
+};
+
+struct EvalInfo {
+  std::set<std::string> props;
+  bool allProps = false;
+  std::set<size_t> items;
+  bool allItems = false;
 };
 
 std::string formatPath(const std::vector<std::string>& path) {
@@ -135,6 +151,136 @@ const Json* resolveLocalRef(const Json& root, const std::string& ref) {
     start = slash + 1;
   }
   return current;
+}
+
+ResolvedRef resolveRef(const Json& root, const std::string& ref) {
+  if (ref.rfind("#", 0) == 0) {
+    return {resolveLocalRef(root, ref), &root};
+  }
+  if (!gExternalSchemas) return {};
+  const size_t hash = ref.find('#');
+  const std::string base = hash == std::string::npos ? ref : ref.substr(0, hash);
+  const std::string fragment = hash == std::string::npos ? "" : ref.substr(hash + 1);
+  auto it = gExternalSchemas->find(base);
+  if (it == gExternalSchemas->end()) {
+    it = gExternalSchemas->find(ref);
+    if (it == gExternalSchemas->end()) return {};
+    return {&it->second, &it->second};
+  }
+  if (fragment.empty()) return {&it->second, &it->second};
+  const std::string local = "#" + fragment;
+  return {resolveLocalRef(it->second, local), &it->second};
+}
+
+bool validateInternal(const Json& schema, const Json& value, const Json& root, Json* out,
+                      std::vector<ValidationError>* errors, size_t depth);
+
+void collectEvaluated(const Json& schema, const Json& value, const Json& root, EvalInfo* info) {
+  if (!schema.isObject()) {
+    if (schema.isBool() && schema.asBool()) {
+      if (value.isObject()) info->allProps = true;
+      if (value.isArray()) info->allItems = true;
+    }
+    return;
+  }
+  if (const Json* ref = schema.find("$ref"); ref && ref->isString()) {
+    ResolvedRef resolved = resolveRef(root, ref->asString());
+    if (resolved.schema) collectEvaluated(*resolved.schema, value, *resolved.root, info);
+  }
+  if (const Json* allOf = schema.find("allOf"); allOf && allOf->isArray()) {
+    for (const auto& branch : allOf->asArray()) collectEvaluated(branch, value, root, info);
+  }
+  auto mergeMatching = [&](const Json* list, bool exactlyOne) {
+    if (!list || !list->isArray()) return;
+    int matches = 0;
+    for (const auto& branch : list->asArray()) {
+      std::vector<ValidationError> scratch;
+      Json ignored;
+      if (validateInternal(branch, value, root, &ignored, &scratch, 0)) {
+        ++matches;
+        if (!exactlyOne || matches == 1) collectEvaluated(branch, value, root, info);
+      }
+    }
+  };
+  // For oneOf, collect only the single matching branch (validation already ensured exactly one).
+  auto mergeOneOf = [&](const Json* list) {
+    if (!list || !list->isArray()) return;
+    for (const auto& branch : list->asArray()) {
+      std::vector<ValidationError> scratch;
+      Json ignored;
+      if (validateInternal(branch, value, root, &ignored, &scratch, 0)) {
+        collectEvaluated(branch, value, root, info);
+        break;
+      }
+    }
+  };
+  mergeMatching(schema.find("anyOf"), false);
+  mergeOneOf(schema.find("oneOf"));
+  if (const Json* ifSchema = schema.find("if")) {
+    std::vector<ValidationError> scratch;
+    Json ignored;
+    const bool cond = validateInternal(*ifSchema, value, root, &ignored, &scratch, 0);
+    const Json* branch = cond ? schema.find("then") : schema.find("else");
+    if (branch) collectEvaluated(*branch, value, root, info);
+  }
+  if (value.isObject()) {
+    const Json* properties = schema.find("properties");
+    if (const Json* patternProperties = schema.find("patternProperties");
+        patternProperties && patternProperties->isObject()) {
+      for (const auto& kv : value.asObject()) {
+        for (const auto& pat : patternProperties->asObject()) {
+          try {
+            if (std::regex_search(kv.first, std::regex(pat.first, std::regex::ECMAScript))) {
+              info->props.insert(kv.first);
+            }
+          } catch (const std::regex_error&) {
+          }
+        }
+      }
+    }
+    std::set<std::string> named;
+    if (properties && properties->isObject()) {
+      for (const auto& prop : properties->asObject()) {
+        named.insert(prop.first);
+        if (value.find(prop.first)) info->props.insert(prop.first);
+      }
+    }
+    if (schema.find("additionalProperties")) {
+      for (const auto& kv : value.asObject()) {
+        if (named.find(kv.first) == named.end()) info->props.insert(kv.first);
+      }
+    }
+  } else if (value.isArray()) {
+    const auto& arr = value.asArray();
+    size_t prefixCount = 0;
+    bool hasPrefixItems = false;
+    if (const Json* prefix = schema.find("prefixItems"); prefix && prefix->isArray()) {
+      hasPrefixItems = true;
+      prefixCount = std::min(arr.size(), prefix->asArray().size());
+      for (size_t i = 0; i < prefixCount; ++i) info->items.insert(i);
+    }
+    const Json* items = schema.find("items");
+    if (items) {
+      if (items->isArray()) {
+        for (size_t i = 0; i < std::min(arr.size(), items->asArray().size()); ++i) info->items.insert(i);
+        if (schema.find("additionalItems")) {
+          for (size_t i = items->asArray().size(); i < arr.size(); ++i) info->items.insert(i);
+        }
+      } else {
+        for (size_t i = hasPrefixItems ? prefixCount : 0; i < arr.size(); ++i) info->items.insert(i);
+      }
+    } else if (const Json* additional = schema.find("additionalItems")) {
+      (void)additional;
+      for (size_t i = prefixCount; i < arr.size(); ++i) info->items.insert(i);
+    }
+    if (const Json* contains = schema.find("contains")) {
+      for (size_t i = 0; i < arr.size(); ++i) {
+        std::vector<ValidationError> scratch;
+        Json ignored;
+        if (validateInternal(*contains, arr[i], root, &ignored, &scratch, 0)) info->items.insert(i);
+      }
+    }
+  }
 }
 
 bool parseNumberString(const std::string& raw, double* out) {
@@ -301,14 +447,15 @@ bool validateInternal(const Json& schema, const Json& value, const Json& root, J
   }
 
   if (const Json* ref = schema.find("$ref"); ref && ref->isString()) {
-    const Json* target = resolveLocalRef(root, ref->asString());
-    if (!target) {
+    ResolvedRef resolvedRef = resolveRef(root, ref->asString());
+    if (!resolvedRef.schema) {
       errors->push_back({{}, "Unresolved reference " + ref->asString()});
       return false;
     }
     const size_t before = errors->size();
     Json resolved;
-    bool ok = validateInternal(*target, value, root, &resolved, errors, depth + 1);
+    bool ok = validateInternal(*resolvedRef.schema, value, *resolvedRef.root, &resolved, errors,
+                               depth + 1);
     if (!ok) return false;
     // Validate any sibling keywords besides $ref against the resolved value.
     if (schema.asObject().size() > 1) {
@@ -618,7 +765,37 @@ bool validateInternal(const Json& schema, const Json& value, const Json& root, J
         }
       }
     }
-    if (const Json* items = schema.find("items")) {
+    if (const Json* prefix = schema.find("prefixItems"); prefix && prefix->isArray()) {
+      const Json* items = schema.find("items");
+      const Json* additionalItems = schema.find("additionalItems");
+      Json outArray = Json::array();
+      for (size_t index = 0; index < array.size(); ++index) {
+        Json itemOut = array[index];
+        const Json* itemSchema = nullptr;
+        if (index < prefix->asArray().size()) {
+          itemSchema = &prefix->asArray()[index];
+        } else if (items) {
+          itemSchema = items;
+        } else if (additionalItems) {
+          itemSchema = additionalItems;
+        }
+        if (itemSchema) {
+          auto beforeErrors = errors->size();
+          if (!validateInternal(*itemSchema, array[index], root, &itemOut, errors, depth + 1)) {
+            if (errors->size() > beforeErrors) {
+              for (size_t k = beforeErrors; k < errors->size(); ++k) {
+                auto path = joinPath({}, std::to_string(index));
+                path.insert(path.end(), (*errors)[k].path.begin(), (*errors)[k].path.end());
+                (*errors)[k].path = std::move(path);
+              }
+            }
+            return false;
+          }
+        }
+        outArray.push(std::move(itemOut));
+      }
+      current = std::move(outArray);
+    } else if (const Json* items = schema.find("items")) {
       Json outArray = Json::array();
       for (size_t index = 0; index < array.size(); ++index) {
         if (items->isArray()) {
@@ -891,6 +1068,77 @@ bool validateInternal(const Json& schema, const Json& value, const Json& root, J
       }
     }
     current = std::move(outObject);
+    if (const Json* unevaluated = schema.find("unevaluatedProperties")) {
+      EvalInfo info;
+      collectEvaluated(schema, current, root, &info);
+      if (current.isObject()) {
+        Json updated = current;
+        for (const auto& kv : current.asObject()) {
+          if (info.allProps || info.props.find(kv.first) != info.props.end()) continue;
+          if (unevaluated->isBool()) {
+            if (!unevaluated->asBool()) {
+              errors->push_back({joinPath({}, kv.first), "Unevaluated property is not allowed"});
+              return false;
+            }
+            updated.set(kv.first, kv.second);
+          } else {
+            const size_t beforeErrors = errors->size();
+            Json propOut;
+            if (!validateInternal(*unevaluated, kv.second, root, &propOut, errors, depth + 1)) {
+              if (errors->size() > beforeErrors) {
+                for (size_t k = beforeErrors; k < errors->size(); ++k) {
+                  auto path = joinPath({}, kv.first);
+                  path.insert(path.end(), (*errors)[k].path.begin(), (*errors)[k].path.end());
+                  (*errors)[k].path = std::move(path);
+                }
+              }
+              return false;
+            }
+            updated.set(kv.first, std::move(propOut));
+          }
+        }
+        current = std::move(updated);
+      }
+    }
+  }
+
+  if (current.isArray()) {
+    if (const Json* unevaluated = schema.find("unevaluatedItems")) {
+      EvalInfo info;
+      collectEvaluated(schema, current, root, &info);
+      if (!info.allItems) {
+        Json updated = Json::array();
+        const auto& arr = current.asArray();
+        for (size_t i = 0; i < arr.size(); ++i) {
+          if (info.items.find(i) != info.items.end()) {
+            updated.push(arr[i]);
+            continue;
+          }
+          if (unevaluated->isBool()) {
+            if (!unevaluated->asBool()) {
+              errors->push_back({joinPath({}, std::to_string(i)), "Unevaluated item is not allowed"});
+              return false;
+            }
+            updated.push(arr[i]);
+          } else {
+            const size_t beforeErrors = errors->size();
+            Json itemOut;
+            if (!validateInternal(*unevaluated, arr[i], root, &itemOut, errors, depth + 1)) {
+              if (errors->size() > beforeErrors) {
+                for (size_t k = beforeErrors; k < errors->size(); ++k) {
+                  auto path = joinPath({}, std::to_string(i));
+                  path.insert(path.end(), (*errors)[k].path.begin(), (*errors)[k].path.end());
+                  (*errors)[k].path = std::move(path);
+                }
+              }
+              return false;
+            }
+            updated.push(std::move(itemOut));
+          }
+        }
+        current = std::move(updated);
+      }
+    }
   }
 
   if (errors->size() != initialErrorCount) return false;
@@ -941,7 +1189,14 @@ std::string prettyJson(const Json& value, int indent = 0) {
 }  // namespace
 
 bool validateJsonSchema(const Json& schema, const Json& value, Json* validated,
-                        std::string* error) {
+                        std::string* error,
+                        const std::unordered_map<std::string, Json>* externalSchemas) {
+  const auto* previousExternal = gExternalSchemas;
+  gExternalSchemas = externalSchemas;
+  struct RestoreExternal {
+    const std::unordered_map<std::string, Json>* previous;
+    ~RestoreExternal() { gExternalSchemas = previous; }
+  } restore{previousExternal};
   std::vector<ValidationError> errors;
   Json result;
   if (!validateInternal(schema, value, schema, &result, &errors, 0)) {
@@ -964,7 +1219,14 @@ bool validateJsonSchema(const Json& schema, const Json& value, Json* validated,
 }
 
 bool validateToolArguments(const std::string& toolName, const Json& schema, const Json& arguments,
-                           Json* validated, std::string* error) {
+                           Json* validated, std::string* error,
+                           const std::unordered_map<std::string, Json>* externalSchemas) {
+  const auto* previousExternal = gExternalSchemas;
+  gExternalSchemas = externalSchemas;
+  struct RestoreExternal {
+    const std::unordered_map<std::string, Json>* previous;
+    ~RestoreExternal() { gExternalSchemas = previous; }
+  } restore{previousExternal};
   std::vector<ValidationError> errors;
   Json result;
   if (!validateInternal(schema, arguments, schema, &result, &errors, 0)) {

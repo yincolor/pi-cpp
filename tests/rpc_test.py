@@ -8313,6 +8313,31 @@ def test_media_rpc_and_tools(binary: str, server: MockServer) -> None:
     with open(models_path, "w", encoding="utf-8") as handle:
         json.dump(models, handle)
 
+    ext_dir = os.path.join(agent_dir, "extensions", "media-ext")
+    os.makedirs(ext_dir, exist_ok=True)
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(r'''export default function (pi) {
+  pi.registerCommand("mediaext", {
+    description: "extension media model API",
+    handler: async (args, ctx) => {
+      const reg = ctx.modelRegistry;
+      const images = await reg.getModelsOfType("image");
+      const classifiers = await reg.getModelsOfType("classifier");
+      const imageModel = reg.getModelOfType("image", "mock", "media-image");
+      const classifierModel = reg.getModelOfType("classifier", "mock", "media-classifier");
+      const generated = await reg.generateImages(imageModel, { prompt: "ext draw" }, { aspectRatio: "1:1", size: "1K" });
+      const classified = await reg.classify(classifierModel, {
+        state: { message: "great" },
+        questions: { ok: { type: "bool", instructions: "Acceptable?", criteria: { true: "Yes", false: "No" } } },
+      }, {});
+      const data = generated && generated.output && generated.output[1] ? generated.output[1].data : "";
+      const prob = classified && classified.answers && classified.answers.ok ? classified.answers.ok.probability : "";
+      return { prompt: `EXTMEDIA|${images.length}|${classifiers.length}|${generated.stopReason}|${data}|${classified.stopReason}|${prob}` };
+    },
+  });
+}
+''')
+
     questions = {
         "cat": {
             "type": "choice",
@@ -8428,6 +8453,30 @@ def test_media_rpc_and_tools(binary: str, server: MockServer) -> None:
                                "model": "media-classifier", "context": {"state": {}}})
         check(r.get("success") is False and "questions" in r.get("error", ""),
               f"classify missing questions error {r!r}")
+
+        # Extension high-level model API: model type catalog + generateImages/classify.
+        rpc.send({"id": "media-ext", "type": "prompt", "message": "/mediaext"})
+        resp = None
+        settled = False
+        deadline = time.time() + 10
+        while time.time() < deadline and (resp is None or not settled):
+            try:
+                rec = rpc.next_record(1.0)
+            except TimeoutError:
+                continue
+            if rec.get("type") == "response" and rec.get("id") == "media-ext":
+                resp = rec
+            elif rec.get("type") == "agent_settled":
+                settled = True
+        check(resp is not None and resp.get("success") is True, f"mediaext command response {resp!r}")
+        pipe = response_for(rpc, {"id": "media-ext-msgs", "type": "get_messages"})
+        texts = [content_text(m.get("content")) for m in pipe.get("data", {}).get("messages", [])]
+        ext_text = next((t for t in texts if t.startswith("EXTMEDIA|")), "")
+        ext_parts = ext_text.split("|") if ext_text else []
+        check(len(ext_parts) == 7 and ext_parts[1] == "1" and ext_parts[2] == "1" and
+              ext_parts[3] == "stop" and ext_parts[4] == "aGVsbG8=" and
+              ext_parts[5] == "stop" and abs(float(ext_parts[6] or 0) - 0.9) < 1e-9,
+              f"extension media model API text {ext_text!r} all={texts!r}")
 
         # Agent tools: generate_images then classify.
         events = prompt_and_collect(rpc, "media-t1", "MEDIA_TOOLS")

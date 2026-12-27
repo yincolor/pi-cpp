@@ -1129,7 +1129,15 @@ class URL {
   };
 
   function makeModelRegistry(snap) {
-    const models = Array.isArray(snap.models) ? snap.models : [];
+    const models = Array.isArray(snap.allModels) ? snap.allModels : (Array.isArray(snap.models) ? snap.models : []);
+    function modelCallAsync(op, params) {
+      return Promise.resolve().then(() => {
+        if (typeof piHost === "undefined") return {};
+        if (typeof piHost.callAsync === "function") return piHost.callAsync("ext.sync", op, params || {});
+        if (typeof piHost.call === "function") return piHost.call("ext.sync", op, params || {});
+        return {};
+      });
+    }
     function find(provider, id) {
       if (provider && typeof provider === "object") {
         id = provider.id;
@@ -1158,6 +1166,54 @@ class URL {
       get: (provider, id) => find(provider, id),
       getAll: () => models.slice(),
       getAvailable: () => models.slice(),
+      getModelsOfType: (type, provider) => {
+        const wanted = type === undefined || type === null || type === "" ? "chat" : String(type);
+        return models.filter((m) => m && String(m.type || "chat") === wanted &&
+          (provider === undefined || provider === null || m.provider === String(provider)));
+      },
+      getAvailableOfType: async function(type, provider) { return this.getModelsOfType(type, provider); },
+      getModelOfType: function(type, provider, id) {
+        if (typeof provider !== "string" || typeof id !== "string") {
+          throw new Error("models.getModelOfType(type, provider, id) expects three strings");
+        }
+        return this.getModelsOfType(type, provider).find((m) => m.id === id);
+      },
+      classify: async function(model, context, options) {
+        if (!model || typeof model !== "object" || typeof model.provider !== "string" || typeof model.id !== "string") {
+          throw new Error("models.classify() expects a classifier model as its first argument");
+        }
+        const opts = options && typeof options === "object" ? options : {};
+        const command = Object.assign({}, opts, { provider: model.provider, model: model.id, context: context && typeof context === "object" ? context : {} });
+        try {
+          const out = await modelCallAsync("models.classify", command);
+          if (out && typeof out === "object" && out.error) {
+            return { api: String(model.api || ""), provider: model.provider, model: model.id, answers: {}, stopReason: "error", errorMessage: String(out.error), timestamp: Date.now() };
+          }
+          return out;
+        } catch (error) {
+          return { api: String(model.api || ""), provider: model.provider, model: model.id, answers: {}, stopReason: "error", errorMessage: error && error.message ? error.message : String(error), timestamp: Date.now() };
+        }
+      },
+      generateImages: async function(model, context, options) {
+        if (!model || typeof model !== "object" || typeof model.provider !== "string" || typeof model.id !== "string") {
+          throw new Error("models.generateImages() expects an image model as its first argument");
+        }
+        const opts = options && typeof options === "object" ? options : {};
+        const command = Object.assign({}, opts, { provider: model.provider, model: model.id });
+        if (context && typeof context === "object") {
+          if (Array.isArray(context.input)) command.input = context.input;
+          else if (context.prompt !== undefined) command.prompt = context.prompt;
+        }
+        try {
+          const out = await modelCallAsync("models.generateImages", command);
+          if (out && typeof out === "object" && out.error) {
+            return { api: String(model.api || ""), provider: model.provider, model: model.id, output: [], stopReason: "error", errorMessage: String(out.error), timestamp: Date.now() };
+          }
+          return out;
+        } catch (error) {
+          return { api: String(model.api || ""), provider: model.provider, model: model.id, output: [], stopReason: "error", errorMessage: error && error.message ? error.message : String(error), timestamp: Date.now() };
+        }
+      },
       getProvider: (name) => providerView(String(name || "")),
       getRegisteredProviderConfig: (name) => {
         const reg = state.extProviders && state.extProviders[String(name || "")];
@@ -6751,6 +6807,7 @@ function normalizeModel(model) {
     id: m.id !== undefined ? String(m.id) : "",
     name: m.name !== undefined ? String(m.name) : (m.id !== undefined ? String(m.id) : "unknown"),
     provider: m.provider !== undefined ? String(m.provider) : "unknown",
+    type: m.type !== undefined ? String(m.type) : "chat",
     api: m.api !== undefined ? String(m.api) : "openai-completions",
     baseUrl: m.baseUrl !== undefined ? String(m.baseUrl) : "",
     reasoning: !!m.reasoning,
@@ -6765,6 +6822,19 @@ function hostModelCatalog() {
   const list = Array.isArray(snap.models) ? snap.models : [];
   return list.filter((m) => m && m.id).map(normalizeModel);
 }
+function hostAllModelCatalog() {
+  const snap = hostSnapshot();
+  const list = Array.isArray(snap.allModels) ? snap.allModels : (Array.isArray(snap.models) ? snap.models : []);
+  return list.filter((m) => m && m.id).map(normalizeModel);
+}
+function callHostModelAsync(op, params) {
+  return Promise.resolve().then(() => {
+    if (typeof piHost === "undefined") return {};
+    if (typeof piHost.callAsync === "function") return piHost.callAsync("ext.sync", op, params || {});
+    if (typeof piHost.call === "function") return piHost.call("ext.sync", op, params || {});
+    return {};
+  });
+}
 function hostDefaultModel() {
   const snap = hostSnapshot();
   if (snap.model && snap.model.id) return normalizeModel(snap.model);
@@ -6775,10 +6845,23 @@ function hostMessageStream(model, context, options) {
   return aiStreamSimple(model, context, options);
 }
 export class ModelRuntime {
-  constructor(options) { this.options = options || {}; this.providers = {}; this._models = null; }
+  constructor(options) { this.options = options || {}; this.providers = {}; this._models = null; this._allModels = null; }
   static async create(options) { return new ModelRuntime(options || {}); }
-  refresh() { this._models = null; return Promise.resolve({}); }
+  refresh() { this._models = null; this._allModels = null; return Promise.resolve({}); }
   _refresh() { if (!this._models) this._models = hostModelCatalog(); return this._models; }
+  _refreshAll() {
+    if (!this._allModels) {
+      const models = hostAllModelCatalog();
+      const custom = this._customProviderModels();
+      const seen = new Set(models.map((m) => String(m.provider) + "/" + String(m.id) + "/" + String(m.type)));
+      for (const model of custom) {
+        const key = String(model.provider) + "/" + String(model.id) + "/" + String(model.type);
+        if (!seen.has(key)) { seen.add(key); models.push(model); }
+      }
+      this._allModels = models;
+    }
+    return this._allModels;
+  }
   getProviders() {
     const set = new Set(this._refresh().map((m) => m.provider));
     for (const id of Object.keys(this.providers)) set.add(id);
@@ -6829,6 +6912,7 @@ export class ModelRuntime {
     const models = this._refresh().slice();
     const seen = new Set(models.map((m) => String(m.provider) + "/" + String(m.id)));
     for (const model of this._customProviderModels()) {
+      if (String(model.type || "chat") !== "chat") continue;
       const key = String(model.provider) + "/" + String(model.id);
       if (!seen.has(key)) { seen.add(key); models.push(model); }
     }
@@ -6851,12 +6935,20 @@ export class ModelRuntime {
   }
   getError() { return this._error; }
   getModelsOfType(type, provider) {
-    if (type === "chat" || type === undefined || type === null) return this.getModels(provider);
-    return [];
+    const wanted = type === undefined || type === null || type === "" ? "chat" : String(type);
+    let models = this._refreshAll().filter((m) => String(m.type) === wanted);
+    if (wanted === "chat") {
+      const known = new Map(this.getModels().map((m) => [String(m.provider) + "/" + String(m.id), m]));
+      models = models.map((m) => known.get(String(m.provider) + "/" + String(m.id)) || m);
+    }
+    if (provider === undefined || provider === null) return models;
+    return models.filter((m) => m.provider === String(provider));
   }
   async getAvailableOfType(type, provider) { return this.getModelsOfType(type, provider); }
   getModelOfType(type, provider, id) {
-    if (type === "chat" || type === undefined || type === null) return this.getModel(provider, id);
+    for (const model of this.getModelsOfType(type, provider)) {
+      if (model.id === String(id)) return model;
+    }
     return undefined;
   }
   getProviderAuthStatus(provider) {
@@ -6910,8 +7002,46 @@ export class ModelRuntime {
   getRegisteredProviderConfig(name) { return this.providers[String(name || "")]; }
   getRegisteredNativeProvider() { return undefined; }
   getRegisteredProviderIds() { return Object.keys(this.providers); }
-  async classify() { return { error: "pi-cpp: classifier models are not available in extensions" }; }
-  async generateImages() { return { error: "pi-cpp: image generation models are not available in extensions" }; }
+  async classify(model, context, options) {
+    if (!model || typeof model !== "object" || typeof model.provider !== "string" || typeof model.id !== "string") {
+      throw new Error("models.classify() expects a classifier model as its first argument");
+    }
+    const opts = options && typeof options === "object" ? options : {};
+    const command = Object.assign({}, opts, {
+      provider: model.provider,
+      model: model.id,
+      context: context && typeof context === "object" ? context : {},
+    });
+    try {
+      const out = await callHostModelAsync("models.classify", command);
+      if (out && typeof out === "object" && out.error) {
+        return { api: String(model.api || ""), provider: model.provider, model: model.id, answers: {}, stopReason: "error", errorMessage: String(out.error), timestamp: Date.now() };
+      }
+      return out;
+    } catch (error) {
+      return { api: String(model.api || ""), provider: model.provider, model: model.id, answers: {}, stopReason: "error", errorMessage: error && error.message ? error.message : String(error), timestamp: Date.now() };
+    }
+  }
+  async generateImages(model, context, options) {
+    if (!model || typeof model !== "object" || typeof model.provider !== "string" || typeof model.id !== "string") {
+      throw new Error("models.generateImages() expects an image model as its first argument");
+    }
+    const opts = options && typeof options === "object" ? options : {};
+    const command = Object.assign({}, opts, { provider: model.provider, model: model.id });
+    if (context && typeof context === "object") {
+      if (Array.isArray(context.input)) command.input = context.input;
+      else if (context.prompt !== undefined) command.prompt = context.prompt;
+    }
+    try {
+      const out = await callHostModelAsync("models.generateImages", command);
+      if (out && typeof out === "object" && out.error) {
+        return { api: String(model.api || ""), provider: model.provider, model: model.id, output: [], stopReason: "error", errorMessage: String(out.error), timestamp: Date.now() };
+      }
+      return out;
+    } catch (error) {
+      return { api: String(model.api || ""), provider: model.provider, model: model.id, output: [], stopReason: "error", errorMessage: error && error.message ? error.message : String(error), timestamp: Date.now() };
+    }
+  }
   stream(model, context, options) { return hostMessageStream(model, context, options); }
   streamSimple(model, context, options) { return hostMessageStream(model, context, options); }
   complete(model, context, options) {
@@ -7311,7 +7441,7 @@ async function __piRunHostedCodemode(pi, input, onUpdate, inlineBudget, opts) {
     code: String(input.code === undefined ? "" : input.code),
     title: input.title,
     tools: callable,
-    models: snapshot && snapshot.models ? snapshot.models : [],
+    models: snapshot && snapshot.allModels ? snapshot.allModels : (snapshot && snapshot.models ? snapshot.models : []),
     activeTools: Array.isArray(activeTools) ? activeTools : [],
     flags: Array.isArray(flags) ? flags : [],
     flagValues,

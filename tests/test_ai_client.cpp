@@ -4865,6 +4865,127 @@ void testOpenAIThinkingFormatsAndCompat() {
     CHECK(body.find("reasoning_budget") == nullptr);
   }
 
+  // Extended compat fields for tool/thinking/system-message replay.
+  {
+    auto provider = providerFor("custom", "https://custom.example/v1");
+    Json compat = Json::object({
+        {"requiresToolResultName", true},
+        {"requiresToolsWithToolHistory", true},
+        {"zaiToolStream", true},
+        {"vllmPriority", 5},
+        {"requiresThinkingAsText", true},
+        {"requiresAssistantAfterToolResult", true},
+        {"requiresNonNullAssistantContent", true},
+    });
+    auto model = modelFor("compat-replay", "custom", compat, Json::object());
+    ToolDefinition tool;
+    tool.name = "tool_a";
+    tool.description = "Tool A";
+    tool.parameters = Json::object({
+        {"type", "object"},
+        {"properties", Json::object({{ "x", Json::object({{ "type", "string" }}) }})},
+    });
+    ChatMessage user;
+    user.role = "user";
+    user.content.push_back(ContentBlock::makeText("hello"));
+    ChatMessage assistant;
+    assistant.role = "assistant";
+    assistant.content.push_back(ContentBlock::makeThinking("plan"));
+    assistant.content.push_back(ContentBlock::makeToolCall("call_1", "tool_a", Json::object({{ "x", "y" }})));
+    ChatMessage toolMsg;
+    toolMsg.role = "toolResult";
+    toolMsg.toolCallId = "call_1";
+    toolMsg.toolName = "tool_a";
+    toolMsg.content.push_back(ContentBlock::makeText("ok"));
+    ChatMessage user2;
+    user2.role = "user";
+    user2.content.push_back(ContentBlock::makeText("again"));
+    StreamRequest request;
+    request.messages = {user, assistant, toolMsg, user2};
+    request.tools = {tool};
+    PreparedRequest prepared = adapter->buildRequest(provider, model, request);
+    Json body = Json::parse(prepared.body);
+    CHECK(body.boolOr("tool_stream", false));
+    CHECK_EQ(body.intOr("priority", 0), static_cast<int64_t>(5));
+    const Json* messages = body.find("messages");
+    CHECK(messages && messages->isArray());
+    if (messages && messages->isArray()) {
+      bool foundToolName = false;
+      bool foundThinkingText = false;
+      bool foundBridge = false;
+      for (const auto& message : messages->asArray()) {
+        if (message.stringOr("role") == "tool" && message.stringOr("name") == "tool_a") {
+          foundToolName = true;
+        }
+        if (message.stringOr("role") == "assistant") {
+          const Json* content = message.find("content");
+          if (content && content->isArray()) {
+            for (const auto& part : content->asArray()) {
+              if (part.isObject() && part.stringOr("type") == "text" &&
+                  part.stringOr("text") == "plan") {
+                foundThinkingText = true;
+              }
+            }
+          } else if (content && content->isString() &&
+                     content->asString() == "I have processed the tool results.") {
+            foundBridge = true;
+          }
+        }
+      }
+      CHECK(foundToolName);
+      CHECK(foundThinkingText);
+      CHECK(foundBridge);
+    }
+
+    StreamRequest historyOnly;
+    historyOnly.messages = {user, assistant, toolMsg};
+    Json historyBody = Json::parse(adapter->buildRequest(provider, model, historyOnly).body);
+    const Json* emptyTools = historyBody.find("tools");
+    CHECK(emptyTools && emptyTools->isArray() && emptyTools->asArray().empty());
+
+    Json systemCompat = Json::object({{"supportsMidConvoSystemMessages", false}});
+    auto systemModel = modelFor("compat-system", "custom", systemCompat, Json::object(), false);
+    ChatMessage midSystem;
+    midSystem.role = "system";
+    midSystem.content.push_back(ContentBlock::makeText("mid"));
+    StreamRequest systemRequest;
+    systemRequest.systemPrompt = "front";
+    systemRequest.messages = {user, midSystem, user2};
+    Json systemBody = Json::parse(adapter->buildRequest(provider, systemModel, systemRequest).body);
+    const Json* systemMessages = systemBody.find("messages");
+    CHECK(systemMessages && systemMessages->isArray() &&
+          systemMessages->asArray().size() == 3);
+    if (systemMessages && systemMessages->isArray() && systemMessages->asArray().size() == 3) {
+      CHECK(systemMessages->asArray()[0].stringOr("role") == "system");
+      CHECK(systemMessages->asArray()[0].stringOr("content").find("front") != std::string::npos);
+      CHECK(systemMessages->asArray()[0].stringOr("content").find("mid") != std::string::npos);
+    }
+  }
+
+  // Missing finish_reason is tolerated when compat.supportsFinishReason is false.
+  {
+    auto provider = providerFor("custom", "https://custom.example/v1");
+    auto model = modelFor("finishless", "custom",
+                          Json::object({{"supportsFinishReason", false}}),
+                          Json::object(), false);
+    auto decoder = adapter->createDecoder(model);
+    CHECK(decoder != nullptr);
+    if (decoder) {
+      std::vector<RecordedEvent> events;
+      auto sink = recordSink(events);
+      SseEvent chunk;
+      chunk.data = R"({"choices":[{"delta":{"content":"hi"}}]})";
+      decoder->onSse(chunk, sink);
+      decoder->finish(sink);
+      CHECK(decoder->message().stopReason == StopReason::Stop);
+      std::string text;
+      for (const auto& block : decoder->message().content) {
+        if (block.type == ContentType::Text) text += block.text;
+      }
+      CHECK_EQ(text, std::string("hi"));
+    }
+  }
+
   // Routing compat fields.
   {
     auto provider = providerFor("openrouter", "https://openrouter.ai/api/v1");

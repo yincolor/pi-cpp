@@ -3447,6 +3447,11 @@ class RpcServer {
         if (model) models.push(detail::modelToJson(*model));
       }
       patch.set("models", std::move(models));
+      Json allModels = Json::array();
+      for (const auto* model : detail::availableAllModels(config_)) {
+        if (model) allModels.push(detail::modelToJson(*model));
+      }
+      patch.set("allModels", std::move(allModels));
       auto toolJson = [](const pi::agent::ToolPtr& tool) {
         Json item = Json::object();
         item.set("name", tool->name());
@@ -4461,6 +4466,15 @@ class RpcServer {
         }
         refreshPiExtSnapshot();
         return Json(true);
+      }
+      if (op == "models.generateImages" || op == "models.classify") {
+        try {
+          return op == "models.generateImages" ? performGenerateImages(params) : performClassify(params);
+        } catch (const std::exception& error) {
+          Json out = Json::object();
+          out.set("error", Json(error.what()));
+          return out;
+        }
       }
       if (op == "tools.execute") {
         const std::string name = params.stringOr("name");
@@ -7165,6 +7179,125 @@ class RpcServer {
       }
     }
     return text;
+  }
+
+  Json performGenerateImages(const Json& command) {
+    std::vector<pi::ai::ContentBlock> input;
+    if (const Json* prompt = command.find("prompt"); prompt && !prompt->isNull()) {
+      if (!prompt->isString()) throw std::runtime_error("Invalid arguments: 'prompt' must be a string");
+      if (!prompt->asString().empty()) input.push_back(pi::ai::ContentBlock::makeText(prompt->asString()));
+    }
+    if (const Json* rawInput = command.find("input"); rawInput && !rawInput->isNull()) {
+      std::vector<pi::ai::ContentBlock> parsed;
+      std::string parseError;
+      if (!detail::parseMediaInputBlocks(*rawInput, &parsed, &parseError)) {
+        throw std::runtime_error(parseError);
+      }
+      input.insert(input.end(), parsed.begin(), parsed.end());
+    }
+    if (input.empty()) {
+      throw std::runtime_error("Invalid arguments: 'prompt' or non-empty 'input' is required");
+    }
+    const std::string modelArg = command.has("model") ? command.stringOr("model")
+                                                       : command.stringOr("modelId");
+    detail::ResolvedMediaModel selection;
+    std::string resolveError;
+    if (!detail::resolveMediaModel(config_.registry, config_.disabledProviders, "image",
+                                   command.stringOr("provider"), modelArg, &selection,
+                                   &resolveError)) {
+      throw std::runtime_error(resolveError);
+    }
+    pi::ai::ImagesOptions options;
+    if (selection.provider) {
+      options.apiKey = selection.provider->apiKey.empty()
+                           ? pi::ai::resolveApiKey(*selection.provider)
+                           : selection.provider->apiKey;
+      options.headers = detail::mediaProviderHeaders(*selection.provider);
+    }
+    if (const Json* aspect = command.find("aspectRatio"); aspect && aspect->isString() &&
+                                                             !aspect->asString().empty()) {
+      options.aspectRatio = aspect->asString();
+    }
+    if (const Json* size = command.find("size"); size && size->isString() &&
+                                                     !size->asString().empty()) {
+      options.size = size->asString();
+    }
+    const std::string requestedSession = command.stringOr("sessionId");
+    const std::string sessionId =
+        !requestedSession.empty() ? requestedSession
+                                  : (session_ ? session_->sessionId() : config_.sessionId);
+    if (!sessionId.empty()) options.sessionId = sessionId;
+    if (const Json* metadata = command.find("metadata"); metadata && !metadata->isNull()) {
+      if (!metadata->isObject()) throw std::runtime_error("Invalid arguments: 'metadata' must be an object");
+      options.metadata = *metadata;
+    }
+    if (const Json* timeout = command.find("timeoutMs"); timeout && !timeout->isNull()) {
+      if (!timeout->isNumber() || timeout->asDouble() <= 0) {
+        throw std::runtime_error("Invalid arguments: 'timeoutMs' must be a positive number");
+      }
+      options.timeoutMs = static_cast<long>(timeout->asDouble());
+    }
+    pi::ai::AssistantImages images = pi::ai::generateImages(*selection.model, input, options);
+    if (images.stopReason != pi::ai::StopReason::Stop) {
+      throw std::runtime_error(images.errorMessage.value_or("Image generation failed"));
+    }
+    return pi::ai::assistantImagesToJson(images);
+  }
+
+  Json performClassify(const Json& command) {
+    Json contextJson = Json::object();
+    if (const Json* context = command.find("context"); context && !context->isNull()) {
+      if (!context->isObject()) throw std::runtime_error("Invalid arguments: 'context' must be an object");
+      contextJson = *context;
+    } else {
+      for (const char* key : {"state", "images", "questions"}) {
+        if (const Json* value = command.find(key); value && !value->isNull()) contextJson.set(key, *value);
+      }
+    }
+    pi::ai::ClassifierContext context;
+    std::string parseError;
+    if (!detail::parseClassifierContextJson(contextJson, &context, &parseError)) {
+      throw std::runtime_error(parseError);
+    }
+    const std::string modelArg = command.has("model") ? command.stringOr("model")
+                                                       : command.stringOr("modelId");
+    detail::ResolvedMediaModel selection;
+    std::string resolveError;
+    if (!detail::resolveMediaModel(config_.registry, config_.disabledProviders, "classifier",
+                                   command.stringOr("provider"), modelArg, &selection,
+                                   &resolveError)) {
+      throw std::runtime_error(resolveError);
+    }
+    pi::ai::ClassifierOptions options;
+    if (selection.provider) {
+      options.apiKey = selection.provider->apiKey.empty()
+                           ? pi::ai::resolveApiKey(*selection.provider)
+                           : selection.provider->apiKey;
+      options.headers = detail::mediaProviderHeaders(*selection.provider);
+      options.env = selection.provider->env;
+    }
+    const std::string requestedSession = command.stringOr("sessionId");
+    const std::string sessionId =
+        !requestedSession.empty() ? requestedSession
+                                  : (session_ ? session_->sessionId() : config_.sessionId);
+    if (!sessionId.empty()) options.sessionId = sessionId;
+    if (const Json* temperature = command.find("temperature"); temperature && !temperature->isNull()) {
+      if (!temperature->isNumber() || temperature->asDouble() <= 0) {
+        throw std::runtime_error("Invalid arguments: 'temperature' must be a positive number");
+      }
+      options.temperature = temperature->asDouble();
+    }
+    if (const Json* timeout = command.find("timeoutMs"); timeout && !timeout->isNull()) {
+      if (!timeout->isNumber() || timeout->asDouble() <= 0) {
+        throw std::runtime_error("Invalid arguments: 'timeoutMs' must be a positive number");
+      }
+      options.timeoutMs = static_cast<long>(timeout->asDouble());
+    }
+    pi::ai::ClassifierResult result = pi::ai::classify(*selection.model, context, options);
+    if (result.stopReason != pi::ai::StopReason::Stop) {
+      throw std::runtime_error(result.errorMessage.value_or("Classification failed"));
+    }
+    return result.toJson();
   }
 
   void handleGenerateImages(const std::optional<Json>& id, const Json& command) {

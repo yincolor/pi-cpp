@@ -507,7 +507,7 @@ class OpenAiStreamDecoder final : public StreamDecoder {
       return;
     }
 
-    if (!hasFinishReason_) {
+    if (!hasFinishReason_ && modelCompatBool(model_, "supportsFinishReason", true)) {
       message_.stopReason = StopReason::Error;
       message_.errorMessage = "Stream ended without finish_reason";
       StreamEvent event;
@@ -516,6 +516,13 @@ class OpenAiStreamDecoder final : public StreamDecoder {
       event.partial = &message_;
       sink(event);
       return;
+    }
+    if (!hasFinishReason_) {
+      message_.stopReason =
+          std::any_of(message_.content.begin(), message_.content.end(),
+                      [](const ContentBlock& b) { return b.type == ContentType::ToolCall; })
+              ? StopReason::ToolUse
+              : StopReason::Stop;
     }
     if (message_.stopReason == StopReason::Pending) {
       message_.stopReason =
@@ -766,6 +773,25 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
   appendIdentityHeaders(prepared.headers, provider, model, request.identity, request.sessionId);
   appendProviderHeaders(provider, request, prepared.headers, &model);
 
+  const Json* compatRaw = model.raw.find("compat");
+  auto compatField = [&](const char* key) -> const Json* {
+    if (!compatRaw || !compatRaw->isObject()) return nullptr;
+    return compatRaw->find(key);
+  };
+  const bool supportsMidConvoSystemMessages =
+      modelCompatBool(model, "supportsMidConvoSystemMessages", false);
+  const bool requiresAssistantAfterToolResult =
+      modelCompatBool(model, "requiresAssistantAfterToolResult", false);
+  const bool requiresThinkingAsText =
+      modelCompatBool(model, "requiresThinkingAsText", false);
+  const bool requiresToolResultName =
+      modelCompatBool(model, "requiresToolResultName", false);
+  const bool requiresToolsWithToolHistory =
+      modelCompatBool(model, "requiresToolsWithToolHistory", false);
+  const bool requiresNonNullAssistantContent =
+      requiresAssistantAfterToolResult ||
+      modelCompatBool(model, "requiresNonNullAssistantContent", false);
+
   Json body = Json::object();
   body.set("model", isAzure ? resolveAzureDeploymentName(model, provider, &request) : model.id);
   body.set("stream", true);
@@ -795,12 +821,35 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
     messages.push(message);
   };
 
-  if (!request.systemPrompt.empty()) {
+  if (!supportsMidConvoSystemMessages) {
+    std::string combinedSystem;
+    auto addSystemText = [&](const std::string& text) {
+      if (text.empty()) return;
+      if (!combinedSystem.empty()) combinedSystem += "\n\n";
+      combinedSystem += text;
+    };
+    addSystemText(request.systemPrompt);
+    for (const auto& message : request.messages) {
+      if (message.role != "system") continue;
+      std::string text;
+      for (const auto& block : message.content) {
+        if (block.type == ContentType::Text) {
+          if (!text.empty()) text.push_back('\n');
+          text += block.text;
+        }
+      }
+      addSystemText(text);
+    }
+    appendSystem(combinedSystem);
+  } else if (!request.systemPrompt.empty()) {
     appendSystem(request.systemPrompt);
   }
 
+  std::string lastRole;
+  auto hasToolHistory = false;
   for (const auto& message : request.messages) {
     if (message.role == "system") {
+      if (!supportsMidConvoSystemMessages) continue;
       std::string text;
       for (const auto& block : message.content) {
         if (block.type == ContentType::Text) {
@@ -809,12 +858,23 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
         }
       }
       appendSystem(text);
+      lastRole = "system";
     } else if (message.role == "user") {
+      if (requiresAssistantAfterToolResult && lastRole == "toolResult") {
+        Json bridge = Json::object();
+        bridge.set("role", "assistant");
+        bridge.set("content", "I have processed the tool results.");
+        messages.push(bridge);
+      }
       Json entry = Json::object();
       entry.set("role", "user");
       entry.set("content", contentToOpenAiUser(message.content));
       messages.push(entry);
+      lastRole = "user";
     } else if (message.role == "assistant") {
+      for (const auto& block : message.content) {
+        if (block.type == ContentType::ToolCall) hasToolHistory = true;
+      }
       Json entry = Json::object();
       entry.set("role", "assistant");
       std::string text;
@@ -829,6 +889,7 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
           if (!thinkingText.empty()) thinkingText.push_back('\n');
           thinkingText += block.text;
         } else if (block.type == ContentType::ToolCall) {
+          hasToolHistory = true;
           Json call = Json::object();
           call.set("id", block.toolCallId);
           if (const Json* prop = grammarProperties.find(block.toolName);
@@ -853,9 +914,16 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
           toolCalls.push(call);
         }
       }
-      if (!text.empty() || toolCalls.asArray().empty()) {
+      if (requiresThinkingAsText && !thinkingText.empty()) {
+        Json parts = Json::array();
+        parts.push(Json::object({{ "type", "text" }, { "text", thinkingText }}));
+        if (!text.empty()) {
+          parts.push(Json::object({{ "type", "text" }, { "text", text }}));
+        }
+        entry.set("content", std::move(parts));
+      } else if (!text.empty() || toolCalls.asArray().empty()) {
         entry.set("content", text);
-      } else if (modelCompatBool(model, "requiresNonNullAssistantContent", false)) {
+      } else if (requiresNonNullAssistantContent) {
         entry.set("content", "");
       } else {
         entry.set("content", nullptr);
@@ -863,13 +931,16 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
       if (!toolCalls.asArray().empty()) {
         entry.set("tool_calls", toolCalls);
       }
-      if (modelCompatBool(model, "requiresReasoningContentOnAssistantMessages",
+      if (!requiresThinkingAsText &&
+          modelCompatBool(model, "requiresReasoningContentOnAssistantMessages",
                           isDeepSeekModel(provider, baseUrl)) &&
           model.reasoning) {
         entry.set("reasoning_content", thinkingText);
       }
       messages.push(entry);
+      lastRole = "assistant";
     } else if (message.role == "toolResult") {
+      hasToolHistory = true;
       std::string text;
       for (const auto& block : message.content) {
         if (block.type == ContentType::Text) {
@@ -881,8 +952,12 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
       Json entry = Json::object();
       entry.set("role", "tool");
       entry.set("tool_call_id", message.toolCallId);
+      if (requiresToolResultName && !message.toolName.empty()) {
+        entry.set("name", message.toolName);
+      }
       entry.set("content", text);
       messages.push(entry);
+      lastRole = "toolResult";
     }
   }
   body.set("messages", messages);
@@ -891,6 +966,11 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
   if (!request.tools.empty()) {
     tools = convertTools(request.tools, model, provider, baseUrl);
     body.set("tools", tools);
+    if (modelCompatBool(model, "zaiToolStream", false)) {
+      body.set("tool_stream", true);
+    }
+  } else if (requiresToolsWithToolHistory && hasToolHistory) {
+    body.set("tools", Json::array());
   }
   if (!request.toolChoice.empty()) {
     if (request.toolChoice == "auto" || request.toolChoice == "none" ||
@@ -1023,11 +1103,6 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
     }
     return values;
   };
-  const Json* compatRaw = model.raw.find("compat");
-  auto compatField = [&](const char* key) -> const Json* {
-    if (!compatRaw || !compatRaw->isObject()) return nullptr;
-    return compatRaw->find(key);
-  };
   if (model.reasoning && thinkingFormat == "zai") {
     Json thinking = !effort.empty()
                         ? Json::object({{"type", "enabled"}, {"clear_thinking", false}})
@@ -1100,6 +1175,9 @@ PreparedRequest OpenAiCompletionsAdapter::buildRequest(const ProviderConfig& pro
   }
   if (!budgetField.empty() && thinkingBudget > 0) {
     body.set(budgetField, thinkingBudget);
+  }
+  if (const Json* priority = compatField("vllmPriority"); priority && priority->isNumber()) {
+    body.set("priority", *priority);
   }
   if (const Json* routing = compatField("openRouterRouting"); routing && !routing->isNull()) {
     body.set("provider", *routing);

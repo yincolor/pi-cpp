@@ -13,7 +13,7 @@ const std::vector<std::string>& unsupportedStrictKeys() {
   static const std::vector<std::string> keys = {
       "$ref",          "$defs",        "definitions",       "allOf",
       "oneOf",         "patternProperties", "dependentSchemas", "dependencies",
-      "unevaluatedProperties", "propertyNames", "contains",  "prefixItems",
+      "unevaluatedProperties", "unevaluatedItems", "propertyNames", "contains", "prefixItems",
       "not",           "if",           "then",              "else",
   };
   return keys;

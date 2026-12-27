@@ -160,6 +160,7 @@ pi::agent::ThinkingLevel clampThinkingLevel(const pi::ai::Model& model,
                                             pi::agent::ThinkingLevel level);
 bool isProviderDisabled(const RuntimeConfig& config, const std::string& providerId);
 std::vector<const pi::ai::Model*> availableModels(const RuntimeConfig& config);
+std::vector<const pi::ai::Model*> availableAllModels(const RuntimeConfig& config);
 bool isBuiltinToolName(const std::string& name);
 bool toolPatternMatches(const std::string& pattern, const std::string& name);
 std::vector<std::string> filterToolNames(const RuntimeConfig& config,

@@ -2918,3 +2918,11 @@
   `./build/pi-cpp-test-pi-ext` 通过。
 - **验证**：`cmake --build build -j2`、`./build/pi-cpp-test-pi-ext`、`ctest --test-dir build --output-on-failure`
   （12/12）执行；test_pi_ext_host 继续通过。
+
+## 2026-12-30 — 第2部分 Provider / 工具 / 协议边缘补齐
+
+- **JSON Schema 边缘**：`tool_schema.hpp/cpp` 增加 `externalSchemas` 预加载映射，支持外部 URI/#fragment `$ref` 解析、`unevaluatedProperties`/`unevaluatedItems`（含 `prefixItems` 评估）并在 `constrained_sampling.cpp` 同步不支持键列表；`tests/test_core.cpp` 增加外部引用与 unevaluated* 断言。
+- **模型能力扩展入口**：`config.cpp` 快照补充 `type` 与 `allModels`；`rpc.cpp` 增加 `models.classify`/`models.generateImages` 桥接；扩展 `modelRegistry` 与 codemode worker 提供 `getModelsOfType`/`getAvailableOfType`/`getModelOfType`/`classify`/`generateImages`；`tests/rpc_test.py::test_media_rpc_and_tools` 新增扩展 `mediaext` 断言。
+- **OpenAI Completions compat**：补齐 `supportsFinishReason`（缺 finish_reason 时按 stop/toolUse 回落）、`requiresToolResultName`、`requiresToolsWithToolHistory`（无工具时保留 `tools: []`）、`zaiToolStream`、`vllmPriority`、`requiresThinkingAsText`、`requiresAssistantAfterToolResult`、`requiresNonNullAssistantContent`、`supportsMidConvoSystemMessages`（合并到首条 system）；`tests/test_ai_client.cpp` 增加重放/系统消息/finish 容错断言。
+- **工具 details 审计**：逐字段核对 read/edit/bash/grep/find/ls details，与上游一致；read 的 `imageUnsupportedByModel` 因工具执行无当前模型上下文暂未支持。
+- **验证**：`cmake --build build -j2`；定向测试 `ai_mock_sse`/`core`/`pi_ext` 3/3 通过；`ctest --test-dir build --output-on-failure` 全量 12/12 通过（rpc 122.99s）。

@@ -127,7 +127,77 @@ const char* kCodemodeWorker = R"PIJS((function () {
       getContextUsage: () => undefined,
       logger: { debug() {}, info() {}, warn() {}, error() {} },
     };
-    const models = Array.isArray(params.models) ? params.models : [];
+    const modelList = (Array.isArray(params.models) ? params.models : [])
+      .filter((model) => model && model.id)
+      .map((model) => Object.assign({}, model, {
+        id: String(model.id),
+        provider: String(model.provider || "unknown"),
+        name: String(model.name || model.id),
+        type: String(model.type || "chat"),
+      }));
+    const modelDescription = (model) => `"${model.provider}/${model.id}"`;
+    const resolveScriptModel = (model, type, method) => {
+      if (!model || typeof model !== "object" || typeof model.provider !== "string" || typeof model.id !== "string") {
+        throw new Error(`models.${method}() expects a ${type} model as its first argument, got ${JSON.stringify(model)}.`);
+      }
+      const resolved = modelList.find((item) => item.provider === model.provider && item.id === model.id && item.type === type);
+      if (!resolved) {
+        const actual = modelList.find((item) => item.provider === model.provider && item.id === model.id);
+        if (actual) throw new Error(`"${model.provider}/${model.id}" is a ${actual.type} model, not a ${type} model.`);
+        throw new Error(`Unknown ${type} model "${model.provider}/${model.id}". List the ${type} models you can use with models.getAvailableOfType("${type}").`);
+      }
+      return resolved;
+    };
+    const callModelHost = async (op, command, fallback) => {
+      try {
+        const out = await Promise.resolve(piHost.call("ext.sync", op, command));
+        if (out && typeof out === "object" && out.error) {
+          return Object.assign({}, fallback, { stopReason: "error", errorMessage: String(out.error), timestamp: Date.now() });
+        }
+        return out;
+      } catch (error) {
+        return Object.assign({}, fallback, { stopReason: "error", errorMessage: error && error.message ? error.message : String(error), timestamp: Date.now() });
+      }
+    };
+    const models = {
+      getModelsOfType(type, provider) {
+        const wanted = type === undefined || type === null || type === "" ? "chat" : String(type);
+        return modelList.filter((model) => model.type === wanted &&
+          (provider === undefined || provider === null || model.provider === String(provider)));
+      },
+      async getAvailableOfType(type, provider) { return this.getModelsOfType(type, provider); },
+      getModelOfType(type, provider, id) {
+        if (typeof provider !== "string" || typeof id !== "string") {
+          throw new Error("models.getModelOfType(type, provider, id) expects three strings");
+        }
+        const wanted = type === undefined || type === null || type === "" ? "chat" : String(type);
+        return modelList.find((model) => model.type === wanted && model.provider === provider && model.id === id);
+      },
+      async classify(model, context, options) {
+        const resolved = resolveScriptModel(model, "classifier", "classify");
+        const opts = options && typeof options === "object" ? options : {};
+        const command = Object.assign({}, opts, {
+          provider: resolved.provider,
+          model: resolved.id,
+          context: context && typeof context === "object" ? context : {},
+        });
+        return await callModelHost("models.classify", command, {
+          api: String(resolved.api || ""), provider: resolved.provider, model: resolved.id, answers: {},
+        });
+      },
+      async generateImages(model, context, options) {
+        const resolved = resolveScriptModel(model, "image", "generateImages");
+        const opts = options && typeof options === "object" ? options : {};
+        const command = Object.assign({}, opts, { provider: resolved.provider, model: resolved.id });
+        if (context && typeof context === "object") {
+          if (Array.isArray(context.input)) command.input = context.input;
+          else if (context.prompt !== undefined) command.prompt = context.prompt;
+        }
+        return await callModelHost("models.generateImages", command, {
+          api: String(resolved.api || ""), provider: resolved.provider, model: resolved.id, output: [],
+        });
+      },
+    };
     const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
     const paramNames = ["tools", "text", "image", "exit", "console", "store", "load", "api", "searchTools", "describeTool", "describeNamespace", "models"];
     const body = "\"use strict\";\nconst __codemode = async () => {\n" + code + "\n};\nreturn await __codemode();";
