@@ -483,6 +483,12 @@ void testSkills() {
   options.includeDefaults = true;
   SkillRegistry registry = SkillRegistry::load(options);
 
+  auto slashPaths = [](std::string value) {
+    for (char& ch : value) {
+      if (ch == '\\') ch = '/';
+    }
+    return value;
+  };
   const Skill* pdf = registry.find("pdf-tools");
   CHECK(pdf != nullptr);
   if (pdf) {
@@ -490,7 +496,7 @@ void testSkills() {
     CHECK_EQ(pdf->whenToUse, std::string("Use when a PDF is mentioned."));
     CHECK_CONTAINS(pdf->body, "# PDF tools");
     CHECK(pdf->body.find("---") == std::string::npos);
-    CHECK_CONTAINS(pdf->filePath, "pdf-tools/SKILL.md");
+    CHECK_CONTAINS(slashPaths(pdf->filePath), "pdf-tools/SKILL.md");
   }
   const Skill* secret = registry.find("secret-skill");
   CHECK(secret != nullptr);
@@ -506,11 +512,12 @@ void testSkills() {
   CHECK(sawCollision);
 
   const std::string index = registry.systemPromptIndex();
+  const std::string slashIndex = slashPaths(index);
   CHECK_CONTAINS(index, "<available_skills>");
   CHECK_CONTAINS(index, "<name>pdf-tools</name>");
   CHECK_CONTAINS(index, "Extract text and tables from PDF files.");
   CHECK_CONTAINS(index, "<whenToUse>Use when a PDF is mentioned.</whenToUse>");
-  CHECK_CONTAINS(index, "pdf-tools/SKILL.md");
+  CHECK_CONTAINS(slashIndex, "pdf-tools/SKILL.md");
   CHECK_CONTAINS(index, "<name>standalone</name>");
   CHECK(index.find("secret-skill") == std::string::npos);
 

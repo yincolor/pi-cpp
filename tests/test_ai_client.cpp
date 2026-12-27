@@ -1352,6 +1352,7 @@ void testAwsCredentialChain(const std::string& baseUrl) {
   };
   const char* names[] = {
       "HOME",
+      "USERPROFILE",
       "AWS_CONFIG_FILE",
       "AWS_SHARED_CREDENTIALS_FILE",
       "AWS_PROFILE",
@@ -1406,6 +1407,7 @@ void testAwsCredentialChain(const std::string& baseUrl) {
   };
 
   setTestEnv("HOME", temp.string().c_str());
+  setTestEnv("USERPROFILE", temp.string().c_str());
   setTestEnv("AWS_CONFIG_FILE", configPath.c_str());
   setTestEnv("AWS_SHARED_CREDENTIALS_FILE", credentialsPath.c_str());
   for (const char* name : {"AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",

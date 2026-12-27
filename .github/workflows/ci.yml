@@ -58,7 +58,7 @@ jobs:
             case "$f" in
               configure.log) pat='CMake Error|CMake Warning|Could NOT find|error:|fatal' ;;
               package.log) pat='error|Error|FAILED|Failed' ;;
-              test.log) pat='CHECK FAILED|\(Failed\)|\*\*\*Failed|Subprocess aborted|SEGFAULT|FAILED|runtime_error|terminating|exception|Traceback|JSON value|Assertion|error:|Error:|zstd' ;;
+              test.log) pat='check failed|CHECK|FAIL:|\(Failed\)|\*\*\*Failed|Subprocess aborted|SEGFAULT|FAILED|runtime_error|terminating|exception|Traceback|JSON value|Assertion|error:|Error:|zstd' ;;
               *) pat='error:|error C[0-9]+:|error LNK|fatal error|fatal:|FAILED|undefined reference' ;;
             esac
             (grep -n -B 1 -A 3 -E "$pat" "$f" | head -80 || true) | while IFS= read -r line; do
@@ -119,7 +119,7 @@ jobs:
             case "$f" in
               configure.log) pat='CMake Error|CMake Warning|Could NOT find|error:|fatal' ;;
               package.log) pat='error|Error|FAILED|Failed' ;;
-              test.log) pat='CHECK FAILED|\(Failed\)|\*\*\*Failed|Subprocess aborted|SEGFAULT|FAILED|runtime_error|terminating|exception|Traceback|JSON value|Assertion|error:|Error:|zstd' ;;
+              test.log) pat='check failed|CHECK|FAIL:|\(Failed\)|\*\*\*Failed|Subprocess aborted|SEGFAULT|FAILED|runtime_error|terminating|exception|Traceback|JSON value|Assertion|error:|Error:|zstd' ;;
               *) pat='error:|error C[0-9]+:|error LNK|fatal error|fatal:|FAILED|undefined reference' ;;
             esac
             (grep -n -B 1 -A 3 -E "$pat" "$f" | head -80 || true) | while IFS= read -r line; do
@@ -195,7 +195,7 @@ jobs:
             if (-not (Test-Path $f)) { continue }
             $pattern = switch ($f) {
               'configure.log' { 'CMake Error|CMake Warning|Could NOT find|error:|fatal' }
-              'test.log' { 'CHECK FAILED|\(Failed\)|\*\*\*Failed|Subprocess aborted|SEGFAULT|FAILED|runtime_error|terminating|exception|Traceback|JSON value|Assertion|error:|Error:|zstd' }
+              'test.log' { 'check failed|CHECK|FAIL:|\(Failed\)|\*\*\*Failed|Subprocess aborted|SEGFAULT|FAILED|runtime_error|terminating|exception|Traceback|JSON value|Assertion|error:|Error:|zstd' }
               default { 'error:|error C[0-9]+:|error LNK|fatal error|fatal:|FAILED|undefined reference' }
             }
             Get-Content -Path $f | Select-String -Pattern $pattern -Context 1,3 | Select-Object -First 60 | ForEach-Object {
@@ -297,7 +297,7 @@ jobs:
             case "$f" in
               configure.log) pat='CMake Error|CMake Warning|Could NOT find|error:|fatal' ;;
               package.log) pat='error|Error|FAILED|Failed' ;;
-              test.log) pat='CHECK FAILED|\(Failed\)|\*\*\*Failed|Subprocess aborted|SEGFAULT|FAILED|runtime_error|terminating|exception|Traceback|JSON value|Assertion|error:|Error:|zstd' ;;
+              test.log) pat='check failed|CHECK|FAIL:|\(Failed\)|\*\*\*Failed|Subprocess aborted|SEGFAULT|FAILED|runtime_error|terminating|exception|Traceback|JSON value|Assertion|error:|Error:|zstd' ;;
               *) pat='error:|error C[0-9]+:|error LNK|fatal error|fatal:|FAILED|undefined reference' ;;
             esac
             (grep -n -B 1 -A 3 -E "$pat" "$f" | head -80 || true) | while IFS= read -r line; do
