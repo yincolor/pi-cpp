@@ -11593,6 +11593,21 @@ export class Harness {
     this._controllers = new Map();
     this._aborting = new Set();
     this._sleepTimers = new Map();
+    this._reports = [];
+  }
+  report(error, info = {}) {
+    const entry = {
+      ...(info && typeof info === "object" ? info : {}),
+      message: error && error.message !== undefined ? String(error.message) : String(error),
+      timestamp: this._now(),
+    };
+    this._reports.push(entry);
+    if (this._reports.length > 100) this._reports.shift();
+    const callback = (this.options && typeof this.options.onReport === "function" && this.options.onReport) ||
+      (typeof this.context.onReport === "function" && this.context.onReport) ||
+      (typeof this.onReport === "function" && this.onReport);
+    if (callback) { try { callback(error, entry); } catch (_) {} }
+    for (const cb of Array.from(this._graphObservers)) { try { cb(this._taskGraph()); } catch (_) {} }
   }
   async load() {
     const raw = await this.adapter.load();
@@ -11673,12 +11688,21 @@ export class Harness {
       definitions() { return entries.map(([, d]) => d); },
     };
   }
-  _isTerminal(task) { return !!task && task.state && (task.state.status === "terminal" || task.state.status === "completing"); }
+  _isTerminal(task) { return !!task && task.state && task.state.status === "terminal"; }
+  _restartLimit(def) {
+    const raw = this.options && this.options.settings && this.options.settings.restartLimit !== undefined
+      ? this.options.settings.restartLimit
+      : (this.options && this.options.restartLimit !== undefined ? this.options.restartLimit : DEFAULT_RESTART_LIMIT);
+    let limit = Number(raw);
+    if (!Number.isFinite(limit)) limit = DEFAULT_RESTART_LIMIT;
+    limit = Math.floor(limit);
+    return limit < 1 ? 1 : limit;
+  }
   _isIdle() {
     for (const task of Object.values(this.state.tasks)) {
       if (task.background) continue;
       const status = task.state && task.state.status;
-      if (status === "pending" || status === "running" || status === "waiting" || status === "sleeping") return false;
+      if (status !== "terminal") return false;
     }
     return true;
   }
@@ -11717,21 +11741,28 @@ export class Harness {
   }
   async _finalizeTask(key) {
     let resolved = null;
-    const dependents = [];
+    const dependents = new Set();
     await this._withLock(async () => {
-      const task = this.state.tasks[key];
-      if (!task) return;
-      if (task.state.status === "completing") {
-        const liveChildren = Object.values(this.state.tasks).some((t) => t.owner !== undefined && String(t.owner) === key && !this._isTerminal(t));
-        if (liveChildren) return;
-        task.state = { status: "terminal", outcome: task.state.outcome };
-      }
-      if (task.state.status !== "terminal") return;
-      task.endedAt = task.endedAt === undefined ? this._now() : task.endedAt;
-      this._resolveTaskWaiters(key, task);
-      resolved = durableClone(task);
-      for (const other of Object.values(this.state.tasks)) {
-        if (other.state && other.state.status === "waiting") dependents.push(other.id);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const [taskKey, task] of Object.entries(this.state.tasks)) {
+          if (!task || !task.state) continue;
+          if (task.state.status === "completing") {
+            const liveChildren = Object.values(this.state.tasks).some((t) => t && t !== task && t.owner !== undefined && String(t.owner) === taskKey && t.state && t.state.status !== "terminal");
+            if (liveChildren) continue;
+            task.state = { status: "terminal", outcome: task.state.outcome };
+            changed = true;
+          }
+          if (task.state.status === "terminal") {
+            if (task.endedAt === undefined) task.endedAt = this._now();
+            this._resolveTaskWaiters(taskKey, task);
+            if (String(taskKey) === String(key)) resolved = durableClone(task);
+            for (const other of Object.values(this.state.tasks)) {
+              if (other && other.state && other.state.status === "waiting") dependents.add(String(other.id));
+            }
+          }
+        }
       }
       await this.save();
     });
@@ -11827,7 +11858,11 @@ export class Harness {
           let value = memo && typeof memo === "object" && Object.prototype.hasOwnProperty.call(memo, "value") ? memo.value : memo;
           const storedVersion = memo && typeof memo === "object" && memo.version !== undefined ? memo.version : 1;
           const tokenVersion = token && token.version !== undefined ? token.version : storedVersion;
-          if (storedVersion !== tokenVersion && token && typeof token.migrate === "function") value = token.migrate(value, storedVersion);
+          if (storedVersion !== tokenVersion) {
+            if (storedVersion > tokenVersion) throw new Error("Signal " + info.name + " value has version " + storedVersion + ", newer than " + tokenVersion);
+            if (!token || typeof token.migrate !== "function") throw new Error("Signal " + info.name + " has no migration from version " + storedVersion);
+            value = await token.migrate(value, storedVersion);
+          }
           return { kind: "value", value: durableClone(value) };
         });
       },
@@ -11899,20 +11934,26 @@ export class Harness {
     if (policy === "failFast") {
       const failed = records.filter((t) => terminal(t) && t.state.outcome && t.state.outcome.status !== "completed");
       if (failed.length > 0) {
-        for (const t of records) if (t && !terminal(t)) { t.abortRequested = true; }
-        return { ready: true, ended };
+        const abortIds = [];
+        for (const t of records) if (t && !terminal(t)) { t.abortRequested = true; abortIds.push(String(t.id)); }
+        return { ready: true, ended, abortIds };
       }
     }
     return records.length > 0 && records.every(terminal) ? { ready: true, ended } : { ready: false };
   }
   _sleepReady(task) {
     const signals = Array.isArray(task.state.signals) ? task.state.signals : [];
-    const memos = task.memos || {};
+    const memos = task.memos && typeof task.memos === "object" ? task.memos : {};
+    const tokenInfo = (token) => {
+      if (token && typeof token === "object" && token.signal !== undefined) return { name: String(token.signal), key: String(token.key), version: token.version !== undefined ? token.version : 1, memo: token.memo };
+      if (typeof token === "string") { const parts = token.split("/"); return { name: parts[0], key: parts.slice(1).join("/"), version: 1, memo: token }; }
+      return null;
+    };
     for (const token of signals) {
-      let name, key;
-      if (token && typeof token === "object" && token.signal !== undefined) { name = String(token.signal); key = String(token.key); }
-      else if (typeof token === "string") { const parts = token.split("/"); name = parts[0]; key = parts.slice(1).join("/"); }
-      else continue;
+      const rawInfo = tokenInfo(token);
+      if (!rawInfo) continue;
+      const name = rawInfo.name;
+      const key = rawInfo.key;
       const memoName = "pi.signal." + name + "/" + key;
       const memo = memos[memoName];
       if (memo && !memo.expired && !memo.consumed) {
@@ -11922,6 +11963,13 @@ export class Harness {
       if (memo && memo.expired) return { ready: true, wake: { reason: "expired" } };
     }
     if (task.state.until !== undefined && this._now() >= Number(task.state.until)) {
+      for (const token of signals) {
+        const rawInfo = tokenInfo(token);
+        if (!rawInfo) continue;
+        const memoName = "pi.signal." + rawInfo.name + "/" + rawInfo.key;
+        if (!Object.prototype.hasOwnProperty.call(memos, memoName)) memos[memoName] = { version: rawInfo.version, expired: true };
+      }
+      task.memos = memos;
       return { ready: true, wake: { reason: signals.length > 0 ? "expired" : "time" } };
     }
     return { ready: false };
@@ -11932,13 +11980,22 @@ export class Harness {
       let action;
       await this._withLock(async () => {
         const task = this.state.tasks[key];
-        if (!task || this._isTerminal(task)) { action = { kind: "stop" }; return; }
+        if (!task || this._isTerminal(task) || task.state.status === "completing") { action = { kind: "stop" }; return; }
         if (task.abortRequested) {
           if (this._aborting.has(key)) { action = { kind: "stop" }; return; }
+          const abortDef = this._taskDefinition(task);
+          if (!abortDef) {
+            if (task.abortReason === "restart") { action = { kind: "stop" }; return; }
+            task.state = { status: "terminal", outcome: { status: "orphaned", reason: "missing_task" } };
+            task.endedAt = task.endedAt === undefined ? this._now() : task.endedAt;
+            await this.save();
+            action = { kind: "finalize" };
+            return;
+          }
           this._aborting.add(key);
           task.startedAt = task.startedAt === undefined ? this._now() : task.startedAt;
           await this.save();
-          action = { kind: "abort", task, def: this._taskDefinition(task) };
+          action = { kind: "abort", task, def: abortDef };
           return;
         }
         if (task.state.status === "waiting") {
@@ -11947,7 +12004,7 @@ export class Harness {
           const checkpoint = task.state.checkpoint;
           task.state = { status: "pending", checkpoint, wake: { reason: "tasks", ended: state.ended } };
           await this.save();
-          action = { kind: "continue" };
+          action = { kind: "continue", abortIds: state.abortIds || [] };
           return;
         }
         if (task.state.status === "sleeping") {
@@ -11974,7 +12031,15 @@ export class Harness {
         action = { kind: "run", task, def: this._taskDefinition(task) };
       });
       if (!action || action.kind === "stop") return;
-      if (action.kind === "continue") continue;
+      if (action.kind === "finalize") { await this._finalizeTask(key); continue; }
+      if (action.kind === "continue") {
+        for (const abortId of action.abortIds || []) {
+          const ctrl = this._controllers.get(String(abortId));
+          if (ctrl) { try { ctrl.abort(); } catch (_) {} }
+          this._scheduleTask(abortId);
+        }
+        continue;
+      }
       if (action.kind === "abort") { await this._runAbort(key, action.task, action.def); continue; }
       const task = action.task;
       const def = action.def;
@@ -12062,20 +12127,42 @@ export class Harness {
     }
   }
   async _runAbort(key, task, def) {
+    if (!def || typeof def !== "object") {
+      await this._withLock(async () => {
+        const t = this.state.tasks[key];
+        if (!t) return;
+        if (t.state.status !== "terminal") t.state = { status: "terminal", outcome: { status: "orphaned", reason: "missing_task" } };
+        t.endedAt = t.endedAt === undefined ? this._now() : t.endedAt;
+        await this.save();
+      });
+      await this._finalizeTask(key);
+      return;
+    }
     const controller = new AbortController();
     this._controllers.set(key, controller);
     let active = true;
+    let abortFailed = null;
     const runtime = this._makeRuntime(key, task, def, controller, () => active, true);
     try {
       if (def && typeof def.abort === "function") await def.abort(task, runtime, { signal: controller.signal });
-    } catch (error) { this.report(error, { kind: "task_error", task: { id: task.id, kind: task.kind } }); }
+    } catch (error) { abortFailed = error; this.report(error, { kind: "task_error", task: { id: task.id, kind: task.kind } }); }
     finally { active = false; this._controllers.delete(key); }
     this._aborting.delete(key);
     await this._withLock(async () => {
       const t = this.state.tasks[key];
       if (!t) return;
       if (t.state.status !== "terminal" && t.state.status !== "completing") {
-        t.state = { status: "terminal", outcome: { status: "aborted", ...(t.abortReason ? { reason: t.abortReason } : {}) } };
+        if (abortFailed) {
+          t.restarts = (t.restarts || 0) + 1;
+          const limit = this._restartLimit(def);
+          if (t.restarts >= limit) {
+            t.state = { status: "terminal", outcome: { status: "faulted", error: { message: "Abort handler of task " + t.id + " (" + t.kind + ") was cut off " + t.restarts + " times", details: { reason: "restart_limit" } } } };
+          } else {
+            t.state = { status: "terminal", outcome: { status: "aborted", ...(t.abortReason ? { reason: t.abortReason } : {}) } };
+          }
+        } else {
+          t.state = { status: "terminal", outcome: { status: "aborted", ...(t.abortReason ? { reason: t.abortReason } : {}) } };
+        }
       }
       t.endedAt = t.endedAt === undefined ? this._now() : t.endedAt;
       await this.save();
@@ -12150,15 +12237,30 @@ export class Harness {
     await this._withLock(async () => {
       const task = this.state.tasks[String(taskId)];
       if (!task) { result = "not_found"; return; }
-      if (this._isTerminal(task) || task.abortRequested) { result = "closed"; return; }
+      if (this._isTerminal(task) || task.abortRequested || (task.state && task.state.status === "completing")) { result = "closed"; return; }
       const info = this._signalInfo(token, key);
-      if (!info.name || !info.key) { result = "invalid"; return; }
+      if (!info.name || !info.key || String(info.key).includes("/")) { result = "invalid"; return; }
       if (value === undefined) { result = "invalid"; return; }
       try { JSON.stringify(value); } catch (_) { result = "invalid"; return; }
       task.memos = task.memos && typeof task.memos === "object" ? task.memos : {};
+      const version = token && typeof token === "object" && token.version !== undefined ? token.version : 1;
+      if (task.state && task.state.status === "sleeping" && task.state.until !== undefined && this._now() >= Number(task.state.until)) {
+        const listed = Array.isArray(task.state.signals) ? task.state.signals : [];
+        const listedNames = listed.map((item) => {
+          if (item && typeof item === "object" && item.signal !== undefined) return "pi.signal." + String(item.signal) + "/" + String(item.key);
+          if (typeof item === "string") return "pi.signal." + item;
+          return "";
+        });
+        if (listedNames.includes(info.memo) && task.memos[info.memo] === undefined) {
+          task.memos[info.memo] = { version, expired: true };
+          await this.save();
+          result = "closed";
+          return;
+        }
+      }
       const memo = task.memos[info.memo];
       if (memo !== undefined) { if (memo && memo.expired) { result = "closed"; return; } result = "duplicate"; return; }
-      task.memos[info.memo] = { version: token && token.version !== undefined ? token.version : 1, value: durableClone(value) };
+      task.memos[info.memo] = { version, value: durableClone(value) };
       await this.save();
       result = "delivered";
     });
@@ -12167,16 +12269,31 @@ export class Harness {
   }
   async abortTask(id) {
     let result;
+    const affected = new Set();
     await this._withLock(async () => {
-      const task = this.state.tasks[String(id)];
-      if (!task || this._isTerminal(task)) { result = "terminal"; return; }
-      if (!task.abortRequested) task.abortRequested = true;
+      const rootKey = String(id);
+      const root = this.state.tasks[rootKey];
+      if (!root || this._isTerminal(root)) { result = "terminal"; return; }
       result = "marked";
+      const queue = [rootKey];
+      while (queue.length > 0) {
+        const curKey = queue.shift();
+        if (affected.has(curKey)) continue;
+        const task = this.state.tasks[curKey];
+        if (!task || this._isTerminal(task)) continue;
+        affected.add(curKey);
+        if (!task.abortRequested) task.abortRequested = true;
+        for (const child of Object.values(this.state.tasks)) {
+          if (child && child.owner !== undefined && String(child.owner) === curKey && !this._isTerminal(child) && !affected.has(String(child.id))) queue.push(String(child.id));
+        }
+      }
       await this.save();
     });
-    const active = this._controllers.get(String(id));
-    if (active) { try { active.abort(); } catch (_) {} }
-    if (result === "marked") this._scheduleTask(id);
+    for (const key of affected) {
+      const active = this._controllers.get(key);
+      if (active) { try { active.abort(); } catch (_) {} }
+      this._scheduleTask(key);
+    }
     return result;
   }
   async waitForTask(id) {
@@ -12196,17 +12313,45 @@ export class Harness {
   }
   async resume() {
     const ids = [];
+    const faulted = [];
     await this._withLock(async () => {
       for (const [key, task] of Object.entries(this.state.tasks)) {
+        if (!task || !task.state) continue;
         if (task.state.status === "terminal" || task.state.status === "completing") continue;
+        const def = this._taskDefinition(task);
+        const limit = this._restartLimit(def);
         if (task.state.status === "running") {
+          task.restarts = (task.restarts || 0) + 1;
+          if (task.restarts >= limit) {
+            const errorMessage = task.abandonOnRestart
+              ? "Abort handler of task " + task.id + " (" + task.kind + ") was cut off " + task.restarts + " times"
+              : "Task " + task.id + " (" + task.kind + ") was cut off " + task.restarts + " times without progress";
+            task.state = { status: "terminal", outcome: { status: "faulted", error: { message: errorMessage, details: { reason: "restart_limit" } } } };
+            task.endedAt = task.endedAt === undefined ? this._now() : task.endedAt;
+            await this.save();
+            faulted.push({ key, task });
+            continue;
+          }
           if (task.abandonOnRestart) { task.abortRequested = true; task.abortReason = "restart"; }
-          else { task.restarts = (task.restarts || 0) + 1; task.state = { status: "pending", checkpoint: task.state.checkpoint }; }
+          else { task.state = { status: "pending", checkpoint: task.state.checkpoint }; }
+        } else if (task.abortRequested && task.abortReason === "restart") {
+          task.restarts = (task.restarts || 0) + 1;
+          if (task.restarts >= limit) {
+            task.state = { status: "terminal", outcome: { status: "faulted", error: { message: "Abort handler of task " + task.id + " (" + task.kind + ") was cut off " + task.restarts + " times", details: { reason: "restart_limit" } } } };
+            task.endedAt = task.endedAt === undefined ? this._now() : task.endedAt;
+            await this.save();
+            faulted.push({ key, task });
+            continue;
+          }
         }
         ids.push(task.id);
       }
       await this.save();
     });
+    for (const item of faulted) {
+      this.report(new Error(item.task.state.outcome.error.message), { kind: "task_faulted", task: { id: item.task.id, kind: item.task.kind }, reason: "restart_limit" });
+      await this._finalizeTask(item.key);
+    }
     for (const id of ids) this._scheduleTask(id);
   }
   _entriesPage(query, limit, cursor) {

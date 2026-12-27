@@ -321,6 +321,8 @@
   - 复杂 package 依赖解析增强已完成：temporary/builtin/offline/autoload delta、npm/git 批量更新与缺失依赖修复、
     update 匹配与 no-match 建议、installFailures 收集；`tests/test_pi_ext_host.cpp` `p0_extra` 扩至 52 项。
   - Node 后端嵌套 `ctx.executeTool` 已通过异步宿主桥支持。
+  - runToolCall 边缘、pi-durable 调度器状态机/信号/文档 delta 边缘与 package pinned/临时 git 断言已补齐；
+    `p0_extra` 扩至 65 项，验证见 Done.md 2026-12-30。
 
 ## 历史状态（2026-12-26 P0-1/P0-2 批次）
 

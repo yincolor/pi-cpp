@@ -2902,3 +2902,19 @@
 - **测试**：`tests/test_pi_ext_host.cpp` `p0_extra` 从 45 扩至 52 项，新增 builtin、temporary、
   autoload delta、offline、update no-match 建议、npm 批量更新（单次 install + 1.0.0→2.0.0 事件）、
   git 缺失依赖检测断言；`./build/pi-cpp-test-pi-ext` 通过。
+
+## 2026-12-30 — runToolCall / pi-durable 调度器 / package 锁定边缘收尾
+
+- **runToolCall 边缘**：新增 tests/test_pi_ext_host.cpp `run_tool_call_edges` 用例，覆盖 pre-abort（不触发
+  before hook）、before/after hook 抛错、onUpdate Promise 拒绝、prepareArguments 改写参数、
+  missingToolError 抛错透传；`p2` 断言全通过。
+- **pi-durable 调度器与存储边缘**：严格区分 `terminal` 与 `completing`，父任务级联 finalize；
+  `resume()` 强制重启上限并产出 `faulted`（abort handler 重启上限）；abort 缺失定义区分
+  `abandonOnRestart` 与 `orphaned/missing_task`；`abortTask` 级联中止 owned 子任务；
+  `_sleepReady` 对过期 sleep 写入 signal `expired` memo；`readSignal` 校验版本/迁移并要求抛错；
+  `Harness.report()` 记录报告并支持回调；新增文档 delta/rollback/refused 与调度器边界断言，
+  `p0_extra` 扩至 65 项。
+- **package manager 边缘**：新增 pinned npm 包更新跳过与临时 git 刷新相关断言；
+  `./build/pi-cpp-test-pi-ext` 通过。
+- **验证**：`cmake --build build -j2`、`./build/pi-cpp-test-pi-ext`、`ctest --test-dir build --output-on-failure`
+  （12/12）执行；test_pi_ext_host 继续通过。

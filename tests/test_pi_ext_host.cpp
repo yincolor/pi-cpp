@@ -798,6 +798,11 @@ export default function m3Extension(pi) {
         const p0CoreDocRec = await p0CoreStorage.findDocument({ kind: "notes", key: "main", scope: { conversationId: p0CoreMinted } }, "current", {});
         const p0CoreDoc = p0CoreDocRec ? await p0CoreStorage.document(p0CoreDocRec.id, "current", {}) : undefined;
         const p0CoreRefused = await p0CoreStorage.commit([[{ type: "conversation", value: { id: p0CoreMinted } }]]);
+        const p0CoreDocChange = await p0CoreStorage.commit([[{ type: "document.change", id: p0CoreDocRec.id, content: { kind: "delta", version: 2, ops: [{ op: "add", path: "/extra", value: 42 }] } }]]);
+        const p0CoreDocChanged = await p0CoreStorage.document(p0CoreDocRec.id, "current", {});
+        const p0CoreDocDupRefused = await p0CoreStorage.commit([[{ type: "document.create", record: { kind: "notes", key: "main", scope: { conversationId: p0CoreMinted } }, content: { kind: "base", version: 1, value: {} } }]]);
+        const p0CoreDocRetired = await p0CoreStorage.commit([[{ type: "document.retire", id: p0CoreDocRec.id }]]);
+        const p0CoreDocGone = await p0CoreStorage.findDocument({ kind: "notes", key: "main", scope: { conversationId: p0CoreMinted } }, "current", {});
         await p0CoreStorage.close();
         const p0TaskSignal = defineSignal({ name: "pi.test.signal", version: 1 });
         const p0QuickDef = defineTask({
@@ -872,6 +877,77 @@ export default function m3Extension(pi) {
         const p0SignalObj = SubmissionSettled.key("x");
         await p0TaskHarness.close();
         await p0TaskStorage.close();
+        const p0EdgeSignal = defineSignal({ name: "pi.test.edge", version: 1 });
+        const p0MigSignal1 = defineSignal({ name: "pi.test.migrate", version: 1 });
+        const p0MigSignal2 = defineSignal({ name: "pi.test.migrate", version: 2 });
+        const p0MigSignal3 = Object.assign(defineSignal({ name: "pi.test.migrate", version: 3 }), { migrate: async (value, fromVersion) => ({ value, fromVersion }) });
+        const p0ExpireDef = defineTask({
+          name: "edge-expire",
+          initial: () => ({ phase: "wait" }),
+          phases: {
+            wait: async (task, runtime, ctx) => {
+              await runtime.commit(() => ({ status: "sleeping", until: Date.now() + 8, signals: [p0EdgeSignal.key("e")], checkpoint: { phase: "after" } }), ctx);
+            },
+            after: async (task, runtime, ctx) => {
+              const value = await runtime.readSignal(p0EdgeSignal, "e", ctx);
+              await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: value } }), ctx);
+            },
+          },
+        });
+        const p0MigrateDef = defineTask({
+          name: "edge-migrate",
+          initial: () => ({ phase: "wait" }),
+          phases: {
+            wait: async (task, runtime, ctx) => {
+              await runtime.commit(() => ({ status: "sleeping", until: Date.now() + 100000, signals: [p0MigSignal1.key("mk")], checkpoint: { phase: "after" } }), ctx);
+            },
+            after: async (task, runtime, ctx) => {
+              let newerError = "";
+              try { await runtime.readSignal(p0MigSignal1, "mk", ctx); } catch (e) { newerError = String(e && e.message || e); }
+              const value = await runtime.readSignal(p0MigSignal3, "mk", ctx);
+              await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: { newerError, value } } }), ctx);
+            },
+          },
+        });
+        const p0AbortFailDef = defineTask({
+          name: "edge-abort-fail",
+          initial: () => ({ phase: "run" }),
+          phases: { run: async (task, runtime, ctx) => { await runtime.sleepUntil(Date.now() + 100000, { phase: "run" }, ctx); } },
+          abort: async () => { throw new Error("ABORT_FAIL"); },
+        });
+        const p0EdgeStorage = createMemoryStorage();
+        const p0EdgeHarness = await Harness.open(p0EdgeStorage, {
+          conversationId: "conv-edge",
+          registry: createRegistry({ expire: p0ExpireDef, migrate: p0MigrateDef, abortfail: p0AbortFailDef }),
+          settings: { restartLimit: 1 },
+          restartLimit: 1,
+        }, {});
+        const p0ExpireTask = await p0EdgeHarness.startTask("edge-expire", {});
+        const p0ExpireDone = await p0EdgeHarness.waitForTask(p0ExpireTask.id);
+        const p0ExpiredSignalResult = await p0EdgeHarness.signal(p0ExpireTask.id, p0EdgeSignal, "e", { late: true }, {});
+        const p0MigrateTask = await p0EdgeHarness.startTask("edge-migrate", {});
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const p0MigDelivered = await p0EdgeHarness.signal(p0MigrateTask.id, p0MigSignal2, "mk", { x: 7 }, {});
+        const p0MigrateDone = await p0EdgeHarness.waitForTask(p0MigrateTask.id);
+        const p0AbortFailTask = await p0EdgeHarness.startTask("edge-abort-fail", {});
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await p0EdgeHarness.abortTask(p0AbortFailTask.id);
+        const p0AbortFailDone = await p0EdgeHarness.waitForTask(p0AbortFailTask.id);
+        await p0EdgeHarness.close();
+        await p0EdgeStorage.close();
+        let p0PinnedResult = null;
+        {
+          const p0PinnedAgent = path.join(p0Root, "pinned-agent");
+          const p0PinnedPkg = path.join(p0PinnedAgent, "npm", "node_modules", "pinnedpkg");
+          fs.mkdirSync(p0PinnedPkg, { recursive: true });
+          fs.writeFileSync(path.join(p0PinnedPkg, "package.json"), JSON.stringify({ name: "pinnedpkg", version: "1.0.0" }));
+          fs.writeFileSync(path.join(p0PinnedAgent, "settings.json"), JSON.stringify({ packages: ["npm:pinnedpkg@1.0.0"] }));
+          const p0PinnedDpm = new DefaultPackageManager({ cwd: p0Root, agentDir: p0PinnedAgent, projectTrusted: false });
+          let p0PinnedRunCalled = false;
+          p0PinnedDpm._run = () => { p0PinnedRunCalled = true; return { stdout: "\"2.0.0\"\n", stderr: "" }; };
+          const p0PinnedUpdates = await p0PinnedDpm.checkForAvailableUpdates();
+          p0PinnedResult = { updates: p0PinnedUpdates.length, run: p0PinnedRunCalled };
+        }
         const p0PkgSettings = new SettingsManager(p0Root, path.join(p0Root, "agent"), { projectTrusted: false });
         p0PkgSettings.setPackages(["npm:demo-pkg"]);
         const p0UserSettings = JSON.parse(String(fs.readFileSync(path.join(p0Root, "agent", "settings.json"), "utf-8")));
@@ -1178,6 +1254,19 @@ export default function m3Extension(pi) {
           p0NoMatchError.includes("No matching package found for github.com/example/no-such-pkg") && p0NoMatchError.includes("Did you mean https://github.com/example/no-such-pkg"),
           p0BatchInstallCalls.length === 1 && p0BatchInstallCalls[0].length === 2 && p0BatchVersions[0] === "2.0.0" && p0BatchVersions[1] === "2.0.0" && p0BatchResultMessages.length === 2 && p0BatchResultMessages.every((message) => message.includes("1.0.0 -> 2.0.0")),
           p0GitDepsMissingBefore === true && p0GitDepsMissingAfter === false,
+          p0CoreDocChange && p0CoreDocChange.kind === "stored",
+          !!p0CoreDocChanged && p0CoreDocChanged.value.count === 1 && p0CoreDocChanged.value.extra === 42,
+          p0CoreDocDupRefused && p0CoreDocDupRefused.kind === "refused",
+          p0CoreDocRetired && p0CoreDocRetired.kind === "stored" && p0CoreDocGone === undefined,
+          !!p0CoreDocRec && p0CoreDocRec.id === 2,
+          p0ExpireDone.state.outcome.status === "completed" && p0ExpireDone.state.outcome.result && p0ExpireDone.state.outcome.result.kind === "expired",
+          p0ExpiredSignalResult === "closed",
+          p0MigDelivered === "delivered" && p0MigrateDone.state.outcome.status === "completed",
+          p0MigrateDone.state.outcome.result && p0MigrateDone.state.outcome.result.newerError.includes("newer than"),
+          p0MigrateDone.state.outcome.result && p0MigrateDone.state.outcome.result.value && p0MigrateDone.state.outcome.result.value.kind === "value" && p0MigrateDone.state.outcome.result.value.value.fromVersion === 2 && p0MigrateDone.state.outcome.result.value.value.value.x === 7,
+          p0AbortFailDone.state.outcome.status === "faulted" && p0AbortFailDone.state.outcome.error && p0AbortFailDone.state.outcome.error.details && p0AbortFailDone.state.outcome.error.details.reason === "restart_limit" && p0AbortFailDone.state.outcome.error.message.includes("Abort handler of task"),
+          p0PinnedResult && p0PinnedResult.updates === 0,
+          p0PinnedResult && p0PinnedResult.run === false,
         ];
         out.p0 = [
           p0DirLoaded.skills.length, p0DirLoaded.skills[0] && p0DirLoaded.skills[0].name,
@@ -1384,6 +1473,43 @@ export default function m3Extension(pi) {
           rtcAfterNull.result.usage && rtcAfterNull.result.usage.input,
           rtcAfterNull.isError, rtcAfterChanged.result.structuredContent === undefined,
           contentText(rtcAfterChanged.result.content), contentText(rtcContextOnly.result.content),
+        ];
+        let rtcEdgeBeforeCalled = false;
+        const rtcEdgeAbort = new AbortController();
+        rtcEdgeAbort.abort("pre");
+        const rtcEdgePre = await runToolCall({ type: "toolCall", id: "rtc9", name: "rtc_tool", arguments: { n: 1, tags: [], mode: "fast" } }, {
+          tools: [rtcTool], signal: rtcEdgeAbort.signal, beforeToolCall: async () => { rtcEdgeBeforeCalled = true; },
+        });
+        const rtcEdgeBeforeThrow = await runToolCall({ type: "toolCall", id: "rtc10", name: "rtc_tool", arguments: { n: 1, tags: [], mode: "fast" } }, {
+          tools: [rtcTool], beforeToolCall: async () => { throw new Error("BEFORE_THROW"); },
+        });
+        const rtcEdgeAfterThrow = await runToolCall({ type: "toolCall", id: "rtc11", name: "after_tool", arguments: {} }, {
+          tools: [rtcAfterTool], afterToolCall: async () => { throw new Error("AFTER_THROW"); },
+        });
+        const rtcEdgeUpdateThrow = await runToolCall({ type: "toolCall", id: "rtc12", name: "rtc_tool", arguments: { n: 1, tags: [], mode: "fast" } }, {
+          tools: [rtcTool], onUpdate: () => { throw new Error("UPDATE_FAIL"); },
+        });
+        const rtcEdgePrepareTool = {
+          name: "prepare_tool",
+          parameters: { type: "object", properties: { n: { type: "integer" } }, required: ["n"], additionalProperties: false },
+          prepareArguments() { return { n: 99 }; },
+          async execute(id, params) { return { content: [{ type: "text", text: String(params.n) }], details: {} }; },
+        };
+        let rtcEdgeBeforeArgs = null;
+        const rtcEdgePrepare = await runToolCall({ type: "toolCall", id: "rtc13", name: "prepare_tool", arguments: { n: 1 } }, {
+          tools: [rtcEdgePrepareTool], beforeToolCall: async ({ args }) => { rtcEdgeBeforeArgs = args.n; },
+        });
+        let rtcEdgeMissingThrow = "";
+        try {
+          await runToolCall({ type: "toolCall", id: "rtc14", name: "nope", arguments: {} }, { tools: [], missingToolError: () => { throw new Error("MISSING_THROW"); } });
+        } catch (e) { rtcEdgeMissingThrow = String(e && e.message || e); }
+        out.run_tool_call_edges = [
+          contentText(rtcEdgePre.result.content), rtcEdgePre.isError, rtcEdgeBeforeCalled === false,
+          contentText(rtcEdgeBeforeThrow.result.content), rtcEdgeBeforeThrow.isError,
+          contentText(rtcEdgeAfterThrow.result.content), rtcEdgeAfterThrow.isError, typeof rtcEdgeAfterThrow.durationMs,
+          contentText(rtcEdgeUpdateThrow.result.content), rtcEdgeUpdateThrow.isError,
+          contentText(rtcEdgePrepare.result.content), rtcEdgeBeforeArgs,
+          rtcEdgeMissingThrow,
         ];
         out.sdk_compat = [
           cloned.a[1].b, th.fg("text", "hi"), contentText([{ type: "text", text: "a" }, { type: "text", text: "b" }], ","),
@@ -1786,7 +1912,7 @@ export default function m3Extension(pi) {
                   ah[2].asString() == "call:ctx_tool,result:ctx_tool" && ah[3].asBool(),
               "pi-agent-core AgentHarness/InMemorySessionRepo hooks");
         const auto& p0x = parsed.at("p0_extra").asArray();
-        bool p0ExtraAllTrue = p0x.size() == 52;
+        bool p0ExtraAllTrue = p0x.size() == 65;
         for (const auto& item : p0x) p0ExtraAllTrue = p0ExtraAllTrue && item.isBool() && item.asBool();
         check(p0ExtraAllTrue, "P0 extension durable/packages/MCP/sqlite extras");
         const auto& p0 = parsed.at("p0").asArray();
@@ -1854,6 +1980,15 @@ export default function m3Extension(pi) {
                   rtc[20].asInt() == 1 && !rtc[21].asBool() && rtc[22].asBool() &&
                   rtc[23].asString() == "changed" && rtc[24].asString() == "orig",
               "P2 runToolCall/validation edge precision");
+        const auto& rtce = parsed.at("run_tool_call_edges").asArray();
+        check(rtce.size() == 13 &&
+                  rtce[0].asString() == "Operation aborted" && rtce[1].asBool() && rtce[2].asBool() &&
+                  rtce[3].asString().find("BEFORE_THROW") != std::string::npos && rtce[4].asBool() &&
+                  rtce[5].asString().find("AFTER_THROW") != std::string::npos && rtce[6].asBool() && rtce[7].asString() == "number" &&
+                  rtce[8].asString().find("UPDATE_FAIL") != std::string::npos && rtce[9].asBool() &&
+                  rtce[10].asString() == "99" && rtce[11].asInt() == 99 &&
+                  rtce[12].asString().find("MISSING_THROW") != std::string::npos,
+              "runToolCall edge: pre-abort/hook throw/after throw/update reject/prepareArguments/missingToolError");
         const auto& p2p = parsed.at("p2_proxy").asArray();
         check(p2p.size() == 15 &&
                   p2p[0].asString().find("start|toolcall_start|toolcall_delta|toolcall_end|done") != std::string::npos &&

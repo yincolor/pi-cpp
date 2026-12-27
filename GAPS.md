@@ -50,7 +50,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   手动 compact 后台线程与 abort、tool_search 加载状态持久化（`pi.tool-search-loaded`）、
   JSON Schema `dependentRequired`/`dependentSchemas`/`contains`/`propertyNames` 等。
 - 仍缺：**真实账号/provider 实机验收**（已建 opt-in 脚本 `scripts/real_provider_e2e.py`，待真实
-  key/账号执行）、部分 provider compat/错误分类、扩展 SDK 边缘（packages 远端/临时刷新边缘）、Node 后端
+  key/账号执行）、部分 provider compat/错误分类、扩展 SDK 边缘（真实 npm/git 远端临时刷新实机验收）、Node 后端
   Windows 实机验收（GitHub Actions Windows portable CI 已通过；macOS CI 已按需求移除）、预编译发布与
   自研 packages 远程能力；MCP CIMD/step-up/外部登录重连/removeServer 清理/结构化 `mcp list --json`
   已补齐（P0-7），RPC `/share`/`/bug`/`/trust` 与跨平台 CI 已补齐。
@@ -185,7 +185,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   provider 错误分类剩余边缘（Azure/Google 错误边界）；Cloudflare/Bedrock cache/strict 与
   Anthropic/Bedrock strict-tool fallback/response-failure 诊断已在后续批次补齐。
 - 压缩/分支：branchSummary 模型覆盖、摘要调用强制 disable prompt cache、provider 级重试更多边界。
-- 扩展事件剩余：packages 远端/临时刷新边缘与 marketplace 尚未接入。
+- 扩展事件剩余：packages 复杂依赖解析/临时刷新/离线/autoload delta/pinned 跳过已补齐；marketplace 与真实远端 npm/git 实机验收仍待完成。
 - 模型/设置边缘：`packages` 设置数组、`builtin:` 扩展名、TUI settings 完整分类、`bash.path` 旧键。
 - TUI：粘贴图片、终端实机验收、扩展 select 搜索框/长列表交互。
 
