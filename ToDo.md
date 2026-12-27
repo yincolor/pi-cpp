@@ -1,7 +1,7 @@
 # pi-cpp ToDo（会话交接快照）
 
 > Goal 见 `Goal.md`（保持不变）；完成历史见 `Done.md`（追加-only）。
-> 基线：构建无告警；`ctest --test-dir build --output-on-failure` 12/12（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc）；`compare_rpc.py` 0 diff。
+> 基线：构建无告警；`ctest --test-dir build --output-on-failure` 13/13（sse/js_module/js_loop/ts_strip/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc/rpc_conformance）；`compare_rpc.py` 0 diff。
 
 ## 最新状态（2026-12-27 扩展 SDK：flags / shortcuts / activeTools / tree label）
 
@@ -517,12 +517,13 @@
 
 ### 已知限制
 
-- `@earendil-works/pi-durable` 仅提供描述符/Entry/错误类/策略常量，`Harness`/`configure`/存储调度入口
-  明确抛 `ERR_PI_UNSUPPORTED`（无真实持久化/任务调度）；`pi-coding-agent` 的 `AgentSession`/`ModelRuntime`/
+- `@earendil-works/pi-durable` 已实现真实持久化（memory/jsonl/sqlite/IndexedDB/store）、`Harness`/`configure`/
+  存储调度、signal/transcript 与 `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 子路径；
+  `NodeExecutionEnv.watch` 等少量平台细节仍为不支持/近似。`pi-coding-agent` 的 `AgentSession`/`ModelRuntime`/
   `SessionManager` 已接入宿主 `sdk.streamSimple` + `streamStart/Poll/Abort/Dispose/Continue` 与工具桥接
   （增量流式事件与请求级 abort），`onPayload` 负载改写与 `onResponse` 真实 HTTP 状态/头已透传到 C++
   适配器，`samplingParams`/`cacheRetention`/`metadata`/`timeoutMs` 已被宿主消费；`compact/reload/
-  extension bindings` 与内建工具 cwd 仍有轻量近似；
+  extension bindings` 与内建工具 cwd 已补齐；
   `@onkernel/browser-loop` 依赖原生 `sharp` addon，QuickJS 明确拒绝，需系统 Node/原生扩展后端；
   Node 后端已补无扩展名 TS 解析与 TS transform，若可选 `sharp` 平台包未安装仍会在原生导入处失败。
 - 已加载包的命令/tool 运行级验收：`--runtime-smoke` 做只读 RPC（get_state/get_messages/
@@ -570,8 +571,7 @@
   `estimateTokens`/`shouldCompact`/`truncate*`/`parseArgs`/`parseSessionEntries`/`parseFrontmatter`/
   `stripFrontmatter`/`formatReadLineRange`/`formatSize`/`withFileMutationQueue`、8 个 `is*ToolResult`/
   `isToolCallEventType`、`resizeImage`/`convertToPng`/`formatDimensionNote`、`Theme`（简化）/
-  `createEventBus`/`ProjectTrustStore`（持久化）。仍为近似：`AgentSession` session resume/extension
-  bindings 细节（内建工具 cwd 已按 session/上下文传递）；SDK 子路径模块/别名及 isModelType 等值导出已补齐（pi-ai models/providers/utils、pi-durable 全子路径、pi-codemode/pi-mcp、@mariozechner/* 别名）；此前缺失的 `DefaultPackageManager.resolve`、
+  `createEventBus`/`ProjectTrustStore`（持久化）。`AgentSession` reload/extension bindings 与内建工具 cwd 已补齐（保留少量 session resume 细节近似）；SDK 子路径模块/别名及 isModelType 等值导出已补齐（pi-ai models/providers/utils、pi-durable 全子路径、pi-schema/formats、pi-telemetry/render、pi-mcp config-schema/oauth/testing、pi-codemode、@mariozechner/* 别名）；此前缺失的 `DefaultPackageManager.resolve`、
   完整 `createMcpExtension` 资源/管理器与 codemode 实际执行已补齐（codemode 现为独立 worker 执行）；
   核心已内置独立 `codemode` 工具（worker、store、settings、提示词段），MCP 默认 exposure 已改为
   `codemode` 并自动激活。
@@ -590,7 +590,7 @@
   Result 等约 60+ type-only）：ts-strip 剥离，非实质差距。
 - ✅ RPC 模式 SDK 兼容（2026-12-31）：`@earendil-works/pi-coding-agent/rpc-entry` 与 `RpcClient`
   已补齐（全部命令方法、事件监听、请求超时、退出错误、JSONL 行读取与 U+2028 安全）；
-  `scripts/rpc_conformance.py` + 3 组 fixtures 覆盖全部 33 命令与扩展 UI 并纳入 ctest；
+  `scripts/rpc_conformance.py` + 5 组 fixtures 覆盖全部 33 命令、错误路径与扩展 UI 取消/全量并纳入 ctest；
   扩展 UI 细节（pre-abort、input timeout、notify/status/widget 可选字段省略、pasteToEditor）已对齐。
 - B4 明确不做：modes（`InteractiveMode`/`runPrintMode`/`runRpcMode`/`main`/
   `JsonAgentSessionEvent`）、TUI 深度组件库与主题（`LoginDialogComponent`/`FooterComponent`/

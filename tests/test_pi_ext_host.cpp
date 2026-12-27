@@ -296,12 +296,22 @@ import * as aiEventStream from "@earendil-works/pi-ai/utils/event-stream";
 import * as aiSse from "@earendil-works/pi-ai/utils/sse";
 import * as aiAliasModels from "@mariozechner/pi-ai/models";
 import * as durableEnv from "@earendil-works/pi-durable/env";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { DurableObjectSqliteDatabase, openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import * as durableTesting from "@earendil-works/pi-durable/testing";
 import * as durableImagesFit from "@earendil-works/pi-durable/images/fit";
 import * as durableCodemode from "@earendil-works/pi-durable/codemode";
 import * as durableTools from "@earendil-works/pi-durable/tools";
 import * as codemodePkg from "@earendil-works/pi-codemode";
 import * as mcpPkg from "@earendil-works/pi-mcp";
+import * as mcpConfigSchema from "@earendil-works/pi-mcp/config-schema";
+import * as mcpOauth from "@earendil-works/pi-mcp/oauth";
+import * as mcpTesting from "@earendil-works/pi-mcp/testing";
+import * as piSchema from "@earendil-works/pi-schema";
+import * as piSchemaFormats from "@earendil-works/pi-schema/formats";
+import * as piTelemetry from "@earendil-works/pi-telemetry";
+import * as piTelemetryRender from "@earendil-works/pi-telemetry/render";
+import { CombinedAutocompleteProvider } from "@earendil-works/pi-tui";
 import pkgJsonAi from "@earendil-works/pi-ai/package.json";
 import { ERR_PI_UNSUPPORTED, UNSUPPORTED_MODULES, UNSUPPORTED_APIS, DIFFERENCES, unsupportedError } from "pi:unsupported";
 
@@ -1097,6 +1107,122 @@ export default function m3Extension(pi) {
         const p0ActiveAfter = p0Session.getActiveToolNames();
         const p0CompactResult = await p0Session.compact("keep key facts");
         const p0EntriesAfter = p0SessionManager.getEntries();
+        // P0 item7: durable env/env-node/images-fit/sqlite-cloudflare/testing helpers.
+        const p0Item7Dir = path.join(p0Root, "item7-env");
+        fs.mkdirSync(p0Item7Dir, { recursive: true });
+        const p0EnvNode = new NodeExecutionEnv({ cwd: p0Item7Dir });
+        const p0EnvWrite = await p0EnvNode.writeFile("a.txt", "one\ntwo\n", {});
+        const p0EnvRead = await p0EnvNode.readTextFile("a.txt", {});
+        const p0EnvLines = await p0EnvNode.readTextLines("a.txt", {}, {});
+        const p0EnvAppend = await p0EnvNode.appendFile("a.txt", "three\n", {});
+        const p0EnvInfo = await p0EnvNode.fileInfo("a.txt", {});
+        const p0EnvList = await p0EnvNode.listDir(".", {});
+        const p0EnvMissing = await p0EnvNode.readTextFile("nope.txt", {});
+        const p0EnvBinaryWrite = await p0EnvNode.writeFile("b.bin", new Uint8Array([1, 2, 3]), {});
+        const p0EnvBinary = await p0EnvNode.readBinaryFile("b.bin", {});
+        const p0EnvDir = await p0EnvNode.createDir("sub/dir", { recursive: true }, {});
+        const p0EnvExists = await p0EnvNode.exists("sub/dir", {});
+        const p0EnvExecOut = [];
+        const p0EnvExec = await p0EnvNode.exec(["/bin/echo", "hello"], { onOutput: (chunk, ctx, meta) => p0EnvExecOut.push(meta.stream + ":" + String(chunk).trim()) }, {});
+        const p0EnvRemove = await p0EnvNode.remove("sub", { recursive: true, force: true }, {});
+        const p0EnvDecoder = new durableEnv.StreamDecoder();
+        const p0EnvBomText = p0EnvDecoder.end(new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69]));
+        const p0EnvScanner = new durableEnv.LineScanner();
+        const p0EnvScan = [...p0EnvScanner.push("a\nb"), ...p0EnvScanner.flush()];
+        const p0Item7FileError = new durableEnv.FileError("not_found", "missing", "x");
+        const p0Item7ExecError = new durableEnv.ExecutionError("timeout", "slow");
+        const p0FitBytes = new Uint8Array([1, 2, 3]);
+        const p0FitProcessor = { async prepare(bytes, mimeType, limits) {
+          if (mimeType === "image/gif") return undefined;
+          if (mimeType === "image/jpeg") return { data: "BAUG", mimeType: "image/png", convertedFrom: "image/jpeg", resized: { from: { width: 4000, height: 2000 }, to: { width: 2000, height: 1000 } } };
+          return { data: Buffer.from(bytes).toString("base64"), mimeType };
+        } };
+        const p0FitOmitted = await durableImagesFit.fitImage(p0FitBytes, "image/gif", { maxWidth: 2000, maxHeight: 2000, maxBytes: 100 }, p0FitProcessor);
+        const p0FitFitted = await durableImagesFit.fitImage(p0FitBytes, "image/jpeg", { maxWidth: 2000, maxHeight: 2000, maxBytes: 100 }, p0FitProcessor);
+        const p0FitUnchanged = await durableImagesFit.fitImages([{ type: "image", data: Buffer.from(p0FitBytes).toString("base64"), mimeType: "image/png" }], {}, p0FitProcessor);
+        const p0FitChanged = await durableImagesFit.fitImages([{ type: "image", data: "AQID", mimeType: "image/jpeg" }, { type: "text", text: "t" }], {}, p0FitProcessor);
+        const p0FitExtension = durableImagesFit.createFitImagesExtension(p0FitProcessor);
+        const p0CfNative = new DatabaseSync(":memory:");
+        const p0CfCursor = (rows) => { let idx = 0; return { next() { return idx < rows.length ? { done: false, value: rows[idx++] } : { done: true, value: undefined }; }, toArray() { return rows.slice(idx); } }; };
+        const p0CfWrap = {
+          sql: { exec(sql, ...params) {
+            const text = String(sql);
+            const query = /^\s*(SELECT|WITH|PRAGMA)\b/i.test(text);
+            if (query) {
+              const stmt = p0CfNative.prepare(text);
+              const rows = params.length ? stmt.all(...params) : stmt.all();
+              return p0CfCursor(Array.from(rows));
+            }
+            if (params.length) p0CfNative.prepare(text).run(...params); else p0CfNative.exec(text);
+            return p0CfCursor([]);
+          } },
+          async transaction(callback) { p0CfNative.exec("BEGIN"); try { const res = await callback(); p0CfNative.exec("COMMIT"); return res; } catch (err) { try { p0CfNative.exec("ROLLBACK"); } catch (_) {} throw err; } },
+        };
+        const p0CfStorage = await openDurableObjectSqliteStorage(p0CfWrap, { prefix: "p0_cf", closeDb: false });
+        await p0CfStorage.write("cfk", { v: 11 });
+        const p0CfRead = await p0CfStorage.read("cfk");
+        const p0CfDocRev = await p0CfStorage.putDocument(1, "doc1", { count: 4 });
+        const p0CfDoc = await p0CfStorage.getDocument(1, "doc1");
+        const p0CfAsync = new DurableObjectSqliteDatabase(p0CfWrap);
+        await p0CfAsync.exec("CREATE TABLE IF NOT EXISTS p0_cf_async (id INTEGER PRIMARY KEY, name TEXT)");
+        await p0CfAsync.run("INSERT INTO p0_cf_async (name) VALUES (?)", "n1");
+        const p0CfRunCount = await p0CfAsync.runCounted("UPDATE p0_cf_async SET name = ? WHERE id = ?", "n2", 1);
+        const p0CfRow = await p0CfAsync.get("SELECT name FROM p0_cf_async WHERE id = ?", 1);
+        const p0CfAll = await p0CfAsync.all("SELECT name FROM p0_cf_async");
+        const p0CfTx = await p0CfAsync.transaction(async (tx) => { await tx.run("INSERT INTO p0_cf_async (name) VALUES (?)", "tx"); const row = await tx.get("SELECT COUNT(*) AS count FROM p0_cf_async"); return row.count; });
+        await p0CfAsync.close();
+        let p0CfClosed = false;
+        try { await p0CfAsync.get("SELECT 1"); } catch (err) { p0CfClosed = String(err && err.message || err).includes("closed"); }
+        p0CfNative.close();
+        const p0ReloadEvents = [];
+        const p0ReloadFactory = (pi) => {
+          pi.on("session_start", (event) => { p0ReloadEvents.push("start:" + event.reason); });
+          pi.on("session_shutdown", (event) => { p0ReloadEvents.push("shutdown:" + event.reason); });
+        };
+        const p0ReloadSession = new AgentSession({
+          cwd: process.cwd(), sessionManager: SessionManager.inMemory(process.cwd()), model: sdkModel,
+          streamFn: makeSessionStream("RELOAD-SUMMARY"), extensionFactories: [p0ReloadFactory],
+          settingsManager: SettingsManager.inMemory({}, {}), tools: [],
+        });
+        await p0ReloadSession.bindExtensions({ mode: "print", uiContext: {}, commandContextActions: {} });
+        const p0ReloadBound = p0ReloadSession.extensionsBound === true && !!p0ReloadSession.extensionBindings && p0ReloadSession.extensionBindings.mode === "print";
+        await p0ReloadSession.reload();
+        const p0ReloadOk = p0ReloadBound && p0ReloadEvents.join("|") === "start:startup|shutdown:reload|start:reload";
+        const p0Acp = new CombinedAutocompleteProvider([{ name: "help", description: "help" }], process.cwd());
+        const p0AcpOk = typeof p0Acp.getSuggestions === "function" && typeof p0Acp.applyCompletion === "function";
+        const p0SchemaObj = piSchema.obj({ name: piSchema.str(), age: piSchema.opt(piSchema.int()) });
+        const p0SchemaValidator = piSchema.compile(p0SchemaObj);
+        const p0SchemaOk = p0SchemaValidator.Check({ name: "a" }) === true && p0SchemaValidator.Check({ age: 1 }) === false && p0SchemaValidator.Check({ name: "a", age: 2 }) === true && piSchemaFormats.formats.email("a@b.co") === true && piSchemaFormats.formats.email("bad") === false;
+        const p0TelCtx = new piTelemetry.InMemoryTelemetryContext();
+        const p0TelResult = await p0TelCtx.startSpan({ name: "op", attributes: { a: 1 } }, (span) => { span.addEvent("ev", { x: 2 }); span.setStatus({ status: "ok" }); return 5; });
+        const p0TelOk = p0TelResult === 5 && p0TelCtx.spans.length === 1 && piTelemetry.defineTelemetrySchema({ version: 1, spans: {} }).version === 1 && typeof piTelemetry.telemetryNow() === "number" && piTelemetryRender.renderTrace(p0TelCtx.spans).includes("op");
+        const p0McpPair = mcpTesting.createInMemoryTransportPair();
+        let p0McpPairGot = null;
+        p0McpPair.client.onMessage((message) => { p0McpPairGot = message; });
+        await p0McpPair.server.send({ hello: 1 });
+        const p0Mcp8Ok = typeof mcpPkg.McpClient === "function" && typeof mcpPkg.McpError === "function" && mcpPkg.STATELESS_PROTOCOL_VERSION === "2026-07-28" && mcpPkg.LATEST_PROTOCOL_VERSION === "2025-11-25" && !!mcpConfigSchema.mcpOAuthProperties && typeof mcpOauth.startMcpSignIn === "function" && !!p0McpPairGot && p0McpPairGot.hello === 1;
+        const p0Exp = (actual, message) => ({
+          toBeTruthy() { if (!actual) throw new Error(message || "expected truthy"); },
+          toBe(expected) { if (actual !== expected) throw new Error("expected " + expected + " got " + actual); },
+          toEqual(expected) { if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("expected equal"); },
+          toMatchObject(expected) { for (const key of Object.keys(expected)) if (JSON.stringify(actual && actual[key]) !== JSON.stringify(expected[key])) throw new Error("expected match"); },
+          toBeGreaterThan(expected) { if (!(actual > expected)) throw new Error("expected greater"); },
+          get rejects() { return { async toThrow(part) { let threw = false; try { await actual(); } catch (err) { threw = true; if (part !== undefined && !String(err && err.message || err).includes(part)) throw new Error("wrong rejection"); } if (!threw) throw new Error("expected rejection"); } }; },
+        });
+        const p0Assertions = durableTesting.createExpectAssertions(p0Exp);
+        p0Assertions.ok(true); p0Assertions.strictEqual(2, 2); p0Assertions.deepEqual({ a: 1 }, { a: 1 }); p0Assertions.partialDeepEqual({ a: 1, b: 2 }, { a: 1 }); p0Assertions.greaterThan(3, 2);
+        let p0AssertRejects = false;
+        try { await p0Assertions.rejects(async () => { throw new Error("boom"); }, "boom"); p0AssertRejects = true; } catch (_) {}
+        let p0CommitStored;
+        try { p0CommitStored = await durableTesting.commitWrites({ async commit(batches, cb) { cb(0, 5); return { kind: "stored" }; } }, [{ type: "conversation", value: { id: 1 } }], {}); } catch (_) {}
+        let p0CommitRefused = false;
+        try { await durableTesting.commitWrites({ async commit() { return { kind: "refused", refused: new Error("dup") }; } }, [], {}); } catch (err) { p0CommitRefused = String(err && err.message || err) === "dup"; }
+        const p0ConfCases = durableTesting.createStorageConformance({ assertions: p0Assertions, withStorage: async () => {} });
+        const p0EnvConfCases = durableTesting.createEnvConformance({ assertions: p0Assertions, withEnv: async () => {} });
+        let p0RegCount = 0;
+        durableTesting.registerStorageConformance({ describe(name, fn) { fn(); }, it() { p0RegCount++; }, expect: p0Exp }, "test", async () => {});
+        let p0RegEnvCount = 0;
+        durableTesting.registerEnvConformance({ describe(name, fn) { fn(); }, it() { p0RegEnvCount++; }, expect: p0Exp }, "test", async () => {});
         fs.rmSync(p0Root, { recursive: true, force: true });
         // P1 extension runtime/loader/runner/model resolver/AgentSessionRuntime/diff/mime.
         const p1Root = path.join(process.cwd(), "p1-sdk-test");
@@ -1293,10 +1419,21 @@ export default function m3Extension(pi) {
           (() => { const decoder = new aiSse.SseDecoder(); const events = decoder.decode("event: delta\ndata: hi\n\n"); return events.length === 1 && events[0].data === "hi" && events[0].event === "delta"; })(),
           durableEnv.ok(1).ok === true && durableEnv.ok(1).value === 1 && durableEnv.err("e").error === "e" && durableEnv.toError("x") instanceof Error,
           typeof durableTesting.createExpectAssertions === "function" && Array.isArray(durableTesting.STORAGE_READ_BENCHMARKS) && typeof durableImagesFit.fitImage === "function",
+          p0EnvWrite.ok && p0EnvRead.ok && p0EnvRead.value === "one\ntwo\n" && p0EnvLines.ok && p0EnvLines.value.length === 2 && p0EnvAppend.ok && p0EnvInfo.ok && p0EnvInfo.value.kind === "file" && p0EnvInfo.value.size === 14 && p0EnvList.ok && p0EnvList.value.some((entry) => entry.name === "a.txt") && !p0EnvMissing.ok && p0EnvMissing.error.code === "not_found",
+          p0EnvBinaryWrite.ok && p0EnvBinary.ok && p0EnvBinary.value.length === 3 && p0EnvBinary.value[1] === 2 && p0EnvDir.ok && p0EnvExists.ok && p0EnvExists.value === true && p0EnvRemove.ok && p0EnvExec.ok && p0EnvExec.value.exitCode === 0,
+          p0EnvBomText === "hi" && p0EnvScan.length === 2 && p0EnvScan[0].text === "a" && p0EnvScan[0].terminated === true && p0EnvScan[1].text === "b" && p0EnvScan[1].terminated === false && p0Item7FileError.code === "not_found" && p0Item7FileError.path === "x" && p0Item7ExecError.code === "timeout",
+          p0FitOmitted.kind === "omitted" && p0FitOmitted.note.includes("image/gif") && p0FitFitted.kind === "fitted" && p0FitFitted.image.mimeType === "image/png" && p0FitFitted.image.data === "BAUG" && p0FitFitted.notes.length === 2 && p0FitUnchanged.kind === "unchanged" && p0FitChanged.kind === "fitted" && p0FitChanged.content.length === 2 && p0FitChanged.notes.length === 2 && p0FitExtension && p0FitExtension.name === "fit-images",
+          p0CfRead && p0CfRead.v === 11 && p0CfDocRev === 1 && p0CfDoc && p0CfDoc.count === 4 && p0CfRunCount === 1 && p0CfRow && p0CfRow.name === "n2" && p0CfAll.length === 1 && p0CfTx === 2 && p0CfClosed === true,
+          p0AssertRejects === true && p0CommitStored === 5 && p0CommitRefused === true && p0ConfCases.length === 2 && p0EnvConfCases.length === 2 && p0RegCount === 2 && p0RegEnvCount === 2 && durableTesting.storageBenchmarkPrimaryRecordCount(durableTesting.TIMING_SCALE) > 0,
           durableCodemode.CODEMODE_TOOL_NAME === "codemode" && durableCodemode.DEFAULT_CODEMODE_INLINE_BUDGET === 8192 && typeof durableCodemode.createCodemodeExtension === "function",
           !!durableTools.DEFAULT_IMAGE_LIMITS && durableTools.DEFAULT_IMAGE_LIMITS.maxBytes > 0 && typeof durableTools.createReadTool === "function",
           codemodePkg.CODEMODE_TOOL_NAME === "codemode" && codemodePkg.comparableName("Foo-Bar") === "foo_bar" && codemodePkg.toCodemodeIdentifier("a b") === "a_b",
           mcpPkg.mcpNamespace("srv") === "mcp__srv" && typeof mcpPkg.createMcpExtension === "function" && typeof mcpPkg.createMcpToolName("srv", "tool") === "string",
+          p0ReloadOk,
+          p0AcpOk,
+          p0SchemaOk,
+          p0TelOk,
+          p0Mcp8Ok,
         ];
         out.p0 = [
           p0DirLoaded.skills.length, p0DirLoaded.skills[0] && p0DirLoaded.skills[0].name,
@@ -1942,8 +2079,14 @@ export default function m3Extension(pi) {
                   ah[2].asString() == "call:ctx_tool,result:ctx_tool" && ah[3].asBool(),
               "pi-agent-core AgentHarness/InMemorySessionRepo hooks");
         const auto& p0x = parsed.at("p0_extra").asArray();
-        bool p0ExtraAllTrue = p0x.size() == 79;
-        for (const auto& item : p0x) p0ExtraAllTrue = p0ExtraAllTrue && item.isBool() && item.asBool();
+        bool p0ExtraAllTrue = p0x.size() == 90;
+        for (size_t i = 0; i < p0x.size(); ++i) {
+          const auto& item = p0x[i];
+          if (!item.isBool() || !item.asBool()) {
+            std::cerr << "p0_extra[" << i << "] not true: " << item.dump() << "\n";
+            p0ExtraAllTrue = false;
+          }
+        }
         check(p0ExtraAllTrue, "P0 extension durable/packages/MCP/sqlite extras");
         const auto& p0 = parsed.at("p0").asArray();
         check(p0.size() == 39 &&

@@ -1804,6 +1804,14 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     }
     if (const std::string shellPath = settings.stringOr("shellPath"); !shellPath.empty()) {
       config.shellPath = expandHomeValue(shellPath);
+    } else if (config.shellPath.empty()) {
+      // Legacy `bash.path` setting maps to shellPath.
+      if (const Json* bash = settings.find("bash"); bash && bash->isObject()) {
+        if (const Json* path = bash->find("path"); path && path->isString() &&
+            !path->asString().empty()) {
+          config.shellPath = expandHomeValue(path->asString());
+        }
+      }
     }
     if (const Json* prefix = settings.find("shellCommandPrefix"); prefix && prefix->isString()) {
       config.shellCommandPrefix = prefix->asString();

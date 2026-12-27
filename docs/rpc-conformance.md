@@ -35,7 +35,12 @@ python3 scripts/rpc_conformance.py --binary ./build/pi-cpp --filter extension-ui
 
 - `01_state_models.json`：状态、模型、thinking、session、queue、prompt、统计、导出、fork/clone 等；
 - `02_prompt_queue_io.json`：队列/模式切换、bash、session tree/entries、set_session_name、prompt 等；
-- `03_extension_ui.json`：扩展 UI 请求形状与超时输入场景。
+- `03_extension_ui.json`：扩展 UI 请求形状与超时输入场景；
+- `04_errors_and_edges.json`：错误响应、非法参数、会话边界与无 prompt 命令；
+- `05_extension_ui_cancel_and_full.json`：扩展 UI 取消/pre-abort、notify/status/widget 可选字段与全量 UI 方法。
+
+runner 支持 `ui_responses` 映射取消/超时响应，并在 prompt 返回错误时立即结束等待；`04/05`
+均通过录制与回放验证。
 
 `tests/rpc_test.py` 另外包含 `test_rpc_client_compat`（真实嵌套启动 `pi-cpp --mode rpc` 验证
 RpcClient 全链路）与 `test_extension_ui_details`（验证 pre-abort、input timeout、可选字段省略、

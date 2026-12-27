@@ -1158,20 +1158,89 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
                 "edit:terminal.showImages", "Enter to toggle");
     addEditable("Image width (cells): " + settingText(data.find("imageWidthCells")),
                 "cycle:imageWidthCells", "Enter to cycle");
+    auto sectionInt = [&](const char* section, const char* key, int64_t fallback) {
+      const Json* value = data.find(section);
+      return value && value->isObject() ? value->intOr(key, fallback) : fallback;
+    };
+    auto sectionBool = [&](const char* section, const char* key, bool fallback) {
+      const Json* value = data.find(section);
+      return value && value->isObject() ? value->boolOr(key, fallback) : fallback;
+    };
+    const Json* codemode = data.find("codemode");
+    const std::string codemodeMode = codemode && codemode->isObject()
+                                         ? codemode->stringOr("mode", "on") : "on";
+    addEditable("Codemode mode: " + codemodeMode, "cycle:codemode.mode", "Enter to cycle");
+    addEditable("Codemode inline budget: " + std::to_string(sectionInt("codemode", "inlineBudget", 0)),
+                "cycle:codemode.inlineBudget", "Enter to cycle");
+    addEditable("Codemode timeout (ms): " + std::to_string(sectionInt("codemode", "timeoutMs", 30000)),
+                "cycle:codemode.timeoutMs", "Enter to cycle");
+    addEditable("Codemode memory (MB): " + std::to_string(sectionInt("codemode", "memoryLimitMb", 256)),
+                "cycle:codemode.memoryLimitMb", "Enter to cycle");
+    addEditable("Compaction reserve tokens: " +
+                    std::to_string(sectionInt("compaction", "reserveTokens", 0)),
+                "cycle:compaction.reserveTokens", "Enter to cycle");
+    addEditable("Compaction keep recent tokens: " +
+                    std::to_string(sectionInt("compaction", "keepRecentTokens", 0)),
+                "cycle:compaction.keepRecentTokens", "Enter to cycle");
+    addEditable("Branch summary reserve tokens: " +
+                    std::to_string(sectionInt("branchSummary", "reserveTokens", 16384)),
+                "cycle:branchSummary.reserveTokens", "Enter to cycle");
+    addEditable(std::string("Branch summary skip prompt: ") +
+                    (sectionBool("branchSummary", "skipPrompt", false) ? "true" : "false"),
+                "edit:branchSummary.skipPrompt", "Enter to toggle");
+    addEditable("Retry max retries: " + std::to_string(sectionInt("retry", "maxRetries", 3)),
+                "cycle:retry.maxRetries", "Enter to cycle");
+    addEditable("Retry base delay (ms): " +
+                    std::to_string(sectionInt("retry", "baseDelayMs", 1000)),
+                "cycle:retry.baseDelayMs", "Enter to cycle");
+    addEditable("Retry max agent delay (ms): " +
+                    std::to_string(sectionInt("retry", "maxAgentDelayMs", 60000)),
+                "cycle:retry.maxAgentDelayMs", "Enter to cycle");
+    const Json* retry = data.find("retry");
+    const Json* retryProvider = retry && retry->isObject() ? retry->find("provider") : nullptr;
+    auto providerInt = [&](const char* key, int64_t fallback) {
+      return retryProvider && retryProvider->isObject() ? retryProvider->intOr(key, fallback) : fallback;
+    };
+    addEditable("Provider retry timeout (ms): " + std::to_string(providerInt("timeoutMs", 60000)),
+                "cycle:retry.provider.timeoutMs", "Enter to cycle");
+    addEditable("Provider retry max retries: " + std::to_string(providerInt("maxRetries", 2)),
+                "cycle:retry.provider.maxRetries", "Enter to cycle");
+    addEditable("Provider retry max delay (ms): " +
+                    std::to_string(providerInt("maxRetryDelayMs", 30000)),
+                "cycle:retry.provider.maxRetryDelayMs", "Enter to cycle");
+    addEditable(std::string("Auto resize images: ") +
+                    (sectionBool("images", "autoResize", true) ? "true" : "false"),
+                "edit:images.autoResize", "Enter to toggle");
+    addEditable(std::string("Block images: ") +
+                    (sectionBool("images", "blockImages", false) ? "true" : "false"),
+                "edit:images.blockImages", "Enter to toggle");
+    const int64_t httpIdle = data.intOr("httpIdleTimeoutMs", 300000);
+    addEditable("HTTP idle timeout: " + (httpIdle == 0 ? std::string("disabled")
+                                                       : std::to_string(httpIdle)),
+                "cycle:httpIdleTimeoutMs", "Enter to cycle");
+    addEditable("WebSocket connect timeout (ms): " +
+                    std::to_string(data.intOr("websocketConnectTimeoutMs", 15000)),
+                "cycle:websocketConnectTimeoutMs", "Enter to cycle");
     addReadOnly("cwd", data.find("cwd"));
     addReadOnly("agentDir", data.find("agentDir"));
     addReadOnly("sessionDir", data.find("sessionDir"));
     addReadOnly("httpProxy", data.find("httpProxy"));
-    addReadOnly("httpIdleTimeoutMs", data.find("httpIdleTimeoutMs"));
-    addReadOnly("websocketConnectTimeoutMs", data.find("websocketConnectTimeoutMs"));
     addReadOnly("shellPath", data.find("shellPath"));
+    addReadOnly("shellCommandPrefix", data.find("shellCommandPrefix"));
     addReadOnly("projectTrusted", data.find("projectTrusted"));
     addReadOnly("enabledModels", data.find("enabledModels"));
     addReadOnly("disabledProviders", data.find("disabledProviders"));
-    addReadOnly("mcpServers", data.find("mcpServerCount"));
-    addReadOnly("mcpTools", data.find("mcpToolCount"));
+    addReadOnly("extensions", data.find("extensionCount"));
     addReadOnly("skills", data.find("skillCount"));
     addReadOnly("promptTemplates", data.find("promptTemplateCount"));
+    addReadOnly("packages", data.find("packages"));
+    addReadOnly("themes", data.find("themes"));
+    addReadOnly("themeExcludePaths", data.find("themeExcludePaths"));
+    addReadOnly("themeExcludePatterns", data.find("themeExcludePatterns"));
+    addReadOnly("keybindings", data.find("keybindingCount"));
+    addReadOnly("keybindingDiagnostics", data.find("keybindingDiagnostics"));
+    addReadOnly("mcpServers", data.find("mcpServerCount"));
+    addReadOnly("mcpTools", data.find("mcpToolCount"));
     addReadOnly("trustDiagnostics", data.find("trustDiagnostics"));
     if (!selector.items.empty()) {
       const int maxIndex = static_cast<int>(selector.items.size()) - 1;
@@ -2195,6 +2264,30 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         std::lock_guard<std::recursive_mutex> lock(stateMutex);
         state.settingsSelectedIndex = index;
         const Json& data = state.settingsData;
+        auto nestedInt = [&](const char* outer, const char* inner, int64_t fallback) {
+          const Json* section = data.find(outer);
+          return section && section->isObject() ? section->intOr(inner, fallback) : fallback;
+        };
+        auto nestedBool = [&](const char* outer, const char* inner, bool fallback) {
+          const Json* section = data.find(outer);
+          return section && section->isObject() ? section->boolOr(inner, fallback) : fallback;
+        };
+        auto cycleInt = [](int64_t current, const std::vector<int64_t>& values) {
+          for (size_t i = 0; i < values.size(); ++i) {
+            if (values[i] == current) return values[(i + 1) % values.size()];
+          }
+          return values.front();
+        };
+        auto setSectionNumber = [&](const char* sectionName, const char* key, int64_t value) {
+          Json section = Json::object();
+          section.set(key, value);
+          patch.set(sectionName, std::move(section));
+        };
+        auto setSectionBool = [&](const char* sectionName, const char* key, bool value) {
+          Json section = Json::object();
+          section.set(key, value);
+          patch.set(sectionName, std::move(section));
+        };
         if (item.value == "edit:compaction.enabled") {
           Json section = Json::object();
           section.set("enabled", !data.boolOr("autoCompaction", false));
@@ -2237,6 +2330,80 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           Json section = Json::object();
           section.set("imageWidthCells", next);
           patch.set("terminal", std::move(section));
+        } else if (item.value == "cycle:codemode.mode") {
+          const Json* section = data.find("codemode");
+          const std::string current = section && section->isObject()
+                                          ? section->stringOr("mode", "on") : "on";
+          Json codemode = Json::object();
+          codemode.set("mode", current == "only" ? "on" : "only");
+          patch.set("codemode", std::move(codemode));
+        } else if (item.value == "cycle:codemode.inlineBudget") {
+          setSectionNumber("codemode", "inlineBudget",
+                           cycleInt(nestedInt("codemode", "inlineBudget", 0),
+                                    {0, 4096, 8192, 16384}));
+        } else if (item.value == "cycle:codemode.timeoutMs") {
+          setSectionNumber("codemode", "timeoutMs",
+                           cycleInt(nestedInt("codemode", "timeoutMs", 30000),
+                                    {10000, 30000, 60000, 120000}));
+        } else if (item.value == "cycle:codemode.memoryLimitMb") {
+          setSectionNumber("codemode", "memoryLimitMb",
+                           cycleInt(nestedInt("codemode", "memoryLimitMb", 256),
+                                    {128, 256, 512, 1024}));
+        } else if (item.value == "cycle:compaction.reserveTokens") {
+          setSectionNumber("compaction", "reserveTokens",
+                           cycleInt(nestedInt("compaction", "reserveTokens", 0),
+                                    {8192, 16384, 32768, 65536}));
+        } else if (item.value == "cycle:compaction.keepRecentTokens") {
+          setSectionNumber("compaction", "keepRecentTokens",
+                           cycleInt(nestedInt("compaction", "keepRecentTokens", 0),
+                                    {1000, 2000, 4000, 8000, 12000}));
+        } else if (item.value == "cycle:branchSummary.reserveTokens") {
+          setSectionNumber("branchSummary", "reserveTokens",
+                           cycleInt(nestedInt("branchSummary", "reserveTokens", 16384),
+                                    {8192, 16384, 32768}));
+        } else if (item.value == "edit:branchSummary.skipPrompt") {
+          setSectionBool("branchSummary", "skipPrompt",
+                         !nestedBool("branchSummary", "skipPrompt", false));
+        } else if (item.value == "cycle:retry.maxRetries") {
+          setSectionNumber("retry", "maxRetries",
+                           cycleInt(nestedInt("retry", "maxRetries", 3),
+                                    {0, 1, 2, 3, 5}));
+        } else if (item.value == "cycle:retry.baseDelayMs") {
+          setSectionNumber("retry", "baseDelayMs",
+                           cycleInt(nestedInt("retry", "baseDelayMs", 1000),
+                                    {500, 1000, 2000, 5000}));
+        } else if (item.value == "cycle:retry.maxAgentDelayMs") {
+          setSectionNumber("retry", "maxAgentDelayMs",
+                           cycleInt(nestedInt("retry", "maxAgentDelayMs", 60000),
+                                    {30000, 60000, 120000, 300000}));
+        } else if (item.value.rfind("cycle:retry.provider.", 0) == 0) {
+          const std::string key = item.value.substr(std::string("cycle:retry.provider.").size());
+          const Json* retry = data.find("retry");
+          const Json* provider = retry && retry->isObject() ? retry->find("provider") : nullptr;
+          const int64_t current = provider && provider->isObject()
+                                      ? provider->intOr(key, key == "maxRetries" ? 2 : 30000)
+                                      : (key == "maxRetries" ? 2 : 30000);
+          std::vector<int64_t> values = key == "maxRetries"
+                                            ? std::vector<int64_t>{0, 1, 2, 3}
+                                            : (key == "timeoutMs"
+                                                   ? std::vector<int64_t>{10000, 30000, 60000, 120000}
+                                                   : std::vector<int64_t>{10000, 30000, 60000, 120000});
+          Json inner = Json::object();
+          inner.set(key, cycleInt(current, values));
+          Json outer = Json::object();
+          outer.set("provider", std::move(inner));
+          patch.set("retry", std::move(outer));
+        } else if (item.value == "edit:images.autoResize") {
+          setSectionBool("images", "autoResize", !nestedBool("images", "autoResize", true));
+        } else if (item.value == "edit:images.blockImages") {
+          setSectionBool("images", "blockImages", !nestedBool("images", "blockImages", false));
+        } else if (item.value == "cycle:httpIdleTimeoutMs") {
+          const int64_t current = data.intOr("httpIdleTimeoutMs", 300000);
+          patch.set("httpIdleTimeoutMs", cycleInt(current, {0, 30000, 60000, 300000, 600000}));
+        } else if (item.value == "cycle:websocketConnectTimeoutMs") {
+          const int64_t current = data.intOr("websocketConnectTimeoutMs", 15000);
+          patch.set("websocketConnectTimeoutMs",
+                    cycleInt(current, {5000, 15000, 30000, 60000}));
         } else {
           addNoticeLocked("Unsupported setting.", true);
           return;

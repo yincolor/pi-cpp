@@ -2976,3 +2976,34 @@
 - **文档**：`GAPS.md`、`ToDo.md`、`docs/gap-analysis.md` 更新；新增 `docs/rpc-conformance.md`。
 - **验证**：`cmake --build build -j2 --target pi-cpp` 成功；`ctest --test-dir build --output-on-failure`
   13/13 通过（rpc 113.84s，rpc_conformance 1.55s）；已还原 tracked pyc。
+
+## 2026-12-31 — 设置兼容、RPC conformance 扩面、Schema resolver、provider 边缘、pi-durable 适配与 SDK 快速补齐
+
+- **设置兼容**：`config.cpp` 补齐 `bash.path` 旧键映射；`settingsSummary` / `update_settings` 覆盖
+  codemode timeout/memory、compaction/branchSummary、retry、images/terminal、shell、http/websocket、themes 与
+  keybindings；TUI `/settings` 菜单与 patch 分支同步扩展；新增
+  `tests/rpc_test.py::test_settings_extended_update_and_bash_path`。
+- **RPC conformance**：`scripts/rpc_conformance.py` 支持 `ui_responses` 取消映射、prompt error 立即 settle 与
+  过滤前全量覆盖率检查；新增 `04_errors_and_edges.json`、`05_extension_ui_cancel_and_full.json` 与
+  `rpc_ui_full_fixture.js`，5 组 fixtures 覆盖全部 33 命令、错误路径与扩展 UI 取消/全量。
+- **JSON Schema**：`tool_schema.hpp/cpp` 增加 `ExternalSchemaResolver` 外部文档回调与缓存、外部 `$ref` 解析；
+  `tests/test_core.cpp` 增加按需抓取共享缓存与外部引用验证；`constrained_sampling` 将 `$dynamicRef`/
+  `$dynamicAnchor` 列入不支持键。
+- **Provider 错误/重试与摘要边缘**：`tests/mock_http_test.py` 增加 HTTP-date `Retry-After`、
+  `x-should-retry: true`、409 重试端点；`tests/test_ai_client.cpp` 增加 Azure/Google 错误分类、HTTP-date、
+  `x-should-retry` 与状态码边界断言；修正文档中 branchSummary 模型覆盖与 `cacheRetention=none` 的过时描述
+  （摘要复用当前模型与 compaction overrides，且已禁用缓存）。
+- **文档/CI 清理**：同步 `GAPS.md`、`ToDo.md`、`docs/gap-analysis.md`、`docs/ci.md`、`docs/tui.md`、
+  `docs/project-settings.md`、`docs/rpc-conformance.md` 与 `docs/pi-extensions.md`；ci 测试计数更新为 13 项并
+  覆盖 `rpc_conformance`。
+- **pi-durable 简单子路径与适配层**：`pi_ext_virtual_modules.cpp` 补齐 `env`/`env/node`（`NodeExecutionEnv`）、
+  `images/fit`（`fitImage`/`fitImages` 与 note/diagnostics）、`storage/sqlite/cloudflare`（
+  `DurableObjectSqliteDatabase`/`openDurableObjectSqliteStorage`，含同步 SqliteStorage 适配）、`testing`
+  （`createExpectAssertions`/`commitWrites`/conformance 基础注册）；`tests/test_pi_ext_host.cpp` p0_extra 扩至
+  85 项并全部通过。
+- **SDK 近似项快速补齐**：`AgentSession` 补齐 `bindExtensions` 状态/绑定对象、`reload`（`session_shutdown`/
+  `session_start`、settings/resource reload、事件处理重挂载）与系统提示重建；新增 `CombinedAutocompleteProvider`、
+  `@earendil-works/pi-schema`/`formats`、`@earendil-works/pi-telemetry`/`render`、
+  `@earendil-works/pi-mcp/config-schema`/`oauth`/`testing` 与 `LATEST_PROTOCOL_VERSION`；p0_extra 扩至 90 项。
+- **验证**：`cmake --build build -j2` 成功；`ctest --test-dir build --output-on-failure` 13/13 通过
+  （rpc 127.44s，rpc_conformance 1.97s）；`git diff --check` 通过；已还原 tracked pyc。

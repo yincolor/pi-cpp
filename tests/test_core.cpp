@@ -657,6 +657,34 @@ int main() {
     ok = ok && validateJsonSchema(unevaluatedItems, Json::parse(R"json(["a"])json"), nullptr, &schemaError);
     ok = ok && !validateJsonSchema(unevaluatedItems, Json::parse(R"json(["a",1])json"), nullptr, &schemaError);
 
+    const Json remoteRefs = Json::parse(R"json({
+      "type":"object",
+      "properties":{
+        "primary":{"$ref":"https://schemas.test/email.json"},
+        "secondary":{"$ref":"https://schemas.test/email.json#/$defs/email"}
+      },
+      "required":["primary","secondary"]
+    })json");
+    int resolverCalls = 0;
+    pi::ai::ExternalSchemaResolver resolver = [&](const std::string& uri) -> Json {
+      ++resolverCalls;
+      if (uri != "https://schemas.test/email.json") return Json();
+      return Json::parse(R"json({
+        "type":"string",
+        "format":"email",
+        "$defs":{"email":{"type":"string","format":"email"}}
+      })json");
+    };
+    ok = ok && validateJsonSchema(remoteRefs,
+                                  Json::parse(R"json({"primary":"a@b.co","secondary":"c@d.co"})json"),
+                                  nullptr, &schemaError, nullptr, resolver) && resolverCalls == 1;
+    ok = ok && !validateJsonSchema(remoteRefs,
+                                   Json::parse(R"json({"primary":"bad","secondary":"c@d.co"})json"),
+                                   nullptr, &schemaError, nullptr, resolver);
+    ok = ok && !validateJsonSchema(remoteRefs,
+                                   Json::parse(R"json({"primary":"a@b.co","secondary":"bad"})json"),
+                                   nullptr, &schemaError, nullptr, resolver);
+
     const Json extended = Json::parse(R"json({
       "type":"object",
       "properties":{

@@ -20,6 +20,8 @@ struct ValidationError {
 };
 
 thread_local const std::unordered_map<std::string, Json>* gExternalSchemas = nullptr;
+thread_local ExternalSchemaResolver gExternalResolver;
+thread_local std::unordered_map<std::string, Json> gFetchedSchemas;
 thread_local std::vector<const Json*> gDynamicScope;
 
 struct ResolvedRef {
@@ -191,18 +193,34 @@ ResolvedRef resolveRef(const Json& root, const std::string& ref) {
   if (ref.rfind("#", 0) == 0) {
     return {resolveFragment(root, ref.substr(1)), &root};
   }
-  if (!gExternalSchemas) return {};
   const size_t hash = ref.find('#');
   const std::string base = hash == std::string::npos ? ref : ref.substr(0, hash);
   const std::string fragment = hash == std::string::npos ? "" : ref.substr(hash + 1);
-  auto it = gExternalSchemas->find(base);
-  if (it == gExternalSchemas->end()) {
-    it = gExternalSchemas->find(ref);
-    if (it == gExternalSchemas->end()) return {};
-    return {&it->second, &it->second};
+  const Json* document = nullptr;
+  if (gExternalSchemas) {
+    auto it = gExternalSchemas->find(base);
+    if (it != gExternalSchemas->end()) {
+      document = &it->second;
+    } else {
+      it = gExternalSchemas->find(ref);
+      if (it != gExternalSchemas->end()) {
+        return {&it->second, &it->second};
+      }
+    }
   }
-  if (fragment.empty()) return {&it->second, &it->second};
-  return {resolveFragment(it->second, fragment), &it->second};
+  if (!document && gExternalResolver) {
+    auto fetched = gFetchedSchemas.find(base);
+    if (fetched == gFetchedSchemas.end()) {
+      Json loaded = gExternalResolver(base);
+      if (!loaded.isNull()) {
+        fetched = gFetchedSchemas.emplace(base, std::move(loaded)).first;
+      }
+    }
+    if (fetched != gFetchedSchemas.end()) document = &fetched->second;
+  }
+  if (!document) return {};
+  if (fragment.empty()) return {document, document};
+  return {resolveFragment(*document, fragment), document};
 }
 
 ResolvedRef resolveDynamicRef(const Json& root, const std::string& ref) {
@@ -1295,13 +1313,22 @@ std::string prettyJson(const Json& value, int indent = 0) {
 
 bool validateJsonSchema(const Json& schema, const Json& value, Json* validated,
                         std::string* error,
-                        const std::unordered_map<std::string, Json>* externalSchemas) {
+                        const std::unordered_map<std::string, Json>* externalSchemas,
+                        const ExternalSchemaResolver& resolver) {
   const auto* previousExternal = gExternalSchemas;
   gExternalSchemas = externalSchemas;
+  ExternalSchemaResolver previousResolver = gExternalResolver;
+  gExternalResolver = resolver;
+  gFetchedSchemas.clear();
   struct RestoreExternal {
     const std::unordered_map<std::string, Json>* previous;
-    ~RestoreExternal() { gExternalSchemas = previous; }
-  } restore{previousExternal};
+    ExternalSchemaResolver previousResolver;
+    ~RestoreExternal() {
+      gExternalSchemas = previous;
+      gExternalResolver = previousResolver;
+      gFetchedSchemas.clear();
+    }
+  } restore{previousExternal, std::move(previousResolver)};
   std::vector<const Json*> previousScope = gDynamicScope;
   struct RestoreScope {
     std::vector<const Json*> previous;
@@ -1332,13 +1359,22 @@ bool validateJsonSchema(const Json& schema, const Json& value, Json* validated,
 
 bool validateToolArguments(const std::string& toolName, const Json& schema, const Json& arguments,
                            Json* validated, std::string* error,
-                           const std::unordered_map<std::string, Json>* externalSchemas) {
+                           const std::unordered_map<std::string, Json>* externalSchemas,
+                           const ExternalSchemaResolver& resolver) {
   const auto* previousExternal = gExternalSchemas;
   gExternalSchemas = externalSchemas;
+  ExternalSchemaResolver previousResolver = gExternalResolver;
+  gExternalResolver = resolver;
+  gFetchedSchemas.clear();
   struct RestoreExternal {
     const std::unordered_map<std::string, Json>* previous;
-    ~RestoreExternal() { gExternalSchemas = previous; }
-  } restore{previousExternal};
+    ExternalSchemaResolver previousResolver;
+    ~RestoreExternal() {
+      gExternalSchemas = previous;
+      gExternalResolver = previousResolver;
+      gFetchedSchemas.clear();
+    }
+  } restore{previousExternal, std::move(previousResolver)};
   std::vector<const Json*> previousScope = gDynamicScope;
   struct RestoreScope {
     std::vector<const Json*> previous;

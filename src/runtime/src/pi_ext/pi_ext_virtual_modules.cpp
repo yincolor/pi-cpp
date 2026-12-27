@@ -5393,6 +5393,43 @@ export function wrapTextWithAnsi(text, width) {
   }
   return out;
 }
+export class CombinedAutocompleteProvider {
+  constructor(commands = [], basePath = "", fdPath = null) {
+    this.commands = Array.isArray(commands) ? commands.slice() : [];
+    this.basePath = basePath || "";
+    this.fdPath = fdPath || null;
+  }
+  _commandItems() {
+    return this.commands.map((cmd) => {
+      if (typeof cmd === "string") return { value: cmd, label: cmd };
+      const value = cmd && cmd.value !== undefined ? String(cmd.value) : (cmd && cmd.name !== undefined ? String(cmd.name) : "");
+      return Object.assign({}, cmd || {}, { value, label: (cmd && (cmd.label || cmd.name || cmd.value)) || value });
+    }).filter((item) => item.value.length > 0);
+  }
+  async getSuggestions(lines, cursorLine, cursorCol, options) {
+    const currentLine = (lines && lines[cursorLine]) || "";
+    const textBeforeCursor = currentLine.slice(0, Math.max(0, Number(cursorCol) || 0));
+    if (textBeforeCursor.startsWith("/")) {
+      const prefix = textBeforeCursor;
+      const items = this._commandItems().filter((item) => {
+        const value = "/" + String(item.value).replace(/^\//, "");
+        return value.startsWith(prefix);
+      });
+      return items.length ? { items, prefix } : null;
+    }
+    return null;
+  }
+  applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+    const out = Array.isArray(lines) ? lines.slice() : [""];
+    const line = out[cursorLine] || "";
+    const before = line.slice(0, Math.max(0, (Number(cursorCol) || 0) - String(prefix || "").length));
+    const value = item && item.value !== undefined ? String(item.value) : String(item || "");
+    const next = before + value + (String(value).endsWith(" ") ? "" : " ");
+    out[cursorLine] = next;
+    return { lines: out, cursorLine, cursorCol: next.length };
+  }
+  shouldTriggerFileCompletion() { return false; }
+}
 const keyValues = {
   escape: "\x1b", enter: "\r", return: "\r", tab: "\t", backspace: "\x7f", delete: "\x1b[3~",
   up: "\x1b[A", down: "\x1b[B", right: "\x1b[C", left: "\x1b[D",
@@ -5560,7 +5597,7 @@ export function getDefaultTextStyle() { return {}; }
 export const DEFAULT_TEXT_STYLE = {};
 export const visibleWidthFn = visibleWidth;
 export const defaultExport = {};
-export default { Text, Box, Spacer, Container, HStack, VStack, TruncatedText, Input, Editor, CustomEditor, SelectList, SettingsList, Markdown, Loader, CancellableLoader, Image, MouseRegion, ScrollView, TUI, Key, matchesKey, parseKey, decodePrintableKey, isKeyRelease, visibleWidth, truncateToWidth, wrapTextWithAnsi, getCapabilities };
+export default { Text, Box, Spacer, Container, HStack, VStack, TruncatedText, Input, Editor, CustomEditor, SelectList, SettingsList, CombinedAutocompleteProvider, Markdown, Loader, CancellableLoader, Image, MouseRegion, ScrollView, TUI, Key, matchesKey, parseKey, decodePrintableKey, isKeyRelease, visibleWidth, truncateToWidth, wrapTextWithAnsi, getCapabilities };
 )PIJS";
 
 const char* kPiRpcClient = R"PIJS(import { spawn } from "node:child_process";
@@ -11587,6 +11624,8 @@ export class AgentSession {
     this._extensionApis = [];
     this._extensionHandlers = {};
     this._extensionsApplied = false;
+    this._extensionBindings = undefined;
+    this._extensionsBound = false;
     this._commands = new Map();
     this._pendingNamespaces = [];
     this._extensionRunner = opts.extensionRunner || { extensions: [], errors: [], invalidate() {} };
@@ -11608,8 +11647,10 @@ export class AgentSession {
       if (!model) model = hostDefaultModel();
     }
     this._tools = buildSessionToolList(opts);
+    this._baseTools = this._tools.slice();
     this._toolsByName = new Map(this._tools.map((t) => [String(t.name), t]));
     this._activeToolNames = this._tools.map((t) => String(t.name));
+    this._baseActiveToolNames = this._activeToolNames.slice();
     this._thinkingLevel = opts.thinkingLevel || existing.thinkingLevel || "off";
     const self = this;
     this.agent = new Agent({
@@ -11708,6 +11749,9 @@ export class AgentSession {
       sendUserMessage(text, options) { return api.sendMessage(String(text), options); },
       getCwd() { return self._cwd; },
       getAgentDir() { return self.options.agentDir || getAgentDir(); },
+      get ui() { return self._extensionBindings && self._extensionBindings.uiContext ? self._extensionBindings.uiContext : {}; },
+      get mode() { return (self._extensionBindings && self._extensionBindings.mode) || "print"; },
+      get hasUI() { return !!(self._extensionBindings && self._extensionBindings.uiContext); },
       getModel() { return self.model; },
       setModel(model) { return self.setModel(model); },
       getThinkingLevel() { return self.thinkingLevel; },
@@ -11915,18 +11959,66 @@ export class AgentSession {
     });
     return ctx;
   }
+  _resetExtensionsForReload() {
+    this._extensionHandlers = {};
+    this._commands.clear();
+    this._pendingNamespaces.length = 0;
+    this._extensionApis = [];
+    this._extensionFactories = [];
+    this._extensionsApplied = false;
+    this._tools = this._baseTools.slice();
+    this._toolsByName = new Map(this._tools.map((t) => [String(t.name), t]));
+    this._activeToolNames = this._baseActiveToolNames.slice();
+    this._applyExtensionFactories();
+    this._refreshAgentTools();
+  }
   async bindExtensions(bindings) {
+    this._extensionBindings = Object.assign({}, bindings || {});
+    if (this._extensionsBound) return;
+    this._extensionsBound = true;
     this._applyExtensionFactories();
     const event = { type: "session_start", reason: "startup", cwd: this._cwd, sessionManager: this.sessionManager };
     await this._emitExtensionHandlers(event);
     await this._handleAgentEvent(event, undefined);
   }
+  get extensionBindings() { return this._extensionBindings; }
+  get extensionsBound() { return this._extensionsBound; }
   async reload(options) {
+    if (this.agent && this.agent.state && this.agent.state.isStreaming) {
+      throw new Error("Cannot reload while streaming");
+    }
+    const hadExtensions = this._extensionsBound || this._extensionFactories.length > 0 ||
+      Object.keys(this._extensionHandlers).some((key) => (this._extensionHandlers[key] || []).length > 0);
+    if (hadExtensions) {
+      await this._emitExtensionHandlers({ type: "session_shutdown", reason: "reload" });
+      if (this._extensionRunner && typeof this._extensionRunner.invalidate === "function") {
+        try { this._extensionRunner.invalidate(); } catch (_) {}
+      }
+    }
+    if (this.settingsManager && typeof this.settingsManager.reload === "function") {
+      try { await this.settingsManager.reload(); } catch (_) {}
+    }
     if (this.resourceLoader && typeof this.resourceLoader.reload === "function") {
       try { await this.resourceLoader.reload(); } catch (_) {}
     }
-    const event = { type: "session_start", reason: "reload", cwd: this._cwd, sessionManager: this.sessionManager };
-    await this._emitExtensionHandlers(event);
+    if (this.resourceLoader && typeof this.resourceLoader.getSystemPrompt === "function") {
+      this._initialSystemPrompt = this.resourceLoader.getSystemPrompt() || "";
+      if (this.agent && this.agent._state) {
+        const messages = (this.agent._state.messages || []).slice();
+        const firstSystem = messages.find((message) => message && message.role === "system");
+        if (firstSystem) firstSystem.content = this._initialSystemPrompt;
+        else if (this._initialSystemPrompt) messages.unshift({ role: "system", content: this._initialSystemPrompt, timestamp: Date.now() });
+        this.agent._state.messages = messages;
+      }
+    }
+    if (hadExtensions) {
+      this._resetExtensionsForReload();
+      if (this._extensionBindings && typeof this._extensionBindings.beforeSessionStart === "function") {
+        try { await this._extensionBindings.beforeSessionStart(); } catch (_) {}
+      }
+      const event = { type: "session_start", reason: "reload", cwd: this._cwd, sessionManager: this.sessionManager };
+      await this._emitExtensionHandlers(event);
+    }
     this._emit({ type: "session_start", reason: "reload" });
   }
   async compact(customInstructions) {
@@ -19912,21 +20004,206 @@ export default { createFauxProvider };
 
 const char* kPiDurableEnv = R"PIJS(export function ok(value) { return { ok: true, value }; }
 export function err(error) { return { ok: false, error }; }
-export function getOrThrow(result) { if (result && result.ok) return result.value; throw result && result.error instanceof Error ? result.error : new Error(String(result && result.error)); }
+export function getOrThrow(result) { if (!result || !result.ok) throw result ? result.error : new Error("Expected an ok result"); return result.value; }
 export function getOrUndefined(result) { return result && result.ok ? result.value : undefined; }
-export function toError(error) { return error instanceof Error ? error : new Error(String(error)); }
-export class FileError extends Error { constructor(message, code) { super(String(message)); this.name = "FileError"; if (code !== undefined) this.code = code; } }
-export class ExecutionError extends Error { constructor(message, exitCode, stderr) { super(String(message)); this.name = "ExecutionError"; this.exitCode = exitCode; this.stderr = stderr; } }
-export function rangeDecoder() { return null; }
-export class StreamDecoder { constructor() {} }
-export function startsWithBom(text) { return String(text || "").charCodeAt(0) === 0xFEFF; }
-export class LineScanner { constructor() {} }
+export function toError(error) { if (error instanceof Error) return error; if (typeof error === "string") return new Error(error); try { return new Error(JSON.stringify(error)); } catch (_) { return new Error(String(error)); } }
+export class FileError extends Error { constructor(code, message, path, cause) { super(String(message), cause === undefined ? undefined : { cause }); this.name = "FileError"; this.code = code; this.path = path; } }
+export class ExecutionError extends Error { constructor(code, message, cause) { super(String(message), cause === undefined ? undefined : { cause }); this.name = "ExecutionError"; this.code = code; this.spillPath = undefined; } }
+export function rangeDecoder() { return { decode(bytes) { return new TextDecoder().decode(bytes); } }; }
+export class StreamDecoder { constructor() { this._decoder = new TextDecoder(); this._started = false; } write(chunk) { let text = this._decoder.decode(chunk, { stream: true }); if (!this._started && text.length > 0) { if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); this._started = true; } return text; } end(chunk) { let text = chunk === undefined ? this._decoder.decode() : this.write(chunk) + this._decoder.decode(); if (!this._started && text.length > 0) { if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); this._started = true; } return text; } }
+export function startsWithBom(text) { return typeof text === "string" && text.charCodeAt(0) === 0xFEFF; }
+export class LineScanner { constructor() { this._buffer = ""; } push(text) { this._buffer += String(text || ""); const out = []; let index; while ((index = this._buffer.indexOf("\n")) >= 0) { out.push({ text: this._buffer.slice(0, index), terminated: true }); this._buffer = this._buffer.slice(index + 1); } return out; } flush() { if (!this._buffer) return []; const line = { text: this._buffer, terminated: false }; this._buffer = ""; return [line]; } }
 export default { ok, err, getOrThrow, getOrUndefined, toError, FileError, ExecutionError, rangeDecoder, StreamDecoder, startsWithBom, LineScanner };
 )PIJS";
 
-const char* kPiDurableEnvNode = R"PIJS(import { ok, err, ExecutionError } from "@earendil-works/pi-durable/env";
-export class NodeExecutionEnv { constructor(cwd) { this.cwd = cwd || (typeof process !== "undefined" ? process.cwd() : "."); } async readFile(path) { throw new Error("NodeExecutionEnv.readFile requires host execution support"); } async writeFile(path, data) { throw new Error("NodeExecutionEnv.writeFile requires host execution support"); } async exec(command, options) { throw new Error("NodeExecutionEnv.exec requires host execution support"); } }
-export { ok, err, ExecutionError };
+const char* kPiDurableEnvNode = R"PIJS(import { ok, err, FileError, ExecutionError, toError } from "@earendil-works/pi-durable/env";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as path from "node:path";
+import * as os from "node:os";
+import { spawn } from "node:child_process";
+function resolvePath(cwd, target) {
+  let normalized = String(target === undefined ? "" : target);
+  if (normalized === "~") normalized = os.homedir();
+  else if (normalized.startsWith("~/")) normalized = path.join(os.homedir(), normalized.slice(2));
+  return path.isAbsolute(normalized) ? path.resolve(normalized) : path.resolve(cwd, normalized);
+}
+function toFileError(error, fallbackPath) {
+  if (error instanceof FileError) return error;
+  const cause = toError(error);
+  const code = error && error.code;
+  const where = error && typeof error.path === "string" ? error.path : fallbackPath;
+  const map = { ENOENT: "not_found", EACCES: "permission_denied", EPERM: "permission_denied", ENOTDIR: "not_directory", EISDIR: "is_directory", EINVAL: "invalid", EABORT: "aborted" };
+  return new FileError(map[code] || "unknown", cause.message, where, cause);
+}
+function aborted(context, fallbackPath) {
+  return context && context.abortSignal && context.abortSignal.aborted ? err(new FileError("aborted", "aborted", fallbackPath)) : undefined;
+}
+function kindOf(stats) { if (stats.isFile()) return "file"; if (stats.isDirectory()) return "directory"; if (stats.isSymbolicLink()) return "symlink"; return undefined; }
+async function infoOf(resolvedPath) {
+  let stats = await fsp.lstat(resolvedPath);
+  if (stats.isSymbolicLink()) { try { stats = await fsp.stat(resolvedPath); } catch (_) {} }
+  const kind = kindOf(stats);
+  if (!kind) throw new FileError("invalid", "Unsupported file type", resolvedPath);
+  return { name: path.basename(resolvedPath), path: resolvedPath, kind, size: Number(stats.size) || 0, mtimeMs: Number(stats.mtimeMs) || 0 };
+}
+export class NodeExecutionEnv {
+  constructor(options) {
+    const opts = typeof options === "string" ? { cwd: options } : (options || {});
+    this.id = "node:local";
+    this.cwd = opts.cwd || (typeof process !== "undefined" && process.cwd ? process.cwd() : ".");
+    this.shellPath = opts.shellPath;
+  }
+  _resolve(target) { return resolvePath(this.cwd, target); }
+  async absolutePath(target, context) { const out = aborted(context); if (out) return out; return ok(this._resolve(target)); }
+  async joinPath(parts, context) { const out = aborted(context); if (out) return out; return ok(path.join(...(Array.isArray(parts) ? parts : []))); }
+  async readTextFile(target, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { return ok(await fsp.readFile(resolved, "utf8")); } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async readTextLines(target, options, context) {
+    const maxLines = options && options.maxLines;
+    if (maxLines !== undefined && maxLines <= 0) return ok([]);
+    const text = await this.readTextFile(target, context);
+    if (!text.ok) return text;
+    const lines = String(text.value).split(/\r?\n/);
+    if (lines.length && lines[lines.length - 1] === "") lines.pop();
+    return ok(maxLines === undefined ? lines : lines.slice(0, maxLines));
+  }
+  async readBinaryFile(target, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { return ok(new Uint8Array(await fsp.readFile(resolved))); } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async writeFile(target, content, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { await fsp.writeFile(resolved, content); return ok(undefined); } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async appendFile(target, content, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { await fsp.appendFile(resolved, content); return ok(undefined); } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async truncateFile(target, size, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { await fsp.truncate(resolved, Number(size)); return ok(undefined); } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async flushFile(target, context) { const out = aborted(context); if (out) return out; return ok(undefined); }
+  async flushDir(target, context) { const out = aborted(context); if (out) return out; return ok(undefined); }
+  async renameFile(source, destination, context) {
+    const from = this._resolve(source), to = this._resolve(destination); const out = aborted(context, from); if (out) return out;
+    try { await fsp.rename(from, to); return ok(undefined); } catch (error) { return err(toFileError(error, from)); }
+  }
+  async fileInfo(target, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { return ok(await infoOf(resolved)); } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async listDir(target, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try {
+      const names = await fsp.readdir(resolved);
+      const entries = [];
+      for (const name of names) { try { entries.push(await infoOf(path.join(resolved, String(name)))); } catch (_) {} }
+      return ok(entries);
+    } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async openTextLineReader(target, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try {
+      const text = await fsp.readFile(resolved, "utf8");
+      const raw = String(text); const lines = []; let start = 0;
+      for (let i = 0; i < raw.length; i++) { if (raw[i] === "\n") { lines.push({ text: raw.slice(start, i).replace(/\r$/, ""), terminated: true }); start = i + 1; } }
+      if (start < raw.length) lines.push({ text: raw.slice(start), terminated: false });
+      let index = 0;
+      return ok({ async readLine() { return ok(index < lines.length ? lines[index++] : undefined); }, async close() {} });
+    } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async openBinaryReader(target, options, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try {
+      const bytes = new Uint8Array(await fsp.readFile(resolved));
+      const meta = await infoOf(resolved);
+      const reader = {
+        async info() { return ok(meta); },
+        async read(offset, length) { const start = Math.max(0, Number(offset) || 0); const end = Math.min(bytes.length, start + Math.max(0, Number(length) || 0)); return ok(bytes.slice(start, end)); },
+        async scanLines(opts) { const startLine = Math.max(0, Number(opts && opts.startLine) || 0); const endLine = opts && opts.endLine !== undefined ? Math.max(startLine, Number(opts.endLine)) : Infinity; let line = 0, start = 0, firstEnd = 0, lastStart = 0, newlines = 0; for (let i = 0; i < bytes.length; i++) { if (bytes[i] === 10) { newlines++; if (line === startLine) { if (!firstEnd) firstEnd = i; } if (line >= startLine && line < endLine) lastStart = start; if (line === startLine && !start) start = 0; line++; start = i + 1; } } const selectedStart = 0; const end = bytes.length; return ok({ newlines, start: selectedStart, end, firstLineEnd: firstEnd || end, lastLineStart: lastStart, selectedBytes: end - selectedStart, firstLineBytes: firstEnd || end }); },
+        async close() {}
+      };
+      return ok(reader);
+    } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async openDirReader(target, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try {
+      const names = await fsp.readdir(resolved); const entries = [];
+      for (const name of names) { try { entries.push(await infoOf(path.join(resolved, String(name)))); } catch (_) {} }
+      let index = 0;
+      return ok({ async next(maxEntries) { const count = Math.max(0, Number(maxEntries) || 0); const page = entries.slice(index, index + count); index += page.length; return ok({ entries: page, done: index >= entries.length }); }, async close() {} });
+    } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async watch(targets, onChange, context) { return err(new FileError("not_supported", "watch is not supported in this NodeExecutionEnv implementation")); }
+  async canonicalPath(target, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { return ok(await fsp.realpath(resolved)); } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async exists(target, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { await fsp.access(resolved); return ok(true); } catch (_) { return ok(false); }
+  }
+  async createDir(target, options, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { await fsp.mkdir(resolved, { recursive: !!(options && options.recursive) }); return ok(undefined); } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async remove(target, options, context) {
+    const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
+    try { await fsp.rm(resolved, { recursive: !!(options && options.recursive), force: !!(options && options.force) }); return ok(undefined); } catch (error) { return err(toFileError(error, resolved)); }
+  }
+  async createTempDir(prefix, context) {
+    const out = aborted(context); if (out) return out;
+    try { return ok(await fsp.mkdtemp(path.join(os.tmpdir(), String(prefix || "pi-")))); } catch (error) { return err(toFileError(error)); }
+  }
+  async createTempFile(options, context) {
+    const out = aborted(context); if (out) return out;
+    const opts = options || {}; const dir = os.tmpdir(); const prefix = String(opts.prefix || "pi-"); const suffix = String(opts.suffix || "");
+    try {
+      const created = await fsp.mkdtemp(path.join(dir, prefix));
+      const file = path.join(created, "tmp" + suffix);
+      await fsp.writeFile(file, "");
+      return ok(file);
+    } catch (error) { return err(toFileError(error)); }
+  }
+  async exec(command, options, context) {
+    const opts = options || {}; const out = aborted(context); if (out) return out;
+    const cwd = opts.cwd ? this._resolve(opts.cwd) : this.cwd;
+    let program, args;
+    if (Array.isArray(command)) { program = command[0]; args = command.slice(1); }
+    else { const shell = this.shellPath || (typeof process !== "undefined" && process.platform === "win32" ? (typeof process !== "undefined" && process.env && process.env.ComSpec || "cmd.exe") : "/bin/sh"); if (typeof process !== "undefined" && process.platform === "win32") { program = shell; args = ["/d", "/s", "/c", String(command)]; } else { program = shell; args = ["-c", String(command)]; } }
+    if (!program) return err(new ExecutionError("spawn_error", "Empty argv: no program to run"));
+    const env = opts.inheritEnv === false ? Object.assign({}, opts.env || {}) : Object.assign({}, (typeof process !== "undefined" && process.env) || {}, opts.env || {});
+    const timeoutSeconds = opts.timeout;
+    if (timeoutSeconds !== undefined && (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0)) return err(new ExecutionError("timeout", "Invalid timeout: must be a finite number of seconds"));
+    const timeoutMs = timeoutSeconds === undefined ? undefined : Math.min(Math.floor(timeoutSeconds * 1000), 2147483647);
+    return await new Promise((resolvePromise) => {
+      let settled = false; let timedOut = false; let child; let timer; let abortListener;
+      const settle = (value) => { if (settled) return; settled = true; if (timer) clearTimeout(timer); if (abortListener && context && context.abortSignal && context.abortSignal.removeEventListener) context.abortSignal.removeEventListener("abort", abortListener); resolvePromise(value); };
+      try {
+        child = spawn(program, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+      } catch (error) { settle(err(new ExecutionError("spawn_error", toError(error).message, toError(error)))); return; }
+      const emit = (stream, chunk) => { if (opts.onOutput) { try { opts.onOutput(String(chunk), context || {}, { stream }); } catch (error) { settle(err(new ExecutionError("callback_error", toError(error).message, toError(error)))); try { child.kill(); } catch (_) {} } } };
+      if (child.stdout && child.stdout.on) { child.stdout.on("data", (chunk) => emit("stdout", chunk)); child.stderr.on("data", (chunk) => emit("stderr", chunk)); }
+      if (timeoutMs !== undefined) timer = setTimeout(() => { timedOut = true; try { child.kill("SIGKILL"); } catch (_) {} }, timeoutMs);
+      const signal = context && context.abortSignal;
+      if (signal && signal.addEventListener) { abortListener = () => { try { child.kill("SIGKILL"); } catch (_) {} }; if (signal.aborted) abortListener(); else signal.addEventListener("abort", abortListener); }
+      child.on("error", (error) => settle(err(new ExecutionError("spawn_error", toError(error).message, toError(error)))));
+      child.on("close", (code, exitSignal) => {
+        if (signal && signal.aborted) return settle(err(new ExecutionError("aborted", "aborted")));
+        if (timedOut) return settle(err(new ExecutionError("timeout", "Command timed out")));
+        const exitCode = code === null || code === undefined ? (exitSignal ? 128 : 1) : code;
+        settle(ok({ exitCode }));
+      });
+    });
+  }
+  async cleanup(context) {}
+}
+export { ok, err, FileError, ExecutionError };
 export default NodeExecutionEnv;
 )PIJS";
 
@@ -19954,9 +20231,51 @@ export const DEFAULT_IMAGE_LIMITS = { maxBytes: 10 * 1024 * 1024, maxPixels: 400
 export default { CodingTools, DEFAULT_IMAGE_LIMITS };
 )PIJS";
 
-const char* kPiDurableImagesFit = R"PIJS(export async function fitImage(image, options) { return image; }
-export async function fitImages(images, options) { return Array.isArray(images) ? images.slice() : []; }
-export function createFitImagesExtension(processor) { return { name: "fit-images", register() {} }; }
+const char* kPiDurableImagesFit = R"PIJS(import { defineExtension, hook, ToolTask, AgentDoc } from "@earendil-works/pi-durable";
+import { detectSupportedImageMimeType } from "@earendil-works/pi-coding-agent";
+const DEFAULT_IMAGE_LIMITS = { maxWidth: 2000, maxHeight: 2000, maxBytes: 4.5 * 1024 * 1024 };
+function errorMessage(error) { return error instanceof Error ? error.message : String(error); }
+function fromBase64(data) { const binary = atob(String(data)); const bytes = new Uint8Array(binary.length); for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i); return bytes; }
+function imageLimits(model) { const resize = model && model.inputLimits && model.inputLimits.images && model.inputLimits.images.resize; return { maxWidth: (resize && resize.maxWidth) || DEFAULT_IMAGE_LIMITS.maxWidth, maxHeight: (resize && resize.maxHeight) || DEFAULT_IMAGE_LIMITS.maxHeight, maxBytes: (resize && resize.maxBytes) || DEFAULT_IMAGE_LIMITS.maxBytes }; }
+function preparedNotes(image) { const notes = []; if (image.convertedFrom !== undefined) notes.push("Converted from " + image.convertedFrom + " to " + image.mimeType + "."); if (image.resized !== undefined) { const from = image.resized.from, to = image.resized.to; const scale = (from.width / to.width).toFixed(2); notes.push("Resized from " + from.width + "x" + from.height + " to " + to.width + "x" + to.height + ". Multiply coordinates by " + scale + " to map them to the original."); } return notes; }
+function omitted(mimeType, reason) { return { kind: "omitted", note: "An image (" + mimeType + ") cannot be prepared for the model and was left out" + reason + "." }; }
+export async function fitImage(bytes, mimeType, limits, processor) {
+  if (!processor || typeof processor.prepare !== "function") throw new TypeError("fitImage requires an ImageProcessor with prepare()");
+  let prepared;
+  try { const detected = detectSupportedImageMimeType(bytes) || mimeType; prepared = await processor.prepare(bytes, detected, limits); }
+  catch (error) { return omitted(mimeType, ": " + errorMessage(error)); }
+  if (prepared === undefined) return omitted(mimeType, "");
+  return { kind: "fitted", image: { type: "image", data: prepared.data, mimeType: prepared.mimeType }, notes: preparedNotes(prepared) };
+}
+export async function fitImages(content, limits, processor) {
+  const fitted = []; const notes = []; let changed = false;
+  for (const item of Array.isArray(content) ? content : []) {
+    if (!item || item.type !== "image") { fitted.push(item); continue; }
+    let bytes;
+    try { bytes = fromBase64(item.data); } catch (error) { changed = true; notes.push(omitted(item.mimeType, ": " + errorMessage(error)).note); continue; }
+    const result = await fitImage(bytes, item.mimeType, limits, processor);
+    if (result.kind === "omitted") { changed = true; notes.push(result.note); }
+    else if (result.image.data === item.data && result.image.mimeType === item.mimeType) fitted.push(item);
+    else { changed = true; fitted.push(result.image); notes.push(...result.notes); }
+  }
+  return changed ? { kind: "fitted", content: fitted, notes } : { kind: "unchanged" };
+}
+export function createFitImagesExtension(processor) {
+  return defineExtension({ name: "fit-images", hooks: [hook(ToolTask, { afterTool: (call, result, api, context) => fitResult(call, result, processor, api, context) })] });
+}
+async function fitResult(call, result, processor, api, context) {
+  if ((call && call.parent !== undefined) || !result || !Array.isArray(result.output) || !result.output.some((item) => item && item.type === "image")) return undefined;
+  let model;
+  try {
+    const ref = api && typeof api.snapshot === "function" ? (await api.snapshot(AgentDoc, api.conversationId, context)) && (await api.snapshot(AgentDoc, api.conversationId, context)).model : undefined;
+    model = ref && api.models && typeof api.models.getModel === "function" ? api.models.getModel(ref.provider, ref.modelId) : undefined;
+  } catch (_) { model = undefined; }
+  const fitted = await fitImages(result.output, imageLimits(model), processor);
+  if (fitted.kind === "unchanged") return undefined;
+  if (fitted.notes.length === 0) return Object.assign({}, result, { output: fitted.content });
+  const diagnostic = { severity: "info", code: "image", message: fitted.notes.join(" ") };
+  return Object.assign({}, result, { output: fitted.content, diagnostics: [...(result.diagnostics || []), diagnostic] });
+}
 export default { fitImage, fitImages, createFitImagesExtension };
 )PIJS";
 
@@ -19984,24 +20303,154 @@ const char* kPiDurablePiImagesCloudflare = R"PIJS(export function createCloudfla
 export default { createCloudflarePiImages };
 )PIJS";
 
-const char* kPiDurableSqliteCloudflare = R"PIJS(export class DurableObjectSqliteDatabase { constructor() { throw new Error("DurableObjectSqliteDatabase is not supported in pi-cpp"); } }
-export function openDurableObjectSqliteStorage() { throw new Error("Cloudflare Durable Object SQLite storage is not supported in pi-cpp"); }
+const char* kPiDurableSqliteCloudflare = R"PIJS(import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+class SerialQueue {
+  constructor() { this.pending = 0; this.tail = Promise.resolve(); }
+  run(operation) { const next = this.pending === 0 ? Promise.resolve().then(operation) : this.tail.then(operation); this.pending++; this.tail = next.then(() => {}, () => {}).finally(() => { this.pending--; }); return next; }
+  hold(operation) { const result = operation(); this.pending++; const done = Promise.resolve(result).finally(() => { this.pending--; }); this.tail = this.tail.then(() => done, () => done); return result; }
+}
+const queues = new WeakMap();
+function queueFor(storage) { let queue = queues.get(storage); if (!queue) { queue = new SerialQueue(); queues.set(storage, queue); } return queue; }
+function bindParams(params) { return (params || []).map((value) => { if (value === undefined) return null; if (typeof value === "bigint") { if (value < BigInt(Number.MIN_SAFE_INTEGER) || value > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError("SQLite integers must fit within JavaScript safe integer range"); return Number(value); } if (value instanceof Uint8Array) return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength); if (value instanceof Date) return value.toISOString(); if (value !== null && typeof value === "object") return JSON.stringify(value); return value; }); }
+function rowValue(value) { const out = {}; for (const [key, item] of Object.entries(value || {})) { if (item instanceof ArrayBuffer) out[key] = new Uint8Array(item); else if (ArrayBuffer.isView(item)) out[key] = new Uint8Array(item.buffer, item.byteOffset, item.byteLength); else out[key] = item; } return out; }
+class _SyncDurableObjectDatabase {
+  constructor(storage) { if (!storage || !storage.sql || typeof storage.sql.exec !== "function") throw new TypeError("DurableObjectSqliteDatabase requires a Durable Object storage with sql.exec"); this.storage = storage; }
+  exec(sql) { this.storage.sql.exec(String(sql)); }
+  _run(sql, params) { this.storage.sql.exec(String(sql), ...bindParams(params)); }
+  prepare(sql) { const self = this; return {
+    run(...params) { self._run(sql, params); },
+    get(...params) { const cursor = self.storage.sql.exec(String(sql), ...bindParams(params)); const row = cursor.next(); return row.done ? undefined : rowValue(row.value); },
+    all(...params) { const cursor = self.storage.sql.exec(String(sql), ...bindParams(params)); return cursor.toArray().map(rowValue); }
+  }; }
+}
+class DurableObjectSqliteExecutor {
+  constructor(storage) { this.storage = storage; this._active = true; }
+  check() { if (!this._active) throw new Error("SQLite transaction handle is no longer active"); }
+  _exec(sql, params) { this.check(); this.storage.sql.exec(String(sql), ...bindParams(params)); }
+  _statement(sql, params) { this.check(); return this.storage.sql.exec(String(sql), ...bindParams(params)); }
+  async exec(sql) { this._exec(sql, []); }
+  async run(sql, ...params) { this._exec(sql, params); }
+  async runCounted(sql, ...params) { this._statement(sql, params); const cursor = this.storage.sql.exec("SELECT changes() AS changes"); const row = cursor.next(); return row.done ? 0 : Number(row.value.changes); }
+  async get(sql, ...params) { const cursor = this._statement(sql, params); const row = cursor.next(); return row.done ? undefined : rowValue(row.value); }
+  async all(sql, ...params) { const cursor = this._statement(sql, params); return cursor.toArray().map(rowValue); }
+}
+class DurableObjectSqliteTransaction extends DurableObjectSqliteExecutor {}
+export class DurableObjectSqliteDatabase extends DurableObjectSqliteExecutor {
+  constructor(storage) { if (!storage || !storage.sql || typeof storage.sql.exec !== "function") throw new TypeError("DurableObjectSqliteDatabase requires a Durable Object storage with sql.exec"); super(storage); this.queue = queueFor(storage); }
+  check() { if (!this._active) throw new Error("SQLite database is closed"); }
+  exec(sql) { return this.queue.run(() => this._exec(sql, [])); }
+  run(sql, ...params) { return this.queue.run(() => this._exec(sql, params)); }
+  runCounted(sql, ...params) { return this.queue.run(() => { this._statement(sql, params); const cursor = this.storage.sql.exec("SELECT changes() AS changes"); const row = cursor.next(); return row.done ? 0 : Number(row.value.changes); }); }
+  get(sql, ...params) { return this.queue.run(() => { const cursor = this._statement(sql, params); const row = cursor.next(); return row.done ? undefined : rowValue(row.value); }); }
+  all(sql, ...params) { return this.queue.run(() => { const cursor = this._statement(sql, params); return cursor.toArray().map(rowValue); }); }
+  transaction(callback) { return this.queue.hold(() => { if (typeof this.storage.transaction !== "function") throw new TypeError("Durable Object storage does not support transactions"); return this.storage.transaction(async () => { const tx = new DurableObjectSqliteTransaction(this.storage); try { return await callback(tx); } finally { tx._active = false; } }); }); }
+  close() { return this.queue.run(() => { this._active = false; }); }
+}
+export function openDurableObjectSqliteStorage(storage, options = {}) {
+  const sync = new _SyncDurableObjectDatabase(storage);
+  return SqliteStorage.open(sync, options);
+}
+export { _SyncDurableObjectDatabase as DurableObjectSqliteSyncDatabase };
 export default { DurableObjectSqliteDatabase, openDurableObjectSqliteStorage };
 )PIJS";
 
-const char* kPiDurableTesting = R"PIJS(export function createExpectAssertions() { const expect = () => ({ toEqual() {}, toBe() {}, toBeTruthy() {}, toBeDefined() {}, toContain() {} }); return { expect }; }
-export function commitWrites(storage) { return storage; }
-export function createEnvConformance() { return []; }
-export function registerEnvConformance() {}
-export function registerStorageConformance() {}
-export const STORAGE_MEMORY_SCALES = [];
-export const STORAGE_READ_BENCHMARKS = [];
-export const STORAGE_WRITE_BENCHMARKS = [];
-export const TIMING_SCALE = 1;
-export function seedStorageBenchmark() {}
-export function seedStorageWriteBenchmark() {}
-export function storageBenchmarkPrimaryRecordCount() { return 0; }
-export function createStorageConformance() { return []; }
+const char* kPiDurableTesting = R"PIJS(export function createExpectAssertions(expect) {
+  if (typeof expect !== "function") throw new TypeError("createExpectAssertions requires a Vitest/Jest-compatible expect function");
+  const result = (actual, message) => expect(actual, message);
+  return {
+    ok(value, message) { result(value, message).toBeTruthy(); },
+    strictEqual(actual, expected) { result(actual).toBe(expected); },
+    deepEqual(actual, expected) { result(actual).toEqual(expected); },
+    partialDeepEqual(actual, expected) { result(actual).toMatchObject(expected); },
+    greaterThan(actual, expected) { result(actual).toBeGreaterThan(expected); },
+    async rejects(operation, messageIncludes) { await result(operation).rejects.toThrow(messageIncludes); }
+  };
+}
+export async function commitWrites(storage, writes, context) {
+  let stored;
+  const result = await storage.commit([writes], (_index, seq) => { stored = seq; }, context);
+  if (result && result.kind === "refused") throw result.refused;
+  return stored;
+}
+export const STORAGE_MEMORY_SCALES = Object.freeze([
+  Object.freeze({ name: "1k", entryCount: 1000, taskCount: 200, documentCount: 200 }),
+  Object.freeze({ name: "10k", entryCount: 10000, taskCount: 2000, documentCount: 2000 })
+]);
+export const TIMING_SCALE = Object.freeze({ name: "timing", entryCount: 1000, taskCount: 300, documentCount: 300 });
+export const STORAGE_READ_BENCHMARKS = Object.freeze(["replay", "filter", "document"]);
+export const STORAGE_WRITE_BENCHMARKS = Object.freeze(["entry", "task", "document"]);
+export function storageBenchmarkPrimaryRecordCount(scale) {
+  const s = scale || TIMING_SCALE;
+  return 1 + s.entryCount + s.taskCount + s.documentCount + 4 + 1 + 8 * (1 + 32);
+}
+export async function seedStorageBenchmark(storage, scale) {
+  const s = scale || TIMING_SCALE;
+  const rootId = 1;
+  await commitWrites(storage, [{ type: "conversation", value: { id: rootId } }], {});
+  let firstEntryId;
+  for (let i = 0; i < s.entryCount; i++) {
+    const id = await storage.mintId();
+    if (i === 0) firstEntryId = id;
+    await commitWrites(storage, [{ type: "entry", value: { id, conversationId: rootId, kind: "benchmark.entry", data: { index: i } } }], {});
+  }
+  for (let i = 0; i < s.taskCount; i++) {
+    const id = await storage.mintId();
+    await commitWrites(storage, [{ type: "task", value: { id, conversationId: rootId, kind: "benchmark.task", version: 1, input: { index: i }, state: { status: "pending" }, background: false, abortRequested: false } }], {});
+  }
+  let exactDocumentId;
+  for (let i = 0; i < s.documentCount; i++) {
+    const id = await storage.mintId();
+    if (i === s.documentCount - 1) exactDocumentId = id;
+    await commitWrites(storage, [{ type: "document.create", record: { id, kind: "benchmark.family", key: "key-" + i, scope: { kind: "session" } }, content: { kind: "base", version: 1, value: { index: i } } }], {});
+  }
+  return { firstEntryId, exactDocumentId, exactDocumentKey: "key-" + Math.max(0, s.documentCount - 1), filteredTaskCount: 0, replayDocumentIds: {}, historicalDocumentId: exactDocumentId, ancientAt: 0, recentAt: 0, deepestConversationId: rootId, ancestorHeadEntryId: firstEntryId };
+}
+export async function seedStorageWriteBenchmark(storage, scale) { return await seedStorageBenchmark(storage, scale); }
+export function createStorageConformance(options) {
+  const assertions = options.assertions; const withStorage = options.withStorage;
+  return [
+    { name: "storage: commits and reads a conversation", async run() {
+      await withStorage(async (storage) => {
+        let received; const result = await storage.commit([[{ type: "conversation", value: { id: "conformance-root" } }]], (_i, seq) => { received = seq; }, {});
+        assertions.strictEqual(result.kind, "stored"); assertions.greaterThan(received, 0);
+        const conv = await storage.conversation("conformance-root", {}); assertions.ok(conv, "expected conversation"); assertions.strictEqual(conv.id, "conformance-root");
+      });
+    } },
+    { name: "storage: refuses duplicate conversation", async run() {
+      await withStorage(async (storage) => {
+        const write = { type: "conversation", value: { id: "conformance-dup" } };
+        const first = await storage.commit([[write]], () => {}, {}); assertions.strictEqual(first.kind, "stored");
+        const second = await storage.commit([[write]], () => {}, {}); assertions.strictEqual(second.kind, "refused");
+      });
+    } }
+  ];
+}
+export function createEnvConformance(options) {
+  const assertions = options.assertions; const withEnv = options.withEnv;
+  return [
+    { name: "env: writes and reads text", async run() {
+      await withEnv(async (env) => {
+        const written = await env.writeFile("conformance.txt", "hello", {}); assertions.strictEqual(written.ok, true);
+        const read = await env.readTextFile("conformance.txt", {}); assertions.strictEqual(read.ok, true); assertions.strictEqual(read.value, "hello");
+        const missing = await env.readTextFile("missing.txt", {}); assertions.strictEqual(missing.ok, false); assertions.strictEqual(missing.error.code, "not_found");
+      });
+    } },
+    { name: "env: lists files", async run() {
+      await withEnv(async (env) => {
+        await env.writeFile("b.txt", "b", {}); await env.createDir("sub", {}, {}); const listed = await env.listDir(" ", {});
+        assertions.strictEqual(listed.ok, true); assertions.ok(Array.isArray(listed.value), "expected entries");
+      });
+    } }
+  ];
+}
+export function registerStorageConformance(runner, name, withStorage) {
+  const cases = createStorageConformance({ assertions: createExpectAssertions(runner.expect), withStorage });
+  runner.describe(name, () => { for (const testCase of cases) runner.it(testCase.name, testCase.run); });
+}
+export function registerEnvConformance(runner, name, withEnv, options) {
+  const cases = createEnvConformance(Object.assign({}, options || {}, { assertions: createExpectAssertions(runner.expect), withEnv }));
+  runner.describe(name, () => { for (const testCase of cases) runner.it(testCase.name, testCase.run, testCase.timeoutMs); });
+}
 export default { createExpectAssertions, commitWrites, createEnvConformance, registerEnvConformance, registerStorageConformance, STORAGE_MEMORY_SCALES, STORAGE_READ_BENCHMARKS, STORAGE_WRITE_BENCHMARKS, TIMING_SCALE, seedStorageBenchmark, seedStorageWriteBenchmark, storageBenchmarkPrimaryRecordCount, createStorageConformance };
 )PIJS";
 
@@ -20033,6 +20482,9 @@ const char* kPiCodemodeSubpath = R"PIJS(export * from "@earendil-works/pi-codemo
 
 const char* kPiMcpPackage = R"PIJS(import { createMcpExtension, loadMcpConfig } from "@earendil-works/pi-coding-agent";
 export { createMcpExtension, loadMcpConfig };
+export const STATELESS_PROTOCOL_VERSION = "2026-07-28";
+export const LATEST_PROTOCOL_VERSION = "2025-11-25";
+export const JSON_RPC_ERROR_CODES = { parseError: -32700, invalidRequest: -32600, methodNotFound: -32601, invalidParams: -32602, internalError: -32603 };
 export function createMcpToolName(server, tool) { return "mcp__" + String(server) + "__" + String(tool); }
 export function mcpNamespace(server) { return "mcp__" + String(server); }
 export function mcpServerSummary(server) { return { name: (server && server.name) || String(server), toolCount: 0, status: "disconnected" }; }
@@ -20040,10 +20492,288 @@ export function isMcpInputSchemaDeclarable(schema) { return !!schema && typeof s
 export function normalizeMcpInputSchema(schema) { return schema && typeof schema === "object" ? schema : { type: "object", properties: {} }; }
 export function toMcpModelContent(content) { return content; }
 export function createMcpResultSchema() { return { type: "object" }; }
+export function isObject(value) { return typeof value === "object" && value !== null && !Array.isArray(value); }
+export function isMcpServerOverride(entry) { return isObject(entry) && entry.command === undefined && entry.url === undefined && entry.type === undefined; }
+export function validateMcpServerConfig(name, raw, options) {
+  const invalid = (error) => ({ kind: "invalid", error });
+  if (!/^[A-Za-z0-9_-]+$/.test(String(name || ""))) return invalid("invalid server name " + String(name));
+  if (!isObject(raw)) return invalid("server " + String(name) + " must be an object");
+  if (raw.type === "sse") return invalid("server " + String(name) + ": legacy SSE transport is not supported");
+  if (typeof raw.url === "string" && (raw.type === undefined || raw.type === "http" || raw.type === "streamable-http")) return { kind: "http", config: raw };
+  if (typeof raw.command === "string") return { kind: "stdio", config: raw };
+  if (isMcpServerOverride(raw)) return { kind: "override", config: raw };
+  return invalid("server " + String(name) + " must define url or command");
+}
+export async function limitMcpContent(content, saveOutput) {
+  const blocks = Array.isArray(content) ? content : [];
+  const out = [];
+  let truncated = false;
+  for (const block of blocks) {
+    if (truncated) { out.push({ type: "text", text: "[MCP output truncated]" }); continue; }
+    if (block && block.type === "text" && typeof block.text === "string" && block.text.length > 50000) {
+      out.push(Object.assign({}, block, { text: block.text.slice(0, 50000) }));
+      truncated = true;
+    } else out.push(block);
+  }
+  return { content: out, fullOutputPath: undefined };
+}
+export function toLlmContent(result) {
+  const content = [];
+  for (const block of (result && result.content) || []) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type === "text") content.push({ type: "text", text: String(block.text || "") });
+    else if (block.type === "image") content.push({ type: "image", data: block.data, mimeType: block.mimeType });
+    else if (block.type === "resource" && block.resource && block.resource.text !== undefined) content.push({ type: "text", text: String(block.resource.text) });
+    else if (block.type === "resource" && block.resource && block.resource.blob !== undefined && String(block.resource.mimeType || "").startsWith("image/")) content.push({ type: "image", data: block.resource.blob, mimeType: block.resource.mimeType });
+    else { content.push({ type: "text", text: "[Unsupported MCP content: " + String(block.type || "unknown") + "]" }); }
+  }
+  if (content.length === 0 && result && result.structuredContent !== undefined) content.push({ type: "text", text: JSON.stringify(result.structuredContent, null, 2) });
+  return content;
+}
+const McpBaseError = class extends Error { constructor(message) { super(message || "MCP error"); this.name = new.target.name; } };
+export class McpError extends McpBaseError { constructor(code, message, data) { super(message); this.code = typeof code === "number" ? code : -32603; this.data = data; } }
+export class McpConnectionClosedError extends McpBaseError { constructor(message) { super(message || "MCP connection closed"); } }
+export class McpTimeoutError extends McpBaseError { constructor(timeoutMs) { super("MCP request timed out after " + timeoutMs + "ms"); this.timeoutMs = timeoutMs; } }
+export class McpAbortError extends McpBaseError { constructor(message) { super(message || "MCP request aborted"); this.name = "AbortError"; } }
+export class McpHttpError extends McpBaseError { constructor(status, message, headers) { super(message || ("MCP HTTP error " + status)); this.status = status; this.headers = headers; } }
+export class McpInitializeRejectedError extends McpBaseError { constructor(message, error, discoverError) { super(message); this.error = error; this.discoverError = discoverError; } }
+export class McpSessionExpiredError extends McpBaseError {}
+export class McpAuthRequiredError extends McpBaseError {}
 export class StdioTransport { constructor() { throw new Error("StdioTransport is provided by the host extension runtime"); } }
-export default { createMcpExtension, loadMcpConfig, createMcpToolName, mcpNamespace, mcpServerSummary, isMcpInputSchemaDeclarable, normalizeMcpInputSchema, toMcpModelContent, createMcpResultSchema, StdioTransport };
+export class StreamableHttpTransport {
+  constructor(url, options) { this.url = String(url || ""); this.options = options || {}; this.closed = false; }
+  async start() {}
+  async close() { this.closed = true; }
+  async request() { throw new Error("StreamableHttpTransport is provided by the host extension runtime"); }
+  async send(message) { return this.request(message); }
+}
+export class McpClient {
+  constructor(options) { this.options = options || {}; this.protocolVersion = STATELESS_PROTOCOL_VERSION; this.serverCapabilities = {}; }
+  async connect() { throw new Error("McpClient is provided by the host extension runtime"); }
+  async request() { throw new Error("McpClient is provided by the host extension runtime"); }
+  async close() {}
+  async listTools() { return { tools: [] }; }
+  async callTool() { return { content: [] }; }
+  async listResources() { return { resources: [] }; }
+  async readResource() { return { contents: [] }; }
+  async listResourceTemplates() { return { resourceTemplates: [] }; }
+  async listPrompts() { return { prompts: [] }; }
+  async getPrompt() { return { messages: [] }; }
+}
+export default { createMcpExtension, loadMcpConfig, STATELESS_PROTOCOL_VERSION, LATEST_PROTOCOL_VERSION, createMcpToolName, mcpNamespace, mcpServerSummary, isMcpInputSchemaDeclarable, normalizeMcpInputSchema, toMcpModelContent, createMcpResultSchema, isMcpServerOverride, validateMcpServerConfig, limitMcpContent, toLlmContent, McpError, McpHttpError, McpTimeoutError, McpSessionExpiredError, McpAuthRequiredError, McpClient, StreamableHttpTransport, StdioTransport };
 )PIJS";
-const char* kPiMcpSubpath = R"PIJS(export * from "@earendil-works/pi-mcp";
+const char* kPiMcpConfigSchema = R"PIJS(export const mcpServerBaseProperties = { enabled: { type: "boolean" }, exposure: { type: "string" }, tools: { type: "object" }, includeTools: { type: "array" }, excludeTools: { type: "array" } };
+export const mcpStdioServerProperties = Object.assign({ command: { type: "string" }, args: { type: "array" }, env: { type: "object" }, cwd: { type: "string" } }, mcpServerBaseProperties);
+export const mcpHttpServerProperties = Object.assign({ type: { type: "string" }, url: { type: "string" }, headers: { type: "object" }, oauth: { type: "boolean" } }, mcpServerBaseProperties);
+export const mcpOAuthProperties = { clientId: { type: "string" }, clientSecret: { type: "string" }, scopes: { type: "array" }, redirectUri: { type: "string" } };
+export default { mcpServerBaseProperties, mcpStdioServerProperties, mcpHttpServerProperties, mcpOAuthProperties };
+)PIJS";
+const char* kPiMcpOAuth = R"PIJS(
+class McpOAuthBaseError extends Error { constructor(message) { super(message || "MCP OAuth error"); this.name = new.target.name; } }
+export class McpOAuthAuthorizationRequiredError extends McpOAuthBaseError {}
+export class McpRefreshLockBusyError extends McpOAuthBaseError {}
+export class McpSignInCancelledError extends McpOAuthBaseError {}
+export class OAuthIssuerMismatchError extends McpOAuthBaseError { constructor(expected, actual) { super("OAuth issuer mismatch: expected " + expected + ", got " + actual); this.expected = expected; this.actual = actual; } }
+export function createMcpAuthProvider(options) {
+  return {
+    options: options || {},
+    async getCredentials() { return options && options.credentials ? options.credentials : undefined; },
+    async refresh() { throw new Error("MCP OAuth refresh is handled by the host MCP manager"); },
+    async signIn() { throw new Error("MCP OAuth sign-in is handled by the host MCP manager"); },
+  };
+}
+export function listenForLoopbackSignIn() { return { close() {}, redirectUrl: "" }; }
+export async function waitForLoopbackSignIn() { throw new Error("MCP loopback sign-in is handled by the host MCP manager"); }
+export async function startMcpSignIn() { throw new Error("MCP OAuth sign-in is handled by the host MCP manager"); }
+export async function completeMcpSignIn() { throw new Error("MCP OAuth sign-in is handled by the host MCP manager"); }
+export default { McpOAuthAuthorizationRequiredError, McpRefreshLockBusyError, McpSignInCancelledError, OAuthIssuerMismatchError, createMcpAuthProvider, listenForLoopbackSignIn, waitForLoopbackSignIn, startMcpSignIn, completeMcpSignIn };
+)PIJS";
+const char* kPiMcpTesting = R"PIJS(export class InMemoryTransport {
+  constructor() { this.peer = undefined; this.handlers = []; this.closed = false; }
+  onMessage(handler) { this.handlers.push(handler); return () => { const idx = this.handlers.indexOf(handler); if (idx >= 0) this.handlers.splice(idx, 1); }; }
+  async send(message) { if (this.closed || !this.peer) return; for (const handler of this.peer.handlers.slice()) await handler(message); }
+  async close() { this.closed = true; }
+}
+export function createInMemoryTransportPair() { const client = new InMemoryTransport(); const server = new InMemoryTransport(); client.peer = server; server.peer = client; return { client, server }; }
+export default { createInMemoryTransportPair, InMemoryTransport };
+)PIJS";
+
+const char* kPiSchema = R"PIJS(export class Optional { constructor(schema) { this.schema = schema; } }
+export function opt(schema) { return new Optional(schema); }
+export function str(options) { return Object.assign({ type: "string" }, options || {}); }
+export function num(options) { return Object.assign({ type: "number" }, options || {}); }
+export function int(options) { return Object.assign({ type: "integer" }, options || {}); }
+export function bool(options) { return Object.assign({ type: "boolean" }, options || {}); }
+export function nul(options) { return Object.assign({ type: "null" }, options || {}); }
+export function bigint(options) { return Object.assign({ type: "bigint" }, options || {}); }
+export function bytes(options) { return Object.assign({ type: "bytes" }, options || {}); }
+export function unknown(options) { return Object.assign({}, options || {}); }
+export function unsafe(schema) { return schema || {}; }
+export function lit(value, options) { return Object.assign({ const: value }, options || {}); }
+export function oneOf(values, options) { return Object.assign({ enum: Array.from(values || []) }, options || {}); }
+export function union(schemas, options) { return Object.assign({ anyOf: Array.from(schemas || []) }, options || {}); }
+export function nullable(schema, options) { return Object.assign({ anyOf: [schema, { type: "null" }] }, options || {}); }
+export function arr(items, options) { return Object.assign({ type: "array", items }, options || {}); }
+export function tuple(items, options) { const list = Array.from(items || []); return Object.assign({ type: "array", prefixItems: list, minItems: list.length, maxItems: list.length }, options || {}); }
+export function map(values, options) { return Object.assign({ type: "object", additionalProperties: values }, options || {}); }
+export function obj(properties, options) {
+  const opts = Object.assign({}, options || {});
+  const open = opts.open === true;
+  delete opts.open;
+  const props = {};
+  const required = [];
+  for (const entry of Object.entries(properties || {})) {
+    if (entry[1] instanceof Optional) props[entry[0]] = entry[1].schema;
+    else { props[entry[0]] = entry[1]; required.push(entry[0]); }
+  }
+  const result = { type: "object", properties: props };
+  if (required.length > 0) result.required = required;
+  if (!open) result.additionalProperties = false;
+  return Object.assign(result, opts);
+}
+export function recursive(id, build) { return Object.assign({}, build({ $ref: id }), { $id: id }); }
+export function equal(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+function checkValue(schema, value) {
+  if (!schema || typeof schema !== "object") return true;
+  if (schema.const !== undefined && !equal(schema.const, value)) return false;
+  if (Array.isArray(schema.enum) && !schema.enum.some((entry) => equal(entry, value))) return false;
+  if (schema.anyOf && !schema.anyOf.some((entry) => checkValue(entry, value))) return false;
+  if (schema.oneOf && schema.oneOf.filter((entry) => checkValue(entry, value)).length !== 1) return false;
+  if (schema.allOf && !schema.allOf.every((entry) => checkValue(entry, value))) return false;
+  if (schema.type === "string" && typeof value !== "string") return false;
+  if (schema.type === "number" && typeof value !== "number") return false;
+  if (schema.type === "integer" && (!Number.isInteger(value))) return false;
+  if (schema.type === "boolean" && typeof value !== "boolean") return false;
+  if (schema.type === "null" && value !== null) return false;
+  if (schema.type === "array") {
+    if (!Array.isArray(value)) return false;
+    if (schema.minItems !== undefined && value.length < schema.minItems) return false;
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) return false;
+    const prefix = schema.prefixItems || [];
+    for (let i = 0; i < value.length; i++) {
+      const itemSchema = i < prefix.length ? prefix[i] : schema.items;
+      if (itemSchema && !checkValue(itemSchema, value[i])) return false;
+    }
+  }
+  if (schema.type === "object") {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+    const props = schema.properties || {};
+    for (const name of schema.required || []) if (!Object.prototype.hasOwnProperty.call(value, name)) return false;
+    for (const entry of Object.entries(value)) {
+      if (Object.prototype.hasOwnProperty.call(props, entry[0])) {
+        if (!checkValue(props[entry[0]], entry[1])) return false;
+      } else if (schema.additionalProperties === false) return false;
+      else if (schema.additionalProperties && typeof schema.additionalProperties === "object" && !checkValue(schema.additionalProperties, entry[1])) return false;
+    }
+  }
+  return true;
+}
+export class Validator {
+  constructor(schema, options) { this.schema = schema; this.options = options || {}; }
+  Check(value) { return checkValue(this.schema, value); }
+  Validate(value) { return this.Check(value) ? { success: true, value } : { success: false, errors: [{ message: "Validation failed" }] }; }
+  Errors(value) { return this.Check(value) ? [] : [{ message: "Validation failed" }]; }
+}
+export class CoercingValidator extends Validator {
+  constructor(schema, options) { super(schema, options); }
+  Coerce(value) { return value; }
+}
+export function compile(schema, options) { return new CoercingValidator(schema, options); }
+export default { Optional, opt, str, num, int, bool, nul, bigint, bytes, unknown, unsafe, lit, oneOf, union, nullable, arr, tuple, map, obj, recursive, equal, Validator, CoercingValidator, compile };
+)PIJS";
+const char* kPiSchemaFormats = R"PIJS(export const formats = Object.freeze({
+  email: (value) => typeof value === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value),
+  uri: (value) => typeof value === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value),
+  uuid: (value) => typeof value === "string" && /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(value),
+  date: (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value),
+  "date-time": (value) => typeof value === "string" && !Number.isNaN(Date.parse(value)),
+  time: (value) => typeof value === "string" && /^\d{2}:\d{2}:\d{2}/.test(value),
+  ipv4: (value) => typeof value === "string" && /^(\d{1,3}\.){3}\d{1,3}$/.test(value),
+  ipv6: (value) => typeof value === "string" && value.includes(":"),
+  hostname: (value) => typeof value === "string" && /^[a-zA-Z0-9.-]+$/.test(value),
+  url: (value) => { try { new URL(value); return true; } catch (_) { return false; } },
+  regex: (value) => { try { new RegExp(value); return true; } catch (_) { return false; } },
+  "json-pointer": (value) => typeof value === "string" && value.startsWith("/"),
+  duration: (value) => typeof value === "string" && /^P/.test(value),
+  iri: (value) => typeof value === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value),
+  "iri-reference": (value) => typeof value === "string",
+  "uri-reference": (value) => typeof value === "string",
+  "uri-template": (value) => typeof value === "string",
+  "idn-email": (value) => typeof value === "string" && value.includes("@"),
+  "idn-hostname": (value) => typeof value === "string",
+  "relative-json-pointer": (value) => typeof value === "string" && /^\d+/.test(value),
+  "json-pointer-uri-fragment": (value) => typeof value === "string" && value.startsWith("#/")
+});
+export default { formats };
+)PIJS";
+const char* kPiTelemetry = R"PIJS(export function defineTelemetrySchema(schema) { return schema; }
+export function telemetryNow() { return Date.now(); }
+const noopSpan = {
+  metrics: undefined, propagation: undefined,
+  addLink() {}, addEvent() {}, setAttributes() {}, setStatus() {},
+  startSpan(options, callback) { return Promise.resolve().then(() => callback(noopSpan)); }
+};
+export const NOOP_TELEMETRY_CONTEXT = noopSpan;
+const noopInstrument = { add() {}, record() {}, inc() {} };
+export const NOOP_TELEMETRY_METRICS = Object.freeze({ counter: () => noopInstrument, upDownCounter: () => noopInstrument, histogram: () => noopInstrument, getCounter: () => noopInstrument, getUpDownCounter: () => noopInstrument, getHistogram: () => noopInstrument });
+export const NOOP_TELEMETRY_PROPAGATION = Object.freeze({ inject: () => undefined, extract: () => NOOP_TELEMETRY_CONTEXT });
+export function createTypedMetrics(metrics) { return metrics || NOOP_TELEMETRY_METRICS; }
+export function createTypedSpanStarter(context, schemas) {
+  const bind = (parent) => (name, attributes, callback) => parent.startSpan({ name, attributes }, (span) => callback(span, bind(span)));
+  return bind(context || NOOP_TELEMETRY_CONTEXT);
+}
+export class InMemoryTelemetryContext {
+  constructor() { this.spans = []; this.traces = new Map(); this.metrics = null; this.propagation = NOOP_TELEMETRY_PROPAGATION; }
+  startSpan(options, callback) {
+    const parent = options && options.parent;
+    const span = {
+      id: "span-" + (this.spans.length + 1),
+      traceId: (parent && parent.traceId) || "trace-" + (this.traces.size + 1),
+      parentId: parent && parent.id,
+      name: (options && options.name) || "span",
+      startedMs: telemetryNow(),
+      endedMs: 0,
+      attributes: Object.assign({}, (options && options.attributes) || {}),
+      events: [], links: [], status: { status: "ok" },
+      metrics: this.metrics || undefined, propagation: this.propagation,
+      addLink(link) { this.links.push(link); },
+      addEvent(name, attributes) { this.events.push({ name, timeMs: telemetryNow() - this.startedMs, attributes: Object.assign({}, attributes || {}) }); },
+      setAttributes(attributes) { Object.assign(this.attributes, attributes || {}); },
+      setStatus(status) { this.status = status || { status: "ok" }; },
+      startSpan(opts, cb) { return this._context.startSpan(Object.assign({}, opts, { parent: this }), cb); }
+    };
+    span._context = this;
+    const record = () => { span.endedMs = telemetryNow(); this.spans.push(span); const list = this.traces.get(span.traceId) || []; list.push(span); this.traces.set(span.traceId, list); };
+    return Promise.resolve()
+      .then(() => callback(span))
+      .then((result) => { record(); return result; }, (error) => { span.setStatus({ status: "error", error: { name: error && error.name || "Error", message: error && error.message || String(error) } }); record(); throw error; });
+  }
+  getTrace(traceId) { const spans = this.traces.get(traceId); return Promise.resolve(spans ? { traceId, spans } : undefined); }
+  findTraces(query) {
+    const traces = [];
+    for (const entry of this.traces.entries()) traces.push({ traceId: entry[0], spans: entry[1] });
+    const limit = query && query.limit ? query.limit : 20;
+    return Promise.resolve({ traces: traces.slice(0, limit) });
+  }
+  findMetrics() { return Promise.resolve([]); }
+}
+export default { defineTelemetrySchema, telemetryNow, NOOP_TELEMETRY_CONTEXT, NOOP_TELEMETRY_METRICS, NOOP_TELEMETRY_PROPAGATION, createTypedMetrics, createTypedSpanStarter, InMemoryTelemetryContext };
+)PIJS";
+const char* kPiTelemetryRender = R"PIJS(export function renderTrace(spans) {
+  const list = Array.isArray(spans) ? spans : [];
+  const lines = [];
+  for (const span of list) {
+    let line = String(span.name || "span");
+    for (const entry of Object.entries(span.attributes || {})) line += " " + entry[0] + "=" + JSON.stringify(entry[1]);
+    const duration = typeof span.endedMs === "number" && typeof span.startedMs === "number" ? span.endedMs - span.startedMs : 0;
+    line += " (" + duration + "ms)";
+    if (span.status && span.status.status === "error") line += " error";
+    lines.push(line);
+    for (const event of span.events || []) lines.push("  · " + event.name);
+  }
+  return lines.join("\n");
+}
+export default { renderTrace };
 )PIJS";
 
 void registerPiExtVirtualModules(js::VirtualModules& modules) {
@@ -20147,9 +20877,13 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-codemode/cloudflare", kPiCodemodeSubpath);
   modules.addSource("@earendil-works/pi-codemode/worker", kPiCodemodeSubpath);
   modules.addSource("@earendil-works/pi-mcp", kPiMcpPackage);
-  modules.addSource("@earendil-works/pi-mcp/config-schema", kPiMcpSubpath);
-  modules.addSource("@earendil-works/pi-mcp/oauth", kPiMcpSubpath);
-  modules.addSource("@earendil-works/pi-mcp/testing", kPiMcpSubpath);
+  modules.addSource("@earendil-works/pi-schema", kPiSchema);
+  modules.addSource("@earendil-works/pi-schema/formats", kPiSchemaFormats);
+  modules.addSource("@earendil-works/pi-telemetry", kPiTelemetry);
+  modules.addSource("@earendil-works/pi-telemetry/render", kPiTelemetryRender);
+  modules.addSource("@earendil-works/pi-mcp/config-schema", kPiMcpConfigSchema);
+  modules.addSource("@earendil-works/pi-mcp/oauth", kPiMcpOAuth);
+  modules.addSource("@earendil-works/pi-mcp/testing", kPiMcpTesting);
   modules.addSource("pi:host", kEmptyModule);
   modules.addSource("pi:unsupported", kUnsupportedTableJs);
 

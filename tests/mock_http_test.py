@@ -762,6 +762,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if count <= 1:
                 self._send_json(429, {"error": {"message": "slow down"}}, headers={"Retry-After": "0"})
                 return
+        elif path == "/retry-date/v1/chat/completions":
+            if count <= 1:
+                self._send_json(
+                    429,
+                    {"error": {"message": "retry on date"}},
+                    headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"},
+                )
+                return
+        elif path == "/retry-true/v1/chat/completions":
+            if count <= 1:
+                self._send_json(
+                    400,
+                    {"error": {"message": "override says retry"}},
+                    headers={"x-should-retry": "true"},
+                )
+                return
+        elif path == "/retry-409/v1/chat/completions":
+            if count <= 1:
+                self._send_json(409, {"error": {"message": "conflict retry"}})
+                return
         elif path == "/retry-nope/v1/chat/completions":
             self._send_json(500, {"error": {"message": "server down"}}, headers={"x-should-retry": "false"})
             return

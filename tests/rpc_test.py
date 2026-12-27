@@ -8785,6 +8785,145 @@ def test_remaining_settings_keys(binary: str, server: MockServer) -> None:
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def test_settings_extended_update_and_bash_path(
+        binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-settings-ext-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    shell_marker = os.path.join(temp, "legacy-shell.txt")
+    wrapper = os.path.join(temp, "wrapper.sh")
+    with open(wrapper, "w", encoding="utf-8") as handle:
+        handle.write(f"#!/bin/sh\necho legacy >> {shell_marker}\nexec /bin/bash \"$@\"\n")
+    os.chmod(wrapper, 0o755)
+    settings = {
+        "defaultProvider": "mock",
+        "defaultModel": "mock-model",
+        "bash": {"path": wrapper},
+        "themes": ["/themes/a", "-/themes/b", "!*.dark"],
+    }
+    with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as handle:
+        json.dump(settings, handle)
+    with open(os.path.join(agent_dir, "keybindings.json"), "w", encoding="utf-8") as handle:
+        json.dump({"submit": "enter", "cancel": "escape"}, handle)
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True)
+    try:
+        r = response_for(rpc, {"id": "se0", "type": "update_settings", "patch": {}})
+        check(r.get("success") is True, f"settings snapshot {r!r}")
+        data = r.get("data", {})
+        check(data.get("shellPath") == wrapper, f"bash.path mapped to shellPath {data!r}")
+        check(data.get("codemode", {}).get("timeoutMs") == 30000,
+              f"codemode timeout summary {data.get('codemode')!r}")
+        check(data.get("codemode", {}).get("memoryLimitMb") == 256,
+              f"codemode memory summary {data.get('codemode')!r}")
+        check(data.get("keybindingCount") == 2,
+              f"keybinding count summary {data.get('keybindingCount')!r}")
+        check(data.get("themes") == ["/themes/a"], f"themes summary {data.get('themes')!r}")
+        check(data.get("themeExcludePaths") == ["/themes/b"],
+              f"themeExcludePaths {data.get('themeExcludePaths')!r}")
+        check(data.get("themeExcludePatterns") == ["*.dark"],
+              f"themeExcludePatterns {data.get('themeExcludePatterns')!r}")
+        check("retry" in data and "provider" in data["retry"],
+              f"retry summary missing {data.get('retry')!r}")
+        check(data.get("images", {}).get("autoResize") is True,
+              f"images summary {data.get('images')!r}")
+
+        r = response_for(rpc, {"id": "se-bash", "type": "bash",
+                               "command": "echo legacy-shell-ok"})
+        check(r.get("success") is True, f"legacy bash path command {r!r}")
+        check("legacy-shell-ok" in r.get("data", {}).get("output", ""),
+              f"legacy bash output {r.get('data')!r}")
+        check(os.path.exists(shell_marker), "legacy bash.path wrapper used")
+
+        patch = {
+            "shellPath": wrapper,
+            "shellCommandPrefix": "export EXT_PREFIX=updated",
+            "httpProxy": "http://127.0.0.1:9999",
+            "httpIdleTimeoutMs": 45000,
+            "websocketConnectTimeoutMs": 12000,
+            "codemode": {"mode": "only", "inlineBudget": 2048,
+                         "timeoutMs": 45000, "memoryLimitMb": 512},
+            "compaction": {
+                "enabled": False, "reserveTokens": 12345, "keepRecentTokens": 678,
+                "modelOverrides": {"mock/mock-model": {"reserveTokens": 7777}},
+            },
+            "branchSummary": {"reserveTokens": 2048, "skipPrompt": True},
+            "retry": {
+                "enabled": False, "maxRetries": 4, "baseDelayMs": 750,
+                "maxAgentDelayMs": 90000,
+                "provider": {"timeoutMs": 47000, "maxRetries": 3,
+                             "maxRetryDelayMs": 22000},
+            },
+            "images": {"autoResize": False, "blockImages": True},
+            "terminal": {"showImages": False, "imageWidthCells": 80},
+            "themes": ["/themes/x", "-/themes/y", "!*.light"],
+        }
+        r = response_for(rpc, {"id": "se1", "type": "update_settings", "patch": patch})
+        check(r.get("success") is True, f"update_settings extended {r!r}")
+        data = r.get("data", {})
+        check(data.get("shellCommandPrefix") == "export EXT_PREFIX=updated",
+              f"shellCommandPrefix summary {data!r}")
+        check(data.get("httpProxy") == "http://127.0.0.1:9999", f"httpProxy {data!r}")
+        check(data.get("httpIdleTimeoutMs") == 45000, f"httpIdleTimeoutMs {data!r}")
+        check(data.get("websocketConnectTimeoutMs") == 12000,
+              f"websocketConnectTimeoutMs {data!r}")
+        codemode = data.get("codemode", {})
+        check(codemode.get("mode") == "only" and codemode.get("inlineBudget") == 2048 and
+              codemode.get("timeoutMs") == 45000 and codemode.get("memoryLimitMb") == 512,
+              f"codemode updated summary {codemode!r}")
+        compaction = data.get("compaction", {})
+        check(compaction.get("enabled") is False and
+              compaction.get("reserveTokens") == 12345 and
+              compaction.get("keepRecentTokens") == 678 and
+              compaction.get("modelOverrides", {}).get("mock/mock-model", {}).get(
+                  "reserveTokens") == 7777,
+              f"compaction summary {compaction!r}")
+        branch = data.get("branchSummary", {})
+        check(branch.get("reserveTokens") == 2048 and branch.get("skipPrompt") is True,
+              f"branchSummary summary {branch!r}")
+        retry = data.get("retry", {})
+        check(retry.get("enabled") is False and retry.get("maxRetries") == 4 and
+              retry.get("baseDelayMs") == 750 and retry.get("maxAgentDelayMs") == 90000 and
+              retry.get("provider", {}).get("timeoutMs") == 47000 and
+              retry.get("provider", {}).get("maxRetries") == 3 and
+              retry.get("provider", {}).get("maxRetryDelayMs") == 22000,
+              f"retry summary {retry!r}")
+        images = data.get("images", {})
+        check(images.get("autoResize") is False and images.get("blockImages") is True,
+              f"images updated {images!r}")
+        check(data.get("showImages") is False and data.get("imageWidthCells") == 80,
+              f"terminal updated {data!r}")
+        check(data.get("themes") == ["/themes/x"] and
+              data.get("themeExcludePaths") == ["/themes/y"] and
+              data.get("themeExcludePatterns") == ["*.light"],
+              f"themes updated {data!r}")
+
+        with open(os.path.join(agent_dir, "settings.json"), "r", encoding="utf-8") as handle:
+            persisted = json.load(handle)
+        check(persisted.get("codemode", {}).get("timeoutMs") == 45000,
+              f"persisted codemode {persisted!r}")
+        check(persisted.get("retry", {}).get("provider", {}).get("maxRetries") == 3,
+              f"persisted retry {persisted!r}")
+        check(persisted.get("bash", {}).get("path") == wrapper,
+              f"persisted legacy bash preserved {persisted!r}")
+
+        bad = response_for(rpc, {
+            "id": "se2", "type": "update_settings",
+            "patch": {"codemode": {"timeoutMs": 50}},
+        })
+        check(bad.get("success") is False and
+              "codemode.timeoutMs" in bad.get("error", ""), f"invalid update {bad!r}")
+        snapshot = response_for(rpc, {"id": "se3", "type": "update_settings", "patch": {}})
+        check(snapshot.get("data", {}).get("codemode", {}).get("timeoutMs") == 45000,
+              f"invalid update did not mutate {snapshot!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def test_settings_themes_keybindings_builtins_and_session_cwd(
         binary: str, server: MockServer) -> None:
     temp = tempfile.mkdtemp(prefix="pi-cpp-settings-reload-cwd-")
@@ -14884,6 +15023,7 @@ def main() -> int:
         test_settings_scope_and_thinking(binary, server)
         test_tool_filters_and_validation(binary, server)
         test_remaining_settings_keys(binary, server)
+        test_settings_extended_update_and_bash_path(binary, server)
         test_auto_retry(binary, server)
         test_cli_sessions_and_file_args(binary, server)
         test_reload_hot_reload(binary, server)

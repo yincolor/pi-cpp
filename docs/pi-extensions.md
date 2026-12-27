@@ -456,7 +456,7 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   compaction 工具写回 session，`bindExtensions` 应用 `extensionFactories`；技能加载/compaction/
   trust 持久化/`tool_search` 扩展可用；`codemode` 扩展工具可执行并注入工具/模型/搜索 API；
   `DefaultPackageManager.resolve` 支持解析与 `onMissing`；`createMcpExtension` 提供资源 3 工具与
-  `/mcp` 状态/重连/启停/exposure/配置回写管理；`AgentSession` 的 reload/extension bindings 仍有轻量近似（宿主内建工具 cwd 已支持按会话/上下文传递）；SDK 子路径模块与 `@mariozechner` 别名及 `isModelType`/pi-ai utils/durable 全子路径/pi-codemode/pi-mcp 值导出已补齐；pi-agent provider
+  `/mcp` 状态/重连/启停/exposure/配置回写管理；`AgentSession` reload/extension bindings 已补齐（`session_shutdown`/`session_start`、settings/resource reload 与事件处理重挂载）；宿主内建工具 cwd 已支持按会话/上下文传递；`pi-durable` `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 适配与 `pi-schema`/`pi-telemetry`/`pi-mcp` 扩展导出、`CombinedAutocompleteProvider` 已补齐；SDK 子路径模块与 `@mariozechner` 别名及 `isModelType`/pi-ai utils/durable 全子路径/pi-codemode/pi-mcp 值导出已补齐；type-only 导出仍由 ts-strip 剥离；pi-agent provider
   选项已转发到 streamFn 且 `onProviderStreamEvent` 在宿主流事件读取时回调，`onPayload` 改写真实
   HTTP 请求体与 `onResponse` 真实 HTTP 状态/头经 `sdk.streamContinue` 双向等待桥接透传到 C++ 适配器，
   `samplingParams`/`cacheRetention`/`metadata`/`timeoutMs` 已被宿主消费；`openai-codex-responses` 的

@@ -2669,6 +2669,16 @@ void testHttpError(const std::string& baseUrl) {
     huge.body = std::string(5000, 'x');
     const std::string hugeError = adapter->formatHttpError(huge);
     CHECK(hugeError.find("... [truncated 1000 chars]") != std::string::npos);
+
+    HttpResult errorString;
+    errorString.status = 401;
+    errorString.body = R"({"error":"token expired"})";
+    CHECK(adapter->formatHttpError(errorString).find("token expired") != std::string::npos);
+
+    HttpResult messageField;
+    messageField.status = 502;
+    messageField.body = R"({"Message":"upstream unavailable"})";
+    CHECK(adapter->formatHttpError(messageField).find("upstream unavailable") != std::string::npos);
   }
 }
 
@@ -3320,6 +3330,27 @@ void testProviderRetry(const std::string& baseUrl) {
     auto [provider, model, request] = makeRequest(1, 60000);
     provider.baseUrl = baseUrl + "/retry-after/v1";
     request.messages[0].content[0].text = "retry after zero";
+    StreamClient client;
+    auto result = client.stream(provider, model, request);
+    CHECK(result.ok);
+  }
+  {
+    auto [provider, model, request] = makeRequest(1, 60000);
+    provider.baseUrl = baseUrl + "/retry-date/v1";
+    StreamClient client;
+    auto result = client.stream(provider, model, request);
+    CHECK(result.ok);
+  }
+  {
+    auto [provider, model, request] = makeRequest(1, 60000);
+    provider.baseUrl = baseUrl + "/retry-true/v1";
+    StreamClient client;
+    auto result = client.stream(provider, model, request);
+    CHECK(result.ok);
+  }
+  {
+    auto [provider, model, request] = makeRequest(1, 60000);
+    provider.baseUrl = baseUrl + "/retry-409/v1";
     StreamClient client;
     auto result = client.stream(provider, model, request);
     CHECK(result.ok);
@@ -4511,6 +4542,34 @@ void testP05Matrix() {
       minute.body = R"JSON({"error":{"message":"rate limit exceeded (tokens per minute)"}})JSON";
       std::string minuteFormatted = adapter->formatHttpError(minute);
       CHECK(!adapter->shouldSkipHttpRetry(minute, minuteFormatted));
+
+      HttpResult unsupported;
+      unsupported.status = 400;
+      unsupported.body = R"JSON({"error":{"message":"Function is not supported for per-user quota."}})JSON";
+      std::string unsupportedFormatted = adapter->formatHttpError(unsupported);
+      CHECK(unsupportedFormatted.find("not available on the Google AI Ultra plan") != std::string::npos);
+
+      HttpResult scopes;
+      scopes.status = 403;
+      scopes.body = R"JSON({"error":{"message":"Request had insufficient authentication scopes."}})JSON";
+      CHECK(adapter->formatHttpError(scopes).find("Run /login to sign in again.") != std::string::npos);
+
+      HttpResult scopeReason;
+      scopeReason.status = 403;
+      scopeReason.body = R"JSON({"error":{"message":"denied","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}})JSON";
+      CHECK(adapter->formatHttpError(scopeReason).find("Run /login to sign in again.") != std::string::npos);
+
+      HttpResult disabled;
+      disabled.status = 403;
+      disabled.body = R"JSON({"error":{"message":"denied","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"SERVICE_DISABLED"}]}})JSON";
+      CHECK(adapter->formatHttpError(disabled).find("Google AI Ultra plan is currently unavailable") !=
+            std::string::npos);
+
+      HttpResult upgrade;
+      upgrade.status = 402;
+      upgrade.body = R"JSON({"error":{"message":"payment required"}})JSON";
+      std::string upgradeFormatted = adapter->formatHttpError(upgrade);
+      CHECK(upgradeFormatted.find("Upgrade at https://ai.dev/ultra") != std::string::npos);
     }
   }
 

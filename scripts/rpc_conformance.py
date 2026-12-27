@@ -117,6 +117,7 @@ def run_fixture(rt, binary: str, server, fixture: dict[str, Any]) -> dict[str, A
         shutil.copyfile(ext_src, ext_dst / "index.js")
 
     timeout_title = fixture.get("ui_timeout_title")
+    ui_responses = fixture.get("ui_responses", {})
     rpc = rt.RpcProc(binary, agent_dir, work_dir, no_session=True, extra_args=["--approve"])
     responses: list[dict[str, Any]] = []
     ui_records: list[dict[str, Any]] = []
@@ -136,16 +137,22 @@ def run_fixture(rt, binary: str, server, fixture: dict[str, Any]) -> dict[str, A
                     ui = {k: v for k, v in record.items() if k not in ("id", "type")}
                     ui_records.append(normalize(ui))
                     method = record.get("method")
-                    if method == "confirm" and record.get("title") != timeout_title:
+                    title = record.get("title")
+                    if title in ui_responses:
+                        reply = {"type": "extension_ui_response", "id": record.get("id")}
+                        reply.update(ui_responses[title])
+                        rpc.send(reply)
+                    elif method == "confirm" and title != timeout_title:
                         rpc.send({"type": "extension_ui_response", "id": record.get("id"),
                                   "confirmed": True, "cancelled": False})
-                    elif method in ("select", "input", "editor") and record.get("title") != timeout_title:
+                    elif method in ("select", "input", "editor") and title != timeout_title:
                         rpc.send({"type": "extension_ui_response", "id": record.get("id"),
                                   "value": "auto", "cancelled": False})
                     continue
                 if rtype == "response" and record.get("id") == request_id:
                     response_record = record
-                    if not is_prompt:
+                    if not is_prompt or not record.get("success"):
+                        settled = True
                         break
                     continue
                 if rtype == "response":
@@ -184,20 +191,21 @@ def main() -> int:
         print(f"error: binary not found: {binary}")
         return 2
     fixture_dir = Path(args.fixtures)
-    paths = sorted(p for p in fixture_dir.glob("*.json") if p.name != "package.json")
-    if args.filter:
-        paths = [p for p in paths if args.filter in p.name or args.filter in p.stem]
-    if not paths:
+    all_paths = sorted(p for p in fixture_dir.glob("*.json") if p.name != "package.json")
+    if not all_paths:
         print(f"error: no fixtures found in {fixture_dir}")
         return 2
-
-    loaded = [(path, json.loads(path.read_text(encoding="utf-8"))) for path in paths]
-    covered = {cmd.get("type") for _, fixture in loaded for cmd in fixture.get("commands", [])}
+    all_loaded = [(path, json.loads(path.read_text(encoding="utf-8"))) for path in all_paths]
+    covered = {cmd.get("type") for _, fixture in all_loaded for cmd in fixture.get("commands", [])}
     missing = sorted(UPSTREAM_RPC_COMMANDS - covered)
     if missing:
         print("error: fixture suite misses RPC commands: " + ", ".join(missing))
         return 2
-
+    loaded = [(path, fixture) for path, fixture in all_loaded
+              if not args.filter or args.filter in path.name or args.filter in path.stem]
+    if not loaded:
+        print(f"error: no fixtures match filter {args.filter!r}")
+        return 2
     rt = load_rpc_test()
     server = rt.MockServer()
     failures: list[str] = []

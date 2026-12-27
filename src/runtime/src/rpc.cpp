@@ -5392,7 +5392,49 @@ class RpcServer {
       Json codemode = Json::object();
       codemode.set("mode", config_.codemodeMode);
       codemode.set("inlineBudget", config_.codemodeInlineBudget);
+      codemode.set("timeoutMs", config_.codemodeTimeoutMs);
+      codemode.set("memoryLimitMb", config_.codemodeMemoryLimitMb);
       data.set("codemode", std::move(codemode));
+    }
+    {
+      Json compaction = Json::object();
+      compaction.set("enabled", config_.compaction.enabled);
+      compaction.set("reserveTokens", config_.compaction.reserveTokens);
+      compaction.set("keepRecentTokens", config_.compaction.keepRecentTokens);
+      Json overrides = Json::object();
+      for (const auto& kv : config_.compactionModelOverrides) {
+        Json item = Json::object();
+        if (kv.second.reserveTokens) item.set("reserveTokens", *kv.second.reserveTokens);
+        if (kv.second.keepRecentTokens) item.set("keepRecentTokens", *kv.second.keepRecentTokens);
+        overrides.set(kv.first, std::move(item));
+      }
+      compaction.set("modelOverrides", std::move(overrides));
+      data.set("compaction", std::move(compaction));
+    }
+    {
+      Json branch = Json::object();
+      branch.set("reserveTokens", config_.branchSummaryReserveTokens);
+      branch.set("skipPrompt", config_.branchSummarySkipPrompt);
+      data.set("branchSummary", std::move(branch));
+    }
+    {
+      Json retry = Json::object();
+      retry.set("enabled", config_.retry.enabled);
+      retry.set("maxRetries", static_cast<int64_t>(config_.retry.maxRetries));
+      retry.set("baseDelayMs", config_.retry.baseDelayMs);
+      retry.set("maxAgentDelayMs", config_.retry.maxAgentDelayMs);
+      Json provider = Json::object();
+      provider.set("timeoutMs", config_.retry.providerTimeoutMs);
+      provider.set("maxRetries", static_cast<int64_t>(config_.retry.providerMaxRetries));
+      provider.set("maxRetryDelayMs", config_.retry.maxRetryDelayMs);
+      retry.set("provider", std::move(provider));
+      data.set("retry", std::move(retry));
+    }
+    {
+      Json images = Json::object();
+      images.set("autoResize", config_.imageAutoResize);
+      images.set("blockImages", config_.blockImages);
+      data.set("images", std::move(images));
     }
     data.set("noTools", config_.noTools);
     data.set("noBuiltinTools", config_.noBuiltinTools);
@@ -5414,6 +5456,9 @@ class RpcServer {
     data.set("themeExcludePatterns", stringArray(config_.themeExcludePatterns));
     data.set("keybindingDiagnostics", stringArray(config_.keybindingDiagnostics));
     data.set("keybindings", config_.keybindings);
+    data.set("keybindingCount", static_cast<int64_t>(config_.keybindings.isObject()
+                                                            ? config_.keybindings.asObject().size()
+                                                            : 0));
     {
       Json builtins = Json::object();
       for (const char* name : {"mcp", "llama.cpp", "codemode", "tool-search"}) {
@@ -6564,16 +6609,122 @@ class RpcServer {
         return fail("Invalid followUpMode setting");
       }
     }
+    auto validNonNegInt = [](const Json* value) {
+      if (!value || !value->isNumber()) return false;
+      const double number = value->asDouble();
+      return number >= 0 && number == static_cast<double>(static_cast<int64_t>(number));
+    };
+    if (const Json* value = patch->find("shellPath"); value && !value->isString()) {
+      return fail("Invalid shellPath setting");
+    }
+    if (const Json* value = patch->find("shellCommandPrefix"); value && !value->isString()) {
+      return fail("Invalid shellCommandPrefix setting");
+    }
+    if (const Json* value = patch->find("httpProxy"); value && !value->isString()) {
+      return fail("Invalid httpProxy setting");
+    }
+    if (const Json* value = patch->find("httpIdleTimeoutMs"); value) {
+      const bool disabled = value->isString() && value->asString() == "disabled";
+      if (!disabled && (!validNonNegInt(value))) return fail("Invalid httpIdleTimeoutMs setting");
+    }
+    if (const Json* value = patch->find("websocketConnectTimeoutMs");
+        value && (!validNonNegInt(value) || value->asDouble() <= 0)) {
+      return fail("Invalid websocketConnectTimeoutMs setting");
+    }
+    if (const Json* codemode = patch->find("codemode"); codemode) {
+      if (!codemode->isObject()) return fail("Invalid codemode setting");
+      if (const Json* mode = codemode->find("mode");
+          mode && (!mode->isString() || (mode->asString() != "on" && mode->asString() != "only"))) {
+        return fail("Invalid codemode.mode setting");
+      }
+      if (const Json* budget = codemode->find("inlineBudget"); budget && !validNonNegInt(budget)) {
+        return fail("Invalid codemode.inlineBudget setting");
+      }
+      if (const Json* timeout = codemode->find("timeoutMs");
+          timeout && (!validNonNegInt(timeout) || timeout->asDouble() < 100 ||
+                      timeout->asDouble() > 600000)) {
+        return fail("Invalid codemode.timeoutMs setting");
+      }
+      if (const Json* memory = codemode->find("memoryLimitMb");
+          memory && (!validNonNegInt(memory) || memory->asDouble() < 16 ||
+                     memory->asDouble() > 2048)) {
+        return fail("Invalid codemode.memoryLimitMb setting");
+      }
+    }
     if (const Json* compaction = patch->find("compaction"); compaction) {
       if (!compaction->isObject()) return fail("Invalid compaction setting");
       if (const Json* enabled = compaction->find("enabled"); enabled && !enabled->isBool()) {
         return fail("Invalid compaction.enabled setting");
+      }
+      if (const Json* reserve = compaction->find("reserveTokens");
+          reserve && !validNonNegInt(reserve)) {
+        return fail("Invalid compaction.reserveTokens setting");
+      }
+      if (const Json* keep = compaction->find("keepRecentTokens");
+          keep && !validNonNegInt(keep)) {
+        return fail("Invalid compaction.keepRecentTokens setting");
+      }
+      if (const Json* overrides = compaction->find("modelOverrides"); overrides) {
+        if (!overrides->isObject()) return fail("Invalid compaction.modelOverrides setting");
+        for (const auto& kv : overrides->asObject()) {
+          if (!kv.second.isObject()) return fail("Invalid compaction.modelOverrides entry");
+          if (const Json* reserve = kv.second.find("reserveTokens");
+              reserve && !validNonNegInt(reserve)) {
+            return fail("Invalid compaction.modelOverrides.reserveTokens setting");
+          }
+          if (const Json* keep = kv.second.find("keepRecentTokens");
+              keep && !validNonNegInt(keep)) {
+            return fail("Invalid compaction.modelOverrides.keepRecentTokens setting");
+          }
+        }
+      }
+    }
+    if (const Json* branch = patch->find("branchSummary"); branch) {
+      if (!branch->isObject()) return fail("Invalid branchSummary setting");
+      if (const Json* reserve = branch->find("reserveTokens");
+          reserve && !validNonNegInt(reserve)) {
+        return fail("Invalid branchSummary.reserveTokens setting");
+      }
+      if (const Json* skip = branch->find("skipPrompt"); skip && !skip->isBool()) {
+        return fail("Invalid branchSummary.skipPrompt setting");
       }
     }
     if (const Json* retry = patch->find("retry"); retry) {
       if (!retry->isObject()) return fail("Invalid retry setting");
       if (const Json* enabled = retry->find("enabled"); enabled && !enabled->isBool()) {
         return fail("Invalid retry.enabled setting");
+      }
+      if (const Json* value = retry->find("maxRetries"); value && !validNonNegInt(value)) {
+        return fail("Invalid retry.maxRetries setting");
+      }
+      if (const Json* value = retry->find("baseDelayMs"); value && !validNonNegInt(value)) {
+        return fail("Invalid retry.baseDelayMs setting");
+      }
+      if (const Json* value = retry->find("maxAgentDelayMs"); value && !validNonNegInt(value)) {
+        return fail("Invalid retry.maxAgentDelayMs setting");
+      }
+      if (const Json* provider = retry->find("provider"); provider) {
+        if (!provider->isObject()) return fail("Invalid retry.provider setting");
+        for (const char* key : {"timeoutMs", "maxRetries", "maxRetryDelayMs"}) {
+          if (const Json* value = provider->find(key); value && !validNonNegInt(value)) {
+            return fail(std::string("Invalid retry.provider.") + key + " setting");
+          }
+        }
+      }
+    }
+    if (const Json* images = patch->find("images"); images) {
+      if (!images->isObject()) return fail("Invalid images setting");
+      if (const Json* value = images->find("autoResize"); value && !value->isBool()) {
+        return fail("Invalid images.autoResize setting");
+      }
+      if (const Json* value = images->find("blockImages"); value && !value->isBool()) {
+        return fail("Invalid images.blockImages setting");
+      }
+    }
+    if (const Json* themes = patch->find("themes"); themes) {
+      if (!themes->isArray()) return fail("Invalid themes setting");
+      for (const auto& item : themes->asArray()) {
+        if (!item.isString()) return fail("Invalid themes setting");
       }
     }
     if (const Json* terminal = patch->find("terminal"); terminal) {
@@ -6600,15 +6751,125 @@ class RpcServer {
       config_.followUpMode = value->asString() == "all" ? QueueMode::All : QueueMode::OneAtATime;
       agent_->setFollowUpMode(config_.followUpMode);
     }
+    if (const Json* value = patch->find("shellPath"); value && value->isString()) {
+      config_.shellPath = value->asString();
+    }
+    if (const Json* value = patch->find("shellCommandPrefix"); value && value->isString()) {
+      config_.shellCommandPrefix = value->asString();
+    }
+    if (const Json* value = patch->find("httpProxy"); value && value->isString()) {
+      config_.httpProxy = value->asString();
+    }
+    if (const Json* value = patch->find("httpIdleTimeoutMs"); value) {
+      if (value->isString() && value->asString() == "disabled") config_.httpIdleTimeoutMs = 0;
+      else if (value->isNumber()) config_.httpIdleTimeoutMs =
+          std::max<int64_t>(0, static_cast<int64_t>(value->asDouble()));
+    }
+    if (const Json* value = patch->find("websocketConnectTimeoutMs");
+        value && value->isNumber()) {
+      config_.websocketConnectTimeoutMs = static_cast<int64_t>(value->asDouble());
+    }
+    if (const Json* codemode = section("codemode")) {
+      if (const Json* value = codemode->find("mode"); value && value->isString()) {
+        config_.codemodeMode = value->asString();
+      }
+      if (const Json* value = codemode->find("inlineBudget"); value && value->isNumber()) {
+        config_.codemodeInlineBudget = static_cast<int64_t>(value->asDouble());
+      }
+      if (const Json* value = codemode->find("timeoutMs"); value && value->isNumber()) {
+        config_.codemodeTimeoutMs = static_cast<int64_t>(value->asDouble());
+      }
+      if (const Json* value = codemode->find("memoryLimitMb"); value && value->isNumber()) {
+        config_.codemodeMemoryLimitMb = static_cast<int64_t>(value->asDouble());
+      }
+    }
     if (const Json* compaction = section("compaction")) {
       if (const Json* enabled = compaction->find("enabled"); enabled && enabled->isBool()) {
         config_.compaction.enabled = enabled->asBool();
+      }
+      if (const Json* reserve = compaction->find("reserveTokens");
+          reserve && reserve->isNumber()) {
+        config_.compaction.reserveTokens = static_cast<int64_t>(reserve->asDouble());
+      }
+      if (const Json* keep = compaction->find("keepRecentTokens");
+          keep && keep->isNumber()) {
+        config_.compaction.keepRecentTokens = static_cast<int64_t>(keep->asDouble());
+      }
+      if (const Json* overrides = compaction->find("modelOverrides");
+          overrides && overrides->isObject()) {
+        for (const auto& kv : overrides->asObject()) {
+          if (!kv.second.isObject()) continue;
+          auto& target = config_.compactionModelOverrides[kv.first];
+          if (const Json* reserve = kv.second.find("reserveTokens");
+              reserve && reserve->isNumber()) {
+            target.reserveTokens = static_cast<int64_t>(reserve->asDouble());
+          }
+          if (const Json* keep = kv.second.find("keepRecentTokens");
+              keep && keep->isNumber()) {
+            target.keepRecentTokens = static_cast<int64_t>(keep->asDouble());
+          }
+        }
+      }
+    }
+    if (const Json* branch = section("branchSummary")) {
+      if (const Json* reserve = branch->find("reserveTokens");
+          reserve && reserve->isNumber()) {
+        config_.branchSummaryReserveTokens = static_cast<int64_t>(reserve->asDouble());
+      }
+      if (const Json* skip = branch->find("skipPrompt"); skip && skip->isBool()) {
+        config_.branchSummarySkipPrompt = skip->asBool();
       }
     }
     if (const Json* retry = section("retry")) {
       if (const Json* enabled = retry->find("enabled"); enabled && enabled->isBool()) {
         config_.autoRetry = enabled->asBool();
         config_.retry.enabled = config_.autoRetry;
+      }
+      if (const Json* value = retry->find("maxRetries"); value && value->isNumber()) {
+        config_.retry.maxRetries = static_cast<int>(value->asDouble());
+      }
+      if (const Json* value = retry->find("baseDelayMs"); value && value->isNumber()) {
+        config_.retry.baseDelayMs = static_cast<int64_t>(value->asDouble());
+      }
+      if (const Json* value = retry->find("maxAgentDelayMs"); value && value->isNumber()) {
+        config_.retry.maxAgentDelayMs = static_cast<int64_t>(value->asDouble());
+      }
+      if (const Json* provider = retry->find("provider");
+          provider && provider->isObject()) {
+        if (const Json* value = provider->find("timeoutMs"); value && value->isNumber()) {
+          config_.retry.providerTimeoutMs = static_cast<int64_t>(value->asDouble());
+        }
+        if (const Json* value = provider->find("maxRetries"); value && value->isNumber()) {
+          config_.retry.providerMaxRetries = static_cast<int>(value->asDouble());
+        }
+        if (const Json* value = provider->find("maxRetryDelayMs"); value && value->isNumber()) {
+          config_.retry.maxRetryDelayMs = static_cast<int64_t>(value->asDouble());
+        }
+      }
+    }
+    if (const Json* images = section("images")) {
+      if (const Json* value = images->find("autoResize"); value && value->isBool()) {
+        config_.imageAutoResize = value->asBool();
+      }
+      if (const Json* value = images->find("blockImages"); value && value->isBool()) {
+        config_.blockImages = value->asBool();
+      }
+    }
+    if (const Json* themes = patch->find("themes"); themes && themes->isArray()) {
+      config_.themes.clear();
+      config_.themeExcludePaths.clear();
+      config_.themeExcludePatterns.clear();
+      for (const auto& item : themes->asArray()) {
+        if (!item.isString() || item.asString().empty()) continue;
+        const std::string raw = item.asString();
+        if (raw[0] == '!') {
+          if (raw.size() > 1) config_.themeExcludePatterns.push_back(raw.substr(1));
+        } else if (raw[0] == '-') {
+          if (raw.size() > 1) config_.themeExcludePaths.push_back(raw.substr(1));
+        } else {
+          const std::string path = raw[0] == '+' ? raw.substr(1) : raw;
+          if (!path.empty()) config_.themes.push_back(path);
+        }
       }
     }
     if (const Json* terminal = section("terminal")) {

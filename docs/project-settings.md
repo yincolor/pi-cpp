@@ -46,7 +46,8 @@
   `branchSummary.{reserveTokens,skipPrompt}`（上游无 branchSummary 模型覆盖设置；branch summary
   使用当前 active model）、`retry.*` 与嵌套 `retry.provider.*`、`packages`（string 或对象
   `{source, autoload?, extensions?, skills?, prompts?, themes?}`）、
-  `steeringMode`、`followUpMode`、`shellPath`、`shellCommandPrefix`、
+  `steeringMode`、`followUpMode`、`shellPath`（兼容旧键 `bash.path`）、`shellCommandPrefix`、
+  `codemode.{mode,inlineBudget,timeoutMs,memoryLimitMb}`、
   `images.{autoResize,blockImages}`、`terminal.{showImages,imageWidthCells}`、`httpProxy`（仅用户级）、
   `httpIdleTimeoutMs`（数字或 `"disabled"`，`0` 表示禁用）、
   `transport`（`auto`/`sse`/`websocket`/`websocket-cached`，兼容旧 `websockets` 布尔）、
@@ -121,6 +122,8 @@
 
 - `tests/test_core.cpp::testSettingsKeysParsing`：settings 解析字段、默认值、资源排除数组、
   `terminal.{showImages,imageWidthCells}`。
+- `tests/rpc_test.py::test_settings_extended_update_and_bash_path`：`bash.path` 旧键映射、
+  codemode/compaction/branchSummary/retry/images/http/themes 摘要与 `update_settings` 持久化/非法 patch 拒绝。
 - `tests/rpc_test.py::test_remaining_settings_keys`：`shellPath` 包装脚本 + `shellCommandPrefix` 经
   RPC bash 生效；资源数组 include/exclude（skills、prompts glob、extensions extra path + 排除）；
   `images.blockImages` 请求体无图片且带占位文本；`compaction.modelOverrides` 抑制自动压缩；
@@ -131,9 +134,9 @@
 - `/reload`/RPC `reload` 热重载已实现，见 `docs/reload.md`。
 - `compaction.modelOverrides` 仅作用于压缩 token 阈值；branchSummary 按上游无模型覆盖设置，使用当前 active model。
 - `transport` 的 WebSocket 仅 `openai-codex-responses` 实际使用；其他 provider 忽略该值并走 SSE。
-- `builtin:` 扩展名、`bash.path`（旧键名）与完整 TUI settings 分类未实现
-  （`/settings` 可编辑覆盖主要运行时项）；`packages` 现已实现（本地源与配置加载有自动化测试，
-  npm/git 真实远端尚无网络验收）。
+- `builtin:` 扩展名与 `bash.path` 旧键已支持；`/settings` 已扩展编辑 codemode、compaction、
+  branchSummary、retry、http/images/transport 等运行时项，完整 TUI settings 分类、主题/键位运行时仍缺；
+  `packages` 已实现（本地源与配置加载有自动化测试，npm/git 真实远端尚无网络验收）。
 - 项目 settings 解析错误仅打印 stderr 诊断，不阻止启动；无诊断汇总列表。
 
 - 项目信任要求包含 `.pi-cpp/packages.json` 与 `.pi-cpp/packages/`（旧 native packages，保留兼容）；

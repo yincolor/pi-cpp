@@ -67,8 +67,10 @@
       （自定义输入通过本地模态提交）；摘要结果展示为 `Navigated with branch summary.`。
     - `/settings`：可编辑设置菜单（标题 `Effective Settings`）。可编辑项：Model（打开模型选择器）、
       Thinking level（打开思考级别选择器）、Auto-compact、Auto-retry、Steering mode、Follow-up mode、
-      Transport、Show images、Image width；其余为只读信息行。修改经 RPC `update_settings` 原子合并写入
-      `<agent-dir>/settings.json` 并即时应用到当前会话，响应后菜单保持选中项并刷新值。
+      Transport、Show images、Image width，以及 codemode、compaction、branchSummary、retry、
+      images、httpIdleTimeoutMs、websocketConnectTimeoutMs 等运行项；其余为只读信息行。修改经 RPC
+      `update_settings` 原子合并写入 `<agent-dir>/settings.json` 并即时应用到当前会话，响应后菜单
+      保持选中项并刷新值。
     - `/mcp`：通过 RPC `get_mcp_status` 展示已连接 MCP 服务器与工具。
     - `/copy`：调用 `get_last_assistant_text` 并通过 OSC 52 写入终端剪贴板。
     - `/fork`：列出用户消息，选择后调用 RPC `fork` 创建分支会话并刷新。
@@ -149,8 +151,9 @@
   不支持带空格路径的引号解析（需先 cd 到目标 cwd 或使用简单路径）。
 - `/trust` 只保存持久决定并提示重启生效；不提供 session-only 选项。启动期仅在未信任、存在 trust
   敏感资源且没有已保存决定时自动弹选择器；已有决定时只显示提示。
-- `/settings` 编辑覆盖当前支持的主要运行时项并持久化到 `settings.json`（不含完整上游 settings
-  分类子菜单、warnings/notices 等全部 TUI 设置）；`/scoped-models`、`/export` 等仍走 CLI/RPC；
+- `/settings` 编辑覆盖当前支持的主要运行时项（含 codemode、compaction、branchSummary、retry、http/images）
+  并持久化到 `settings.json`（不含完整上游 settings 分类子菜单、warnings/notices 等全部 TUI 设置）；
+  `/scoped-models`、`/export` 等仍走 CLI/RPC；
   `/login` 的 provider 选择器为普通本地列表，不含搜索过滤。
 - 未对 Windows/macOS 终端实机验收；FTXUI 7 行为差异可能存在。
 
