@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import http.server
 import json
+import os
 import re
 import struct
 import subprocess
@@ -21,20 +22,31 @@ FAILURES = []
 
 
 def _load_zstd():
+    candidates = []
+    env_library = os.environ.get("PI_CPP_TEST_ZSTD_LIB") or os.environ.get("ZSTD_LIBRARY")
+    if env_library:
+        candidates.append(env_library)
     name = ctypes.util.find_library("zstd")
-    if not name:
-        return None
-    try:
-        lib = ctypes.CDLL(name)
-        lib.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
-        lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
-        lib.ZSTD_decompress.restype = ctypes.c_size_t
-        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
-        lib.ZSTD_isError.restype = ctypes.c_uint
-        return lib
-    except Exception:
-        return None
+    if name:
+        candidates.append(name)
+    # Homebrew's zstd is keg-only on macOS, so find_library() often misses it.
+    for prefix in ("/opt/homebrew/opt/zstd/lib", "/usr/local/opt/zstd/lib",
+                   "/opt/homebrew/lib", "/usr/local/lib"):
+        for filename in ("libzstd.dylib", "libzstd.so", "libzstd.so.1"):
+            candidates.append(os.path.join(prefix, filename))
+    for candidate in candidates:
+        try:
+            lib = ctypes.CDLL(candidate)
+            lib.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
+            lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+            lib.ZSTD_decompress.restype = ctypes.c_size_t
+            lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+            lib.ZSTD_isError.restype = ctypes.c_uint
+            return lib
+        except Exception:
+            continue
+    return None
 
 
 ZSTD = _load_zstd()
