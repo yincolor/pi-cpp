@@ -8,7 +8,7 @@ pi-cpp 使用 GitHub Actions 运行跨平台构建与测试：`.github/workflows
 | --- | --- | --- | --- |
 | `linux` | `ubuntu-latest` | GCC + Ninja + Release，安装 curl/OpenSSL/zlib/zstd/PNG/JPEG/WebP/原生搜索依赖 | 完整 `ctest`（12 项） |
 | `macos` | `macos-latest` | Apple Clang + Ninja + Release，Homebrew `curl`/`openssl@3`/`zstd` | 完整 `ctest`（12 项） |
-| `windows` | `windows-latest` | MSVC (Visual Studio 2022 x64) + vcpkg `curl:x64-windows` + Release | `ctest -L portable`（9 项）与 `--version`/`--help` 冒烟 |
+| `windows` | `windows-latest` | MSVC（CMake 默认 Visual Studio 生成器 x64）+ vcpkg `curl:x64-windows` + Release | `ctest -L portable`（9 项）与 `--version`/`--help` 冒烟 |
 
 `CXX`/平台说明：
 

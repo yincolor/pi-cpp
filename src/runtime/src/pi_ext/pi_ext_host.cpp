@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include <process.h>
@@ -38,6 +39,10 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #define PI_POPEN popen
 #define PI_PCLOSE pclose
 #endif
@@ -1993,6 +1998,27 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
     int64_t totalmem = 0;
     int64_t freemem = 0;
 #ifdef _WIN32
+#elif defined(__APPLE__)
+    int mib[2] = {CTL_HW, HW_MEMSIZE};
+    uint64_t memsize = 0;
+    size_t memsizeLen = sizeof(memsize);
+    if (sysctl(mib, 2, &memsize, &memsizeLen, nullptr, 0) == 0 && memsize > 0) {
+      totalmem = static_cast<int64_t>(memsize);
+    } else {
+      const long pages = sysconf(_SC_PHYS_PAGES);
+      const long pageSize = sysconf(_SC_PAGESIZE);
+      if (pages > 0 && pageSize > 0) totalmem = static_cast<int64_t>(pages) * pageSize;
+    }
+    vm_size_t pageSize = 0;
+    if (host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS) {
+      vm_statistics64_data_t vmstat{};
+      mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+      if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                            reinterpret_cast<host_info64_t>(&vmstat), &count) == KERN_SUCCESS) {
+        freemem = static_cast<int64_t>(vmstat.free_count + vmstat.inactive_count) *
+                  static_cast<int64_t>(pageSize);
+      }
+    }
 #else
     const long pages = sysconf(_SC_PHYS_PAGES);
     const long avail = sysconf(_SC_AVPHYS_PAGES);
@@ -2414,7 +2440,7 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
     }
     std::lock_guard<std::mutex> lock(handle->mutex);
     out.set("ready", handle->headersReady || handle->done);
-    out.set("status", handle->status);
+    out.set("status", static_cast<int64_t>(handle->status));
     out.set("done", handle->done);
     out.set("error", handle->error);
     out.set("aborted", handle->aborted.load());
@@ -2527,7 +2553,12 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
         ::close(errPipe[0]); ::close(errPipe[1]);
         if (!cwd.empty() && chdir(cwd.c_str()) != 0) _exit(127);
         if (const Json* envVal = params.find("env"); envVal && envVal->isObject()) {
-          clearenv();
+          std::vector<std::string> envKeys;
+          for (char** entry = ::environ; entry && *entry; ++entry) {
+            const char* eq = std::strchr(*entry, '=');
+            if (eq && eq != *entry) envKeys.emplace_back(*entry, static_cast<size_t>(eq - *entry));
+          }
+          for (const auto& key : envKeys) unsetenv(key.c_str());
           for (const auto& kv : envVal->asObject()) {
             if (!kv.second.isString()) continue;
             setenv(kv.first.c_str(), kv.second.asString().c_str(), 1);
