@@ -91,13 +91,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-fetchcontent-
       - name: Install build dependencies
-        run: brew install ninja curl openssl@3 zstd
+        run: brew install ninja curl openssl@3 zstd libpng jpeg-turbo webp
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Configure
         run: |
-          PREFIXES="$(brew --prefix curl);$(brew --prefix openssl@3);$(brew --prefix zstd)"
+          PREFIXES="$(brew --prefix curl);$(brew --prefix openssl@3);$(brew --prefix zstd);$(brew --prefix libpng);$(brew --prefix jpeg-turbo);$(brew --prefix webp)"
           set -o pipefail
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \

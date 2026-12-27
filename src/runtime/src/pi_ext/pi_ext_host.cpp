@@ -23,6 +23,7 @@
 
 #ifdef _WIN32
 #include <process.h>
+#include <windows.h>
 #define PI_POPEN _popen
 #define PI_PCLOSE _pclose
 #else
@@ -1889,18 +1890,23 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
   if (op == "node.process.info") {
     Json env = Json::object();
 #ifdef _WIN32
-    extern char** _environ;
-    char** envp = _environ;
+    if (LPCH envBlock = GetEnvironmentStringsA()) {
+      for (const char* entry = envBlock; *entry; entry += std::strlen(entry) + 1) {
+        const char* eq = std::strchr(entry, '=');
+        if (!eq || eq == entry) continue;
+        env.set(std::string(entry, static_cast<size_t>(eq - entry)), eq + 1);
+      }
+      FreeEnvironmentStringsA(envBlock);
+    }
 #else
-    char** envp = ::environ;
-#endif
-    if (envp) {
+    if (char** envp = ::environ) {
       for (char** entry = envp; *entry; ++entry) {
         const char* eq = std::strchr(*entry, '=');
         if (!eq) continue;
         env.set(std::string(*entry, static_cast<size_t>(eq - *entry)), eq + 1);
       }
     }
+#endif
     Json out = Json::object();
     out.set("cwd", processCwd);
     out.set("env", std::move(env));

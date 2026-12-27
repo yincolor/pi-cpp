@@ -20,6 +20,7 @@
 #include "pi/ai/constrained_sampling.hpp"
 #include "pi/ai/sha256.hpp"
 #include "pi/ai/strict_tool_rejections.hpp"
+#include "pi/ai/websocket.hpp"
 #include "test_compat.hpp"
 
 using namespace pi::ai;
@@ -1109,6 +1110,14 @@ void testOpenAiCodexWebSocket(const std::string& baseUrl) {
 
   ProviderConfig provider = makeProvider("/codex-ws/v1");
   StreamClient client;
+  if (!pi::ai::webSocketSupported()) {
+    // libcurl on some distros (e.g. Debian 12) ships headers with the ws API
+    // but compiles WebSocket support out. Verify graceful SSE fallback.
+    StreamRequest request = buildRequest("hi");
+    auto result = client.stream(provider, model, request);
+    CHECK(result.ok);
+    CHECK(result.message.responseId.has_value() && *result.message.responseId == "resp_codex");
+  } else {
   {
     StreamRequest request = buildRequest("hi");
     std::vector<RecordedEvent> events;
@@ -1152,6 +1161,7 @@ void testOpenAiCodexWebSocket(const std::string& baseUrl) {
     CHECK(secondResult.ok);
     CHECK(secondResult.message.responseId.has_value() && *secondResult.message.responseId == "resp_ws_1");
     CHECK(!secondResult.message.content.empty() && secondResult.message.content[0].text == "WS hello");
+  }
   }
 
   // Transport sse must not attempt WebSocket even for the codex adapter.

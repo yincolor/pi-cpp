@@ -28,6 +28,18 @@ int64_t monotonicMs() {
 
 }  // namespace
 
+bool webSocketSupported() {
+#if LIBCURL_VERSION_NUM >= 0x075600
+  const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
+  if (info && info->protocols) {
+    for (const char* const* protocol = info->protocols; *protocol; ++protocol) {
+      if (std::strcmp(*protocol, "ws") == 0) return true;
+    }
+  }
+#endif
+  return false;
+}
+
 struct WebSocketClient::Impl {
   CURL* curl = nullptr;
   curl_slist* headerList = nullptr;
@@ -71,6 +83,10 @@ bool WebSocketClient::connect(const std::string& url,
   impl_->broken = false;
   impl_->idleTimeoutMs = options.idleTimeoutMs;
   impl_->isCancelled = options.isCancelled;
+  if (!webSocketSupported()) {
+    if (error) *error = "libcurl WebSocket support is unavailable";
+    return false;
+  }
   impl_->curl = curl_easy_init();
   if (!impl_->curl) {
     if (error) *error = "curl_easy_init failed";

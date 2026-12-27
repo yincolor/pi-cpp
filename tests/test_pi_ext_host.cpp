@@ -171,9 +171,16 @@ export default function testExtension(pi: ExtensionAPI) {
     context.set("cwd", work.string());
     context.set("sessionId", "sess-1");
     pi::agent::CancelToken cancel;
+#if defined(_WIN32)
+    const std::string expectedPlatform = "win32";
+#elif defined(__APPLE__)
+    const std::string expectedPlatform = "darwin";
+#else
+    const std::string expectedPlatform = "linux";
+#endif
     Json result = host.executeCommand("echo", "  abc ", "/echo abc", context, &cancel);
     check(result.isString() &&
-              result.asString().find("CMD:abc:two:true:linux") != std::string::npos,
+              result.asString().find("CMD:abc:two:true:" + expectedPlatform) != std::string::npos,
           "command result + ui select/confirm");
     check(!uiMethods.empty() && uiMethods[0] == "ui/select", "ui select invoked");
     check(uiParams.size() >= 2 && uiParams[1].stringOr("message") == "picked:two",

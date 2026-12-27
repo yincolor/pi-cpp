@@ -9,6 +9,11 @@
 
 namespace pi::ai {
 
+// Returns true when the linked libcurl was built with WebSocket (ws/wss)
+// protocol support. Version checks alone are not enough because some distro
+// packages ship headers with the ws API but compile the protocol out.
+bool webSocketSupported();
+
 struct WebSocketOptions {
   long connectTimeoutMs = 30000;
   long idleTimeoutMs = 600000;

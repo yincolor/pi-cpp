@@ -679,6 +679,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._handle_openai_responses(data)
         elif path == "/codex/v1/codex/responses":
             self._handle_codex_responses(data)
+        elif path == "/codex-ws/v1/codex/responses":
+            self._handle_codex_responses(data)
         elif path == "/codex-fail-ws/v1/codex/responses":
             self._handle_codex_responses(data)
         elif path == "/codex-incomplete/v1/codex/responses":
