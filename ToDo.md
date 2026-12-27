@@ -318,7 +318,7 @@
   - pi-durable 存储/调度后续已完成：内部完整 Storage 核心、IndexedDB/Store 适配、
     memory/jsonl/sqlite 统一绑定、defineTask/defineSignal/SubmissionSettled、Harness 复杂任务调度
     （phases/checkpoint、waiting/join policy、sleeping/signal、abort、重试/重启、任务图）。
-  - 仍余：复杂 package 依赖解析、Node 后端嵌套 `ctx.executeTool` 限制。
+  - 仍余：复杂 package 依赖解析；Node 后端嵌套 `ctx.executeTool` 已通过异步宿主桥支持。
 
 ## 历史状态（2026-12-26 P0-1/P0-2 批次）
 

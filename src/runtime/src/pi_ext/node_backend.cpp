@@ -42,7 +42,7 @@ const worker = new Worker(path.join(__dirname, "worker.cjs"), {
 worker.stdout.on("data", (chunk) => { try { process.stderr.write(chunk); } catch (_) {} });
 worker.stderr.on("data", (chunk) => { try { process.stderr.write(chunk); } catch (_) {} });
 worker.on("message", (msg) => {
-  if (msg && (msg.t === "hostCall" || msg.t === "commandResult" || msg.t === "ready" || msg.t === "fatal")) {
+  if (msg && (msg.t === "hostCall" || msg.t === "hostCallAsync" || msg.t === "commandResult" || msg.t === "ready" || msg.t === "fatal")) {
     sendJson(msg);
   }
 });
@@ -72,6 +72,8 @@ process.stdin.on("data", (chunk) => {
       replies.port1.postMessage(frame);
       Atomics.store(ctl, 0, 1);
       Atomics.notify(ctl, 0);
+    } else if (frame.t === "hostResultAsync") {
+      worker.postMessage(frame);
     } else if (frame.t === "command" || frame.t === "notify") {
       worker.postMessage(frame);
     } else if (frame.t === "shutdown") {
@@ -261,7 +263,25 @@ function hostCall(op, args) {
   }
   return frame ? frame.result : undefined;
 }
-globalThis.piHost = { call: (kind, op, ...args) => hostCall(op, args) };
+let asyncHostSeq = 0;
+const asyncHostPending = new Map();
+function hostCallAsync(op, args) {
+  const id = ++asyncHostSeq;
+  const safeArgs = sanitizeHostValue(args || [], new WeakSet(), 0);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (!asyncHostPending.has(id)) return;
+      asyncHostPending.delete(id);
+      reject(new Error("piHost.callAsync timed out: " + op));
+    }, 120000);
+    asyncHostPending.set(id, { resolve, reject, timer });
+    parentPort.postMessage({ t: "hostCallAsync", id, op, args: safeArgs || [] });
+  });
+}
+globalThis.piHost = {
+  call: (kind, op, ...args) => hostCall(op, args),
+  callAsync: (kind, op, ...args) => hostCallAsync(op, args),
+};
 
 function logMessage(message) {
   try { hostCall("log.error", [{ message: String(message) }]); } catch (_) {}
@@ -323,6 +343,21 @@ async function runCommand(op, args) {
 
 parentPort.on("message", async (frame) => {
   if (!frame || typeof frame !== "object") return;
+  if (frame.t === "hostResultAsync") {
+    const pending = asyncHostPending.get(frame.id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      asyncHostPending.delete(frame.id);
+      if (frame.error) {
+        const err = new Error(frame.error.message || String(frame.error));
+        if (frame.error.stack) err.stack = frame.error.stack;
+        pending.reject(err);
+      } else {
+        pending.resolve(frame.result);
+      }
+    }
+    return;
+  }
   if (frame.t === "notify") {
     try { await runCommand(frame.op, frame.args || []); }
     catch (error) { logMessage("event dispatch failed: " + (error && error.stack ? error.stack : String(error))); }
@@ -387,9 +422,30 @@ struct NodeBackend::Impl {
   bool stopRequested = false;
   std::string startError;
   size_t loadedCount = 0;
-  uint64_t nextId = 1;
+  std::atomic<uint64_t> nextId{1};
   std::map<uint64_t, std::shared_ptr<Pending>> pending;
   std::mutex writeMutex;
+#ifndef _WIN32
+  bool writeFrame(const Json& frame) {
+    const std::string line = frame.dump() + "\n";
+    std::lock_guard<std::mutex> lock(writeMutex);
+    if (writeFd < 0) return false;
+    const char* data = line.data();
+    size_t remaining = line.size();
+    while (remaining > 0) {
+      ssize_t written = ::write(writeFd, data, remaining);
+      if (written <= 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      data += written;
+      remaining -= static_cast<size_t>(written);
+    }
+    return true;
+  }
+#endif
+  std::vector<std::thread> asyncWorkers;
+  std::mutex asyncWorkersMutex;
   fs::path configPath;
 };
 
@@ -562,6 +618,46 @@ bool NodeBackend::start(const std::string& cwd, const std::string& cacheDir,
             remaining -= static_cast<size_t>(written);
           }
         }
+      } else if (type == "hostCallAsync") {
+        const uint64_t id = static_cast<uint64_t>(frame.intOr("id", 0));
+        const std::string op = frame.stringOr("op");
+        std::vector<Json> args;
+        if (const Json* arr = frame.find("args"); arr && arr->isArray()) {
+          args = arr->asArray();
+        }
+        std::thread asyncWorker([impl, id, op, args = std::move(args)]() {
+          bool ok = true;
+          bool hasResult = false;
+          Json result = Json();
+          std::string callError;
+          try {
+            if (impl->handler) {
+              auto value = impl->handler(op, args);
+              if (value.has_value()) {
+                hasResult = true;
+                result = *value;
+              }
+            }
+          } catch (const std::exception& exc) {
+            ok = false;
+            callError = exc.what();
+          } catch (...) {
+            ok = false;
+            callError = "Node async host call failed";
+          }
+          Json reply = Json::object();
+          reply.set("t", "hostResultAsync");
+          reply.set("id", static_cast<int64_t>(id));
+          reply.set("ok", ok);
+          reply.set("hasResult", hasResult);
+          if (hasResult) reply.set("result", result);
+          if (!ok) reply.set("error", Json::object({{"message", Json(callError)}}));
+          impl->writeFrame(reply);
+        });
+        {
+          std::lock_guard<std::mutex> lock(impl->asyncWorkersMutex);
+          impl->asyncWorkers.push_back(std::move(asyncWorker));
+        }
       } else if (type == "commandResult") {
         const uint64_t id = static_cast<uint64_t>(frame.intOr("id", 0));
         std::shared_ptr<Pending> waiter;
@@ -714,6 +810,14 @@ void NodeBackend::stop() {
     }
     impl_->cv.notify_all();
   }
+  std::vector<std::thread> asyncWorkers;
+  {
+    std::lock_guard<std::mutex> lock(impl_->asyncWorkersMutex);
+    asyncWorkers.swap(impl_->asyncWorkers);
+  }
+  for (auto& worker : asyncWorkers) {
+    if (worker.joinable()) worker.join();
+  }
   (void)wasRunning;
 #endif
 }
@@ -734,7 +838,7 @@ Json NodeBackend::callGlobalStrict(const std::string& name, const Json& args, in
     throw std::runtime_error("Node extension runtime is not running");
   }
   auto waiter = std::make_shared<Pending>();
-  const uint64_t id = impl_->nextId++;
+  const uint64_t id = impl_->nextId.fetch_add(1);
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->pending[id] = waiter;
@@ -820,7 +924,7 @@ Json NodeBackend::callTool(int handle, const std::string& toolCallId, const Json
     throw std::runtime_error("Node extension runtime is not running");
   }
   auto waiter = std::make_shared<Pending>();
-  const uint64_t id = impl_->nextId++;
+  const uint64_t id = impl_->nextId.fetch_add(1);
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->pending[id] = waiter;
@@ -870,7 +974,7 @@ Json NodeBackend::callCommand(int handle, const std::string& commandArgs,
     throw std::runtime_error("Node extension runtime is not running");
   }
   auto waiter = std::make_shared<Pending>();
-  const uint64_t id = impl_->nextId++;
+  const uint64_t id = impl_->nextId.fetch_add(1);
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->pending[id] = waiter;

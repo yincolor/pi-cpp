@@ -88,7 +88,7 @@
    修采样窗口（真实 HOME 下 0.2s grace 未收齐 agent events）。
 2. **真实验收（按可用账号）**：DeepSeek key 已通过 `real_provider_e2e.py`；其他 provider 暂按用户
    条件只复刻逻辑不实测，待有 key/账号后补真实 OAuth/MCP/`update models`。
-3. **扩展 SDK 余项**：核心扩展项已补齐（packages API、MCP 资源/管理器、pi-durable 文件/SQLite/memory/jsonl 持久化与完整 Storage/IndexedDB/store 适配、任务调度 phases/signal/waiting/abort/重试、`node:sqlite` shim、codemode 独立 worker 执行、工具元数据/`tools.execute` 管线）；仍余复杂 package 依赖解析与 Node 后端嵌套扩展工具限制。
+3. **扩展 SDK 余项**：核心扩展项已补齐（packages API、MCP 资源/管理器、pi-durable 文件/SQLite/memory/jsonl 持久化与完整 Storage/IndexedDB/store 适配、任务调度 phases/signal/waiting/abort/重试、`node:sqlite` shim、codemode 独立 worker 执行、工具元数据/`tools.execute` 管线）；仍余复杂 package 依赖解析；Node 后端嵌套扩展工具已通过异步宿主桥支持。
 4. **跨平台/分发**：GitHub Actions Linux/Windows/Debian 12 已通过（macOS CI 已移除），
    Windows 实机与 tag Release 流程待最终确认；Windows/macOS 安装包不在当前范围。
 

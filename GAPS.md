@@ -164,8 +164,9 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 - **真实 provider/账号验收**：OpenAI/Anthropic/Google/Copilot/Azure/Vertex/Bedrock/Cloudflare/llama.cpp
   的真实 key、OAuth 与 wire 行为仍以 mock 验证为主；运行 `scripts/real_provider_e2e.py` 执行真实
   key 验收，模型目录 live pi.dev 刷新与账户列表待实机验证。
-- **扩展 SDK/宿主剩余运行面**：`runToolCall` 边缘语义（并行/错误/校验特例）、Node 后端嵌套扩展工具
-  `ctx.executeTool` 限制。`pi-durable` 已补齐完整 Storage/IndexedDB/store 适配与复杂任务调度
+- **扩展 SDK/宿主剩余运行面**：`runToolCall` 边缘语义（并行/错误/校验特例）、复杂 package 依赖解析。
+  Node 后端嵌套扩展工具 `ctx.executeTool` 已改用宿主异步桥（`hostCallAsync`/`hostResultAsync`）支持；
+  `pi-durable` 已补齐完整 Storage/IndexedDB/store 适配与复杂任务调度
   （defineTask/defineSignal、phases/checkpoint、waiting/join policy、sleeping/signal、abort、重试/重启、任务图）。
   本批已补齐 extension storage/packages API、`pi-durable` 文件/SQLite 持久化（configure/Harness/storage/registry/transcript/signal、`storage/sqlite`、`storage/memory`、`storage/jsonl` 及 `node:sqlite` shim）、
   `createMcpExtension` 资源工具与管理器（状态/重连/启停/exposure/配置回写）、

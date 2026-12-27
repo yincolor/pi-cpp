@@ -2874,3 +2874,15 @@
 - **测试**：`tests/test_pi_ext_host.cpp` `p0_extra` 扩至 40 项，覆盖 IndexedDB/Store 持久化、
   完整 Storage commit/entry/document/refused、quick task、信号唤醒、abort、waiting 依赖及
   任务图/registry/defineSignal/SubmissionSettled；`./build/pi-cpp-test-pi-ext` 通过。
+
+## 2026-12-29 — Node 后端嵌套 ctx.executeTool 异步桥
+
+- **worker 异步宿主协议**：`node_backend.cpp` 的 worker 增加 `piHost.callAsync`，通过
+  `hostCallAsync`/`hostResultAsync` 帧和 `asyncHostPending` Promise 表与主进程交互；主脚本转发两类帧，
+  C++ reader 在线程池中执行宿主回调后回写 `hostResultAsync`，不再阻塞 worker 的唯一事件循环。
+- **extension API 接入**：bootstrap 各模块提供 `callHostAsync`（有 `piHost.callAsync` 时优先异步，否则
+  回退同步 Promise）；`ctx.executeTool`、tool context 与 wrapper `toolCtx.executeTool` 均改走异步桥；
+  `rpc.cpp` 移除 Node 后端嵌套扩展工具拒绝分支，`tools.execute` 可正常回调 Node 扩展工具。
+- **测试/验证**：`tests/rpc_test.py::test_pi_ext_m2c` 新增 `/m2cnested` 命令，断言
+  `ctx.executeTool("m2c_tool", {x:"nested"})` 在 QuickJS、Node、auto 与默认 runtime 配置下均返回
+  `ok:nested` 并持久化条目；定向测试通过，随后全量 ctest 12/12 通过。

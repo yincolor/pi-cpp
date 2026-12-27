@@ -12502,6 +12502,19 @@ export default function (pi) {
       }));
     },
   });
+  pi.registerCommand("m2cnested", {
+    description: "M2C nested executeTool probe",
+    async handler(args, ctx) {
+      let payload;
+      try {
+        const result = await ctx.executeTool("m2c_tool", { x: "nested" });
+        payload = { ok: true, text: result && result.content && result.content[0] && result.content[0].text };
+      } catch (err) {
+        payload = { ok: false, error: String(err && err.message ? err.message : err) };
+      }
+      pi.appendEntry("m2c_nested_result", payload);
+    },
+  });
   pi.registerCommand("m2ccmd", {
     description: "M2C custom UI command",
     async handler(args, ctx) {
@@ -12698,6 +12711,26 @@ export default function (pi) {
             entries = r.get("data", {}).get("entries", [])
             check(any(e.get("type") == "custom" and e.get("customType") == "m2c_result"
                       for e in entries), f"m2c appendEntry persisted {entries!r}")
+
+            rpc.send({"id": "m2c_nested", "type": "prompt", "message": "/m2cnested"})
+            nested_response = None
+            deadline = time.time() + 10
+            while time.time() < deadline and nested_response is None:
+                try:
+                    record = rpc.next_record(1.0)
+                except TimeoutError:
+                    continue
+                if record.get("type") == "response" and record.get("id") == "m2c_nested":
+                    nested_response = record
+            check(nested_response is not None and nested_response.get("success") is True,
+                  f"m2c nested command response {nested_response!r}")
+            r = response_for(rpc, {"id": "m2c_entries2", "type": "get_entries"})
+            entries2 = r.get("data", {}).get("entries", [])
+            nested_entry = next((e for e in entries2 if e.get("customType") == "m2c_nested_result"), None)
+            check(nested_entry is not None, f"m2c nested entry persisted {entries2!r}")
+            nested_data = nested_entry.get("data", {}) if nested_entry else {}
+            check(nested_data.get("ok") is True and nested_data.get("text") == "ok:nested",
+                  f"m2c nested executeTool result {nested_entry!r}")
         finally:
             rpc.close()
 

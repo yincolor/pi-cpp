@@ -471,7 +471,7 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   详见 `node-compat.md`；默认由系统 Node 兜底）。
 - Node 后端：默认 `auto` 为 QuickJS 优先、加载失败回退系统 Node；要求系统 Node 22+，Windows
   构建暂不支持创建 Node 子进程（回退失败时保留 QuickJS 结果）；Node 后端的嵌套扩展工具
-  `ctx.executeTool` 返回明确错误（防止同步桥死锁）；Node 子进程 stderr 警告（如
+  `ctx.executeTool` 通过异步宿主桥（`hostCallAsync`/`hostResultAsync`）支持，不再因同步桥阻塞而报错；Node 子进程 stderr 警告（如
   MODULE_TYPELESS_PACKAGE_JSON）可能出现在 stderr；声明 `pi.runtime=="node"` 或 `.node` addon
   的扩展在 `auto` 下直接走系统 Node。
 - 通用：QuickJS 已有 bytecode 缓存（`<agentDir>/cache/pi-ext-js/bytecode/*.qjs`，非独立预编译

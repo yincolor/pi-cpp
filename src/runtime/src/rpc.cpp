@@ -4464,22 +4464,6 @@ class RpcServer {
       }
       if (op == "tools.execute") {
         const std::string name = params.stringOr("name");
-        if (piExtensions_ && piExtensions_->usingNodeBackend()) {
-          bool isExtensionTool = false;
-          for (const auto& extTool : piExtensions_->tools()) {
-            if (extTool && extTool->name() == name) { isExtensionTool = true; break; }
-          }
-          if (isExtensionTool) {
-            Json content = Json::array();
-            content.push(Json::object({{"type", Json("text")},
-                                       {"text", Json("Tool not found: " + name +
-                                                     " (nested extension tool execution is not supported with the Node extension backend)")}}));
-            Json out = Json::object();
-            out.set("content", std::move(content));
-            out.set("isError", true);
-            return out;
-          }
-        }
         const Json* argsValue = params.find("args");
         const Json requestArgs = argsValue ? *argsValue : Json::object();
         const std::string toolCallId = params.stringOr("toolCallId") + "/nested";

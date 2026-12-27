@@ -1455,6 +1455,11 @@ class URL {
       return [];
     }
   }
+  function callHostAsync(op, params) {
+    const payload = params === undefined ? {} : params;
+    if (typeof piHost.callAsync === "function") return piHost.callAsync("ext.sync", op, payload);
+    return Promise.resolve(piHost.call("ext.sync", op, payload));
+  }
   function makeCtx(extIndex) {
     const ext = state.extensions[extIndex] || { cwd: info.cwd, projectTrusted: true };
     const snap = piHost.call("ext.sync", "host.snapshot", {}) || {};
@@ -1522,11 +1527,11 @@ class URL {
         entryId: entryId === undefined || entryId === null ? "" : String(entryId),
         label: label === undefined || label === null ? null : String(label),
       }); },
-      executeTool: (name, args, options) => Promise.resolve(callHost("tools.execute", {
+      executeTool: (name, args, options) => callHostAsync("tools.execute", {
         name: String(name),
         args: args === undefined ? {} : args,
         options: options === undefined ? null : options,
-      })),
+      }),
       ui: {
         theme: noopTheme,
         select: async (title, options, opts) => {
@@ -1970,14 +1975,12 @@ class URL {
       if (ctxJson.toolCallId !== undefined) toolCtx.toolCallId = ctxJson.toolCallId;
     }
     toolCtx.tools = toolCtx.getAllTools ? toolCtx.getAllTools() : [];
-    toolCtx.executeTool = (name, args, options) => Promise.resolve(
-      piHost.call("ext.sync", "tools.execute", {
-        name: String(name),
-        args: args === undefined ? {} : args,
-        toolCallId: toolCallId,
-        options: options === undefined ? null : options,
-      })
-    );
+    toolCtx.executeTool = (name, args, options) => callHostAsync("tools.execute", {
+      name: String(name),
+      args: args === undefined ? {} : args,
+      toolCallId: toolCallId,
+      options: options === undefined ? null : options,
+    });
     const onUpdate = (partial) => {
       try { piHost.call("ext.sync", "tool.update", { toolCallId, partial }); } catch (_) {}
     };
@@ -5731,10 +5734,13 @@ function hostToolDefinition(name) {
     description: (meta && meta.description) || "",
     parameters: (meta && meta.parameters) || { type: "object", properties: {} },
     async execute(toolCallId, params, signal, onUpdate) {
-      const result = piHost.call("ext.sync", "tools.execute", {
+      const payload = {
         name: toolName, args: params === undefined ? {} : params,
         toolCallId: toolCallId === undefined ? "" : String(toolCallId),
-      }) || {};
+      };
+      const result = await (typeof piHost.callAsync === "function"
+        ? piHost.callAsync("ext.sync", "tools.execute", payload)
+        : Promise.resolve(piHost.call("ext.sync", "tools.execute", payload))) || {};
       const content = Array.isArray(result.content) ? result.content : [];
       const out = {
         content,

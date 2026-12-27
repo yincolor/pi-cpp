@@ -173,8 +173,10 @@ SharedArrayBuffer 复用同一套 bootstrap 与宿主 Core 实现。
   QuickJS 已加载结果与原始诊断并输出警告；`node` 严格模式直接输出错误。
 - 当前 Windows 构建不创建 Node 子进程（`node` 报错；`auto` 回退失败时保留 QuickJS 结果）；
   Windows 原生 CreateProcess/管道实现尚未完成（需 Windows 工具链/实机验收）。
-- 扩展若在同步 `piHost.call` 桥内再次同步调用宿主并回调 Node（例如嵌套 `ctx.executeTool`
-  调用另一个扩展工具）会撞同步桥；pi-cpp 对 Node 后端的嵌套扩展工具返回明确错误而不是挂起。
+- Node 后端嵌套扩展工具 `ctx.executeTool` 通过异步宿主桥支持：worker 侧 `piHost.callAsync` 发送
+  `hostCallAsync` 帧并在 `asyncHostPending` 中等待 `hostResultAsync`，主脚本把帧转给 C++ 并在结果
+  返回时投递到 worker；C++ 在独立线程执行宿主回调，可安全进入 `NodeBackend::callTool` 而不再
+  阻塞/死锁同步桥。同步 `piHost.call` 仍保留并拒绝在已有同步 hostCall 栈内嵌套调用。
 - Node 后端 resolve/load hook 支持无扩展名本地 TS 导入解析（`./x` → `.ts/.mts/.cts/.js/.mjs/.cjs/.json`
   或目录 `index.*`），并用 Node `stripTypeScriptTypes(mode:"transform")`（失败回退宿主 C++ ts-strip）
   转换所有 `.ts/.mts/.cts`（含 `node_modules` 下与参数属性等 transform 语法）；`Readable.setEncoding`
