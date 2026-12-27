@@ -50,8 +50,7 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   手动 compact 后台线程与 abort、tool_search 加载状态持久化（`pi.tool-search-loaded`）、
   JSON Schema `dependentRequired`/`dependentSchemas`/`contains`/`propertyNames` 等。
 - 仍缺：**真实账号/provider 实机验收**（已建 opt-in 脚本 `scripts/real_provider_e2e.py`，待真实
-  key/账号执行）、部分 provider compat/错误分类、扩展 SDK 边缘（pi-durable 完整任务/存储边界、
-  复杂 package 依赖解析）、Node 后端
+  key/账号执行）、部分 provider compat/错误分类、扩展 SDK 边缘（packages 远端/临时刷新边缘）、Node 后端
   Windows 实机验收（GitHub Actions Windows portable CI 已通过；macOS CI 已按需求移除）、预编译发布与
   自研 packages 远程能力；MCP CIMD/step-up/外部登录重连/removeServer 清理/结构化 `mcp list --json`
   已补齐（P0-7），RPC `/share`/`/bug`/`/trust` 与跨平台 CI 已补齐。
@@ -164,7 +163,8 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 - **真实 provider/账号验收**：OpenAI/Anthropic/Google/Copilot/Azure/Vertex/Bedrock/Cloudflare/llama.cpp
   的真实 key、OAuth 与 wire 行为仍以 mock 验证为主；运行 `scripts/real_provider_e2e.py` 执行真实
   key 验收，模型目录 live pi.dev 刷新与账户列表待实机验证。
-- **扩展 SDK/宿主剩余运行面**：`runToolCall` 边缘语义（并行/错误/校验特例）、复杂 package 依赖解析。
+- **扩展 SDK/宿主剩余运行面**：`runToolCall` 边缘语义（并行/错误/校验特例）。
+  DefaultPackageManager 复杂 package 依赖解析已增强（temporary/builtin/offline/autoload delta、npm/git 批量更新与缺失依赖修复、update 匹配建议）；
   Node 后端嵌套扩展工具 `ctx.executeTool` 已改用宿主异步桥（`hostCallAsync`/`hostResultAsync`）支持；
   `pi-durable` 已补齐完整 Storage/IndexedDB/store 适配与复杂任务调度
   （defineTask/defineSignal、phases/checkpoint、waiting/join policy、sleeping/signal、abort、重试/重启、任务图）。
@@ -185,12 +185,12 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   provider 错误分类剩余边缘（Azure/Google 错误边界）；Cloudflare/Bedrock cache/strict 与
   Anthropic/Bedrock strict-tool fallback/response-failure 诊断已在后续批次补齐。
 - 压缩/分支：branchSummary 模型覆盖、摘要调用强制 disable prompt cache、provider 级重试更多边界。
-- 扩展事件剩余：扩展 storage/packages API 的高级依赖解析/远程更新边界。
+- 扩展事件剩余：packages 远端/临时刷新边缘与 marketplace 尚未接入。
 - 模型/设置边缘：`packages` 设置数组、`builtin:` 扩展名、TUI settings 完整分类、`bash.path` 旧键。
 - TUI：粘贴图片、终端实机验收、扩展 select 搜索框/长列表交互。
 
 ### P2：工程化与生态
-- 复用原版 pi-agent packages：settings `packages` 解析、npm/git/本地目录安装与 `pi packages` CLI、`DefaultPackageManager` shim 最小语义。
+- 复用原版 pi-agent packages：settings `packages` 解析、npm/git/本地目录安装与 `pi packages` CLI、`DefaultPackageManager` 语义已完善（仍无 marketplace/内置远程更新）。
 - Windows 实机验证（GitHub Actions MSVC portable CI 已通过；macOS CI 已按需求移除）、AGPL 合规说明与可选后端构建说明。
 - 预编译发布包/安装器/发布配方、真实网络模型目录刷新、线上订阅额度/Radius 上传。
 - 稳定 C++ AgentSession SDK / 公共头文件 / ABI 文档、扩大 parity fixtures/性能稳定性测试。

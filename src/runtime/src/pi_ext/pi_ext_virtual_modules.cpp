@@ -9442,6 +9442,15 @@ export async function detectSupportedImageMimeTypeFromFile(filePath) {
     try { nodeFs.closeSync(fd); } catch (_) {}
   }
 }
+export function isOfflineModeEnabled() {
+  const value = typeof process !== "undefined" && process.env ? process.env.PI_OFFLINE : "";
+  if (!value) return false;
+  const lower = String(value).toLowerCase();
+  return value === "1" || lower === "true" || lower === "yes";
+}
+function isExactNpmVersion(version) {
+  return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(String(version || ""));
+}
 export class DefaultPackageManager {
   constructor(options) {
     this.options = options || {};
@@ -9454,7 +9463,58 @@ export class DefaultPackageManager {
   setProgressCallback(callback) { this.progressCallback = typeof callback === "function" ? callback : undefined; }
   _emit(event) { try { if (this.progressCallback) this.progressCallback(event); } catch (_) {} }
   _projectDir() { return nodePath.join(this.cwd, CONFIG_DIR_NAME || ".pi"); }
-  _baseDir(scope) { return scope === "project" ? this._projectDir() : this.agentDir; }
+  _baseDir(scope) {
+    if (scope === "project") return this._projectDir();
+    if (scope === "temporary") return this.cwd;
+    return this.agentDir;
+  }
+  _withProgress(action, source, message, fn) {
+    this._emit({ type: "start", action, source, message });
+    return Promise.resolve().then(fn).then(
+      (result) => { this._emit({ type: "complete", action, source }); return result; },
+      (error) => {
+        this._emit({ type: "error", action, source, message: error && error.message ? error.message : String(error) });
+        throw error;
+      }
+    );
+  }
+  _hashName(text) {
+    let h = 2166136261;
+    const s = String(text || "");
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    return h.toString(16).padStart(8, "0");
+  }
+  _temporaryRoot() {
+    const root = nodePath.join(this.agentDir || this.cwd, "tmp", "extensions");
+    try {
+      nodeFs.mkdirSync(root, { recursive: true });
+      try { nodeFs.chmodSync(root, 0o700); } catch (_) {}
+    } catch (_) {}
+    return root;
+  }
+  _temporaryDir(prefix, suffix, ref) {
+    const root = this._temporaryRoot();
+    const safePrefix = String(prefix || "pkg").replace(/[^A-Za-z0-9._-]+/g, "_");
+    const hash = this._hashName(String(prefix || "") + "-" + String(suffix || "") + (ref ? "@" + String(ref) : ""));
+    const parts = [safePrefix, hash];
+    if (suffix) {
+      for (const seg of String(suffix).split(/[\\/]+/).filter(Boolean)) {
+        parts.push(seg.replace(/[^A-Za-z0-9._-]+/g, "_"));
+      }
+    }
+    const resolvedRoot = nodePath.resolve(root);
+    const result = nodePath.resolve(resolvedRoot, ...parts);
+    if (result !== resolvedRoot && !result.startsWith(resolvedRoot + nodePath.sep)) return nodePath.join(resolvedRoot, safePrefix, hash);
+    return result;
+  }
+  _npmInstallRoot(scope, temporary) {
+    if (temporary || scope === "temporary") return this._temporaryDir("npm");
+    return nodePath.join(this._baseDir(scope), "npm");
+  }
+  _gitInstallRoot(scope) {
+    if (scope === "temporary") return undefined;
+    return nodePath.join(this._baseDir(scope), "git");
+  }
   _isTrusted() {
     if (this.options.projectTrusted === false) return false;
     if (this.settingsManager && typeof this.settingsManager.isProjectTrusted === "function") {
@@ -9476,6 +9536,7 @@ export class DefaultPackageManager {
   }
   _settingsFile(scope) {
     if (scope === "project") return nodePath.join(this._projectDir(), "settings.json");
+    if (scope === "temporary") return "";
     if (this.agentDir) return nodePath.join(this.agentDir, "settings.json");
     return "";
   }
@@ -9504,7 +9565,7 @@ export class DefaultPackageManager {
       const firstSlash = spec.indexOf("/");
       const at = spec.lastIndexOf("@");
       if (at > 0 && (firstSlash < 0 || at > firstSlash)) { name = spec.slice(0, at); version = spec.slice(at + 1); }
-      return { kind: "npm", original: raw, name, spec, version, identity: "npm:" + name, scope };
+      return { kind: "npm", original: raw, name, spec, version, pinned: !!version && isExactNpmVersion(version), identity: "npm:" + name, scope };
     }
     const isGitUrl = /^(https?|ssh|git):\/\//i.test(raw) || /^[^@\s]+@[^:\s]+:\S+/.test(raw);
     if (raw.startsWith("git:") || raw.startsWith("git+") || isGitUrl) {
@@ -9524,13 +9585,13 @@ export class DefaultPackageManager {
         if (/^[^@\s]+@[^:\s]+:/i.test(value)) repo = value;
         else if (/^(https?|ssh|git):\/\//i.test(value)) repo = value;
         else repo = "https://" + hostKey + "/" + repoPath;
-        return { kind: "git", original: raw, host: hostKey, path: repoPath, repo, ref, identity: "git:" + hostKey + "/" + repoPath, scope };
+        return { kind: "git", original: raw, host: hostKey, path: repoPath, repo, ref, pinned: !!ref, identity: "git:" + hostKey + "/" + repoPath, scope };
       }
     }
     const resolved = nodePath.isAbsolute(raw) ? raw : nodePath.resolve(base, raw);
     let normalized = resolved;
     try { normalized = nodeFs.realpathSync(resolved); } catch (_) {}
-    return { kind: "local", original: raw, path: resolved, identity: "local:" + normalized, scope };
+    return { kind: "local", original: raw, path: resolved, identity: "local:" + normalized, scope, pinned: false };
   }
   _normalizeSourceForSettings(source, scope) {
     const raw = String(source || "").trim();
@@ -9546,8 +9607,11 @@ export class DefaultPackageManager {
     return parsed.identity;
   }
   _getInstalledPathFor(parsed) {
-    if (parsed.kind === "npm") return nodePath.join(this._baseDir(parsed.scope), "npm", "node_modules", ...parsed.name.split("/"));
-    if (parsed.kind === "git") return nodePath.join(this._baseDir(parsed.scope), "git", parsed.host, ...parsed.path.split("/"));
+    if (parsed.kind === "npm") return nodePath.join(this._npmInstallRoot(parsed.scope, parsed.scope === "temporary"), "node_modules", ...parsed.name.split("/"));
+    if (parsed.kind === "git") {
+      if (parsed.scope === "temporary") return this._temporaryDir("git-" + parsed.host, parsed.path, parsed.ref);
+      return nodePath.join(this._baseDir(parsed.scope), "git", parsed.host, ...parsed.path.split("/"));
+    }
     return parsed.path;
   }
   getInstalledPath(source, scope) {
@@ -9676,9 +9740,9 @@ export class DefaultPackageManager {
     }
     return Array.from(enabled.entries()).filter(([, on]) => on).map(([f]) => f);
   }
-  _collectPackageResources(entry, addResource) {
+  _collectPackageResources(entry, addResource, rootOverride) {
     const parsed = this._parseSource(entry.source, entry.scope);
-    const root = this._getInstalledPathFor(parsed);
+    const root = rootOverride || this._getInstalledPathFor(parsed);
     let exists = false;
     try { exists = nodeFs.existsSync(root) && nodeFs.statSync(root).isDirectory(); } catch (_) {}
     if (!exists) return false;
@@ -9694,27 +9758,275 @@ export class DefaultPackageManager {
       else files = this._collectDefaultType(root, pkg, type, hasManifestFields, manifest);
       for (const file of Array.from(new Set(files))) {
         addResource(type, file, {
-          source: entry.source, scope: entry.scope, origin: "package", baseDir: this._baseDir(entry.scope),
+          source: entry.source, scope: entry.scope, origin: "package", baseDir: root,
           packageRoot: root, enabled: true,
         });
       }
     }
     return true;
   }
-  _resolveEntries(entries) {
+  _findAutoloadDeltaBase(entry, entries) {
+    if (entry.scope !== "project" || !entry.filter || entry.filter.autoload !== false) return undefined;
+    const identity = this._identityOfSource(entry.source, entry.scope);
+    return entries.find((item) => item.scope === "user" && this._identityOfSource(item.source, item.scope) === identity);
+  }
+  _getInstalledNpmVersion(installedPath) {
+    try {
+      const pj = this._readJson(nodePath.join(installedPath, "package.json"));
+      return typeof pj.version === "string" && pj.version ? pj.version : undefined;
+    } catch (_) { return undefined; }
+  }
+  _compareVersions(left, right) {
+    const parse = (value) => {
+      const raw = String(value || "").trim().replace(/^v/, "");
+      const plus = raw.indexOf("+");
+      const clean = plus >= 0 ? raw.slice(0, plus) : raw;
+      const dash = clean.indexOf("-");
+      const core = (dash >= 0 ? clean.slice(0, dash) : clean).split(".").map((p) => parseInt(p, 10) || 0);
+      const pre = dash >= 0 ? clean.slice(dash + 1) : "";
+      return { core: [core[0] || 0, core[1] || 0, core[2] || 0], pre };
+    };
+    const a = parse(left), b = parse(right);
+    for (let i = 0; i < 3; i++) { if (a.core[i] !== b.core[i]) return a.core[i] > b.core[i] ? 1 : -1; }
+    if (a.pre === b.pre) return 0;
+    if (!a.pre) return 1;
+    if (!b.pre) return -1;
+    return a.pre > b.pre ? 1 : -1;
+  }
+  _npmInstalledMatches(parsed, installedPath) {
+    const current = this._getInstalledNpmVersion(installedPath);
+    if (!current) return false;
+    if (!parsed.version) return true;
+    if (parsed.pinned) return current === parsed.version;
+    const range = String(parsed.version);
+    if (!range || range === "*" || range === "latest") return true;
+    const cur = this._compareVersions(current, "0.0.0");
+    let base = range;
+    let mode = "";
+    if (base.startsWith("^")) { mode = "^"; base = base.slice(1); }
+    else if (base.startsWith("~")) { mode = "~"; base = base.slice(1); }
+    else if (base.startsWith(">=")) { mode = ">="; base = base.slice(2); }
+    const valid = /^\d+(\.\d+)?(\.\d+)?/.test(base);
+    if (!valid) return true;
+    if (mode === ">=") return this._compareVersions(current, base) >= 0;
+    if (mode === "^") {
+      const b = base.split(".").map((p) => parseInt(p, 10) || 0);
+      if (b[0] > 0) return this._compareVersions(current, base) >= 0 && this._compareVersions(current, (b[0] + 1) + ".0.0") < 0;
+      if (b[1] > 0) return this._compareVersions(current, base) >= 0 && this._compareVersions(current, "0." + (b[1] + 1) + ".0") < 0;
+      return this._compareVersions(current, base) >= 0 && this._compareVersions(current, "0.0." + ((b[2] || 0) + 1)) < 0;
+    }
+    if (mode === "~") {
+      const b = base.split(".").map((p) => parseInt(p, 10) || 0);
+      return this._compareVersions(current, base) >= 0 && this._compareVersions(current, (b[0] || 0) + "." + ((b[1] || 0) + 1) + ".0") < 0;
+    }
+    return cur >= 0 && true;
+  }
+  _getLatestNpmVersion(parsed) {
+    if (isOfflineModeEnabled()) return undefined;
+    try {
+      const result = this._run("npm", ["view", parsed.spec || parsed.name, "version", "--json"], { timeout: 20000 });
+      let latest = String(result.stdout || "").trim();
+      try { latest = String(JSON.parse(latest)); } catch (_) { latest = latest.replace(/^["']|["']$/g, ""); }
+      if (!latest || latest === "undefined" || latest === "null") return undefined;
+      return latest;
+    } catch (_) { return undefined; }
+  }
+  _npmHasAvailableUpdate(parsed, installedPath) {
+    if (isOfflineModeEnabled()) return false;
+    const current = this._getInstalledNpmVersion(installedPath);
+    if (!current) return false;
+    const latest = this._getLatestNpmVersion(parsed);
+    return !!latest && this._compareVersions(latest, current) > 0;
+  }
+  _hasMissingGitDependencies(targetDir) {
+    const pj = this._readJson(nodePath.join(targetDir, "package.json"));
+    const deps = pj && pj.dependencies && typeof pj.dependencies === "object" && !Array.isArray(pj.dependencies) ? pj.dependencies : undefined;
+    if (!deps) return false;
+    const nodeModules = nodePath.resolve(targetDir, "node_modules");
+    return Object.keys(deps).some((name) => {
+      const depPath = nodePath.resolve(nodeModules, name);
+      if (!depPath.startsWith(nodeModules + nodePath.sep)) return false;
+      return !nodeFs.existsSync(depPath);
+    });
+  }
+  _getGitUpdateMarkerPath(targetDir) {
+    return nodePath.join(nodePath.dirname(targetDir), "." + nodePath.basename(targetDir) + ".pi-update-incomplete");
+  }
+  _repairMissingGitDependencies(targetDir) {
+    if (!this._hasMissingGitDependencies(targetDir)) return;
+    this._installDepsSync(targetDir);
+  }
+  _cleanAndInstallGitDependencies(targetDir, markerPath) {
+    let cleaned = true;
+    try { this._run("git", ["clean", "-fdx"], { cwd: targetDir, env: this._envWithGit() }); }
+    catch (error) {
+      cleaned = false;
+      this._emit({ type: "progress", action: "update", source: targetDir, message: "Could not remove all untracked files in " + targetDir + " (" + (error && error.message ? error.message : String(error)) + ")" });
+    }
+    if (nodeFs.existsSync(nodePath.join(targetDir, "package.json"))) this._installDepsSync(targetDir);
+    if (cleaned) { try { nodeFs.rmSync(markerPath, { force: true }); } catch (_) {} }
+  }
+  _gitHead(targetDir) {
+    try { return String(this._run("git", ["rev-parse", "HEAD"], { cwd: targetDir, env: this._envWithGit() }).stdout || "").trim(); }
+    catch (_) { return ""; }
+  }
+  _installGitFresh(parsed, scope) {
+    const target = this._getInstalledPathFor(parsed);
+    try { if (nodeFs.existsSync(target)) nodeFs.rmSync(target, { recursive: true, force: true }); } catch (_) {}
+    const gitRoot = this._gitInstallRoot(scope);
+    if (gitRoot) { try { nodeFs.mkdirSync(gitRoot, { recursive: true }); const ignore = nodePath.join(gitRoot, ".gitignore"); if (!nodeFs.existsSync(ignore)) nodeFs.writeFileSync(ignore, "*\n!.gitignore\n", "utf-8"); } catch (_) {} }
+    nodeFs.mkdirSync(nodePath.dirname(target), { recursive: true });
+    const env = this._envWithGit();
+    try {
+      this._run("git", ["clone", parsed.repo, target], { env });
+      if (parsed.ref) this._run("git", ["checkout", parsed.ref], { cwd: target, env });
+      if (nodeFs.existsSync(nodePath.join(target, "package.json"))) this._installDepsSync(target);
+    } catch (error) {
+      try { nodeFs.rmSync(target, { recursive: true, force: true }); } catch (_) {}
+      throw error;
+    }
+  }
+  _updateGitTarget(parsed, scope) {
+    const target = this._getInstalledPathFor(parsed);
+    if (!nodeFs.existsSync(target)) { this._installGitFresh(parsed, scope); return; }
+    const env = this._envWithGit();
+    const marker = this._getGitUpdateMarkerPath(target);
+    const before = this._gitHead(target);
+    if (parsed.ref) {
+      this._run("git", ["fetch", "origin", parsed.ref], { cwd: target, env });
+      const targetHead = String(this._run("git", ["rev-parse", "FETCH_HEAD"], { cwd: target, env }).stdout || "").trim();
+      if (before !== targetHead) {
+        try { nodeFs.writeFileSync(marker, "", "utf-8"); } catch (_) {}
+        this._run("git", ["reset", "--hard", "FETCH_HEAD"], { cwd: target, env });
+      }
+    } else {
+      this._run("git", ["fetch", "--prune", "origin"], { cwd: target, env });
+      let upstream = "";
+      try { upstream = String(this._run("git", ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], { cwd: target, env }).stdout || "").trim(); } catch (_) { upstream = ""; }
+      if (!upstream) {
+        for (const cand of ["origin/HEAD", "origin/main", "origin/master"]) {
+          try { this._run("git", ["rev-parse", "--verify", cand], { cwd: target, env }); upstream = cand; break; } catch (_) {}
+        }
+      }
+      if (!upstream) throw new Error("Unable to determine git upstream for " + target);
+      const targetHead = String(this._run("git", ["rev-parse", upstream + "^{commit}"], { cwd: target, env }).stdout || "").trim();
+      if (before !== targetHead) {
+        try { nodeFs.writeFileSync(marker, "", "utf-8"); } catch (_) {}
+        this._run("git", ["reset", "--hard", upstream], { cwd: target, env });
+      }
+    }
+    if (nodeFs.existsSync(marker)) this._cleanAndInstallGitDependencies(target, marker);
+    else this._repairMissingGitDependencies(target);
+  }
+  async _refreshTemporaryGitSource(parsed, sourceStr, installedPath) {
+    if (isOfflineModeEnabled()) return;
+    try {
+      if (parsed.ref && /^[0-9a-f]{7,64}$/i.test(parsed.ref)) {
+        const head = this._gitHead(installedPath);
+        if (head.toLowerCase().startsWith(parsed.ref.toLowerCase())) return;
+      }
+      await this._withProgress("pull", sourceStr, "Refreshing " + sourceStr + "...", () => Promise.resolve(this._updateGitTarget(parsed, "temporary")));
+    } catch (_) {}
+  }
+  _installNpmSpecs(specs, scope, temporary) {
+    const root = this._npmInstallRoot(scope, temporary);
+    this._ensureNpmProject(root);
+    const cmd = this._npmInstallArgs(root, specs, "install");
+    this._run(cmd.command, cmd.args, { env: this._envWithGit() });
+  }
+  async _refreshTemporaryNpmSource(parsed, sourceStr, installedPath) {
+    if (isOfflineModeEnabled()) return;
+    try {
+      if (parsed.pinned) return;
+      if (!this._npmHasAvailableUpdate(parsed, installedPath)) return;
+      const spec = parsed.version ? parsed.spec : parsed.name + "@latest";
+      await this._withProgress("install", sourceStr, "Refreshing " + sourceStr + "...", () => Promise.resolve(this._installNpmSpecs([spec], parsed.scope, true)));
+    } catch (_) {}
+  }
+  async _resolveEntries(entries, options) {
+    const opts = options || {};
     const out = { extensions: [], skills: [], prompts: [], themes: [], installFailures: [] };
     const seen = new Set();
     for (const entry of entries) {
       const key = this._identityOfSource(entry.source, entry.scope);
       if (seen.has(key)) continue;
       seen.add(key);
+      const delta = this._findAutoloadDeltaBase(entry, entries);
+      const resourceEntry = delta || entry;
+      const resolvedSource = resourceEntry.source;
+      const resolvedScope = resourceEntry.scope;
+      const parsed = this._parseSource(resolvedSource, resolvedScope);
       const addResource = (type, file, metadata) => {
         if (!out[type]) return;
-        out[type].push({ path: file, enabled: metadata.enabled !== false, metadata });
+        out[type].push({ path: file, enabled: metadata.enabled !== false, metadata: Object.assign({}, metadata, { source: resourceEntry.source, scope: resourceEntry.scope }) });
       };
-      if (!this._collectPackageResources(entry, addResource)) {
-        out.installFailures.push({ source: entry.source, scope: entry.scope, message: "Package is not installed: " + entry.source });
+      if (parsed.kind === "local") {
+        let exists = false;
+        try { exists = nodeFs.existsSync(parsed.path); } catch (_) {}
+        if (!exists) {
+          const failure = { source: entry.source, scope: entry.scope, message: "Package is not installed: " + entry.source };
+          if (isOfflineModeEnabled()) { out.installFailures.push(failure); continue; }
+          if (typeof opts.onMissing === "function") {
+            const action = await opts.onMissing(entry.source);
+            if (action === "skip") { out.installFailures.push(failure); continue; }
+            if (action === "error") throw new Error("Package is not installed: " + entry.source);
+            if (action === "install") {
+              try { await this.install(entry.source, { local: entry.scope === "project" }); }
+              catch (error) { failure.message = error && error.message ? error.message : String(error); out.installFailures.push(failure); continue; }
+            } else throw new Error("Invalid onMissing action: " + String(action));
+          } else { out.installFailures.push(failure); continue; }
+        }
+        try {
+          const st = nodeFs.statSync(parsed.path);
+          if (st.isFile()) {
+            out.extensions.push({ path: parsed.path, enabled: true, metadata: { source: entry.source, scope: entry.scope, origin: "package", baseDir: nodePath.dirname(parsed.path), packageRoot: nodePath.dirname(parsed.path), enabled: true } });
+          } else if (st.isDirectory()) {
+            this._collectPackageResources(resourceEntry, addResource, parsed.path);
+          }
+        } catch (_) {}
+        continue;
       }
+      let installedPath = this._getInstalledPathFor(parsed);
+      let exists = false;
+      try { exists = nodeFs.existsSync(installedPath); } catch (_) {}
+      let needsInstall = !exists;
+      if (parsed.kind === "npm" && exists && !this._npmInstalledMatches(parsed, installedPath)) needsInstall = true;
+      const installMissing = async () => {
+        if (isOfflineModeEnabled()) return false;
+        if (typeof opts.onMissing === "function") {
+          const action = await opts.onMissing(resolvedSource);
+          if (action === "skip") return false;
+          if (action === "error") throw new Error("Missing source: " + resolvedSource);
+          if (action !== "install") throw new Error("Invalid onMissing action: " + String(action));
+        }
+        try {
+          await this._withProgress("install", resolvedSource, "Installing " + resolvedSource + "...", () => Promise.resolve(this._installSync(resolvedSource, { temporary: resolvedScope === "temporary", local: resolvedScope === "project" })));
+          return true;
+        } catch (error) {
+          out.installFailures.push({ source: resolvedSource, scope: resolvedScope, message: error && error.message ? error.message : String(error) });
+          return false;
+        }
+      };
+      if (parsed.kind === "npm") {
+        if (needsInstall) {
+          const ok = await installMissing();
+          if (!ok) continue;
+          installedPath = this._getInstalledPathFor(parsed);
+        } else if (resolvedScope === "temporary") {
+          await this._refreshTemporaryNpmSource(parsed, resolvedSource, installedPath);
+          installedPath = this._getInstalledPathFor(parsed);
+        }
+        if (!nodeFs.existsSync(installedPath)) continue;
+      } else if (parsed.kind === "git") {
+        if (!exists) {
+          const ok = await installMissing();
+          if (!ok) continue;
+        } else if (resolvedScope === "temporary" && !isOfflineModeEnabled()) {
+          await this._refreshTemporaryGitSource(parsed, resolvedSource, installedPath);
+        }
+        if (!nodeFs.existsSync(installedPath)) continue;
+      }
+      this._collectPackageResources(resourceEntry, addResource, installedPath);
     }
     return out;
   }
@@ -9722,50 +10034,40 @@ export class DefaultPackageManager {
     const entries = [];
     if (this._isTrusted()) entries.push(...this._configuredEntries("project"));
     entries.push(...this._configuredEntries("user"));
-    let resolved = this._resolveEntries(entries);
-    if (typeof onMissing === "function" && resolved.installFailures.length) {
-      let installedAny = false;
-      for (const failure of resolved.installFailures.slice()) {
-        const action = await onMissing(failure.source);
-        if (action === "skip") continue;
-        if (action === "error") throw new Error("Package is not installed: " + failure.source);
-        if (action === "install") {
-          await this.install(failure.source, { local: failure.scope === "project" });
-          installedAny = true;
-          continue;
-        }
-        throw new Error("Invalid onMissing action: " + String(action));
-      }
-      if (installedAny) resolved = this._resolveEntries(entries);
-    }
+    const resolved = await this._resolveEntries(entries, { onMissing });
     this._resolved = resolved;
     return this._resolved;
   }
   async checkForAvailableUpdates() {
+    if (isOfflineModeEnabled()) return [];
+    const entries = [];
+    if (this._isTrusted()) entries.push(...this._configuredEntries("project"));
+    entries.push(...this._configuredEntries("user"));
+    const seen = new Set();
     const updates = [];
-    for (const item of this.listConfiguredPackages()) {
-      if (!item.installedPath) continue;
-      let parsed;
-      try { parsed = this._parseSource(item.source, item.scope); } catch (_) { continue; }
+    for (const entry of entries) {
+      const key = this._identityOfSource(entry.source, entry.scope);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (this._findAutoloadDeltaBase(entry, entries)) continue;
+      const parsed = this._parseSource(entry.source, entry.scope);
+      if (parsed.kind === "local" || parsed.pinned) continue;
+      const installedPath = this._getInstalledPathFor(parsed);
+      let exists = false;
+      try { exists = nodeFs.existsSync(installedPath); } catch (_) {}
+      if (!exists) continue;
       try {
         if (parsed.kind === "npm" && parsed.name) {
-          const pj = this._readJson(nodePath.join(item.installedPath, "package.json"));
-          const current = String(pj.version || "");
-          if (!current) continue;
-          if (parsed.version && /^[0-9]/.test(parsed.version)) continue;
-          const result = this._run("npm", ["view", parsed.name, "version", "--json"], { timeout: 20000 });
-          let latest = String(result.stdout || "").trim();
-          try { latest = String(JSON.parse(latest)); } catch (_) { latest = latest.replace(/^["']|["']$/g, ""); }
-          if (latest && latest !== "undefined" && latest !== current)
-            updates.push({ source: item.source, displayName: parsed.name, type: "npm", scope: item.scope });
+          if (!this._npmHasAvailableUpdate(parsed, installedPath)) continue;
+          updates.push({ source: entry.source, displayName: parsed.name, type: "npm", scope: entry.scope });
         } else if (parsed.kind === "git" && parsed.repo) {
-          const local = String(this._run("git", ["-C", item.installedPath, "rev-parse", "HEAD"], { timeout: 20000 }).stdout || "").trim();
+          const local = this._gitHead(installedPath);
           if (!local) continue;
           const ref = parsed.ref || "HEAD";
           const remoteOut = String(this._run("git", ["ls-remote", parsed.repo, ref], { timeout: 20000 }).stdout || "").trim();
           const remote = remoteOut.split(/\s+/)[0] || "";
           if (remote && remote !== local)
-            updates.push({ source: item.source, displayName: parsed.path || item.source, type: "git", scope: item.scope });
+            updates.push({ source: entry.source, displayName: parsed.path || entry.source, type: "git", scope: entry.scope });
         }
       } catch (_) {}
     }
@@ -9774,9 +10076,19 @@ export class DefaultPackageManager {
   async reload() { return this.resolve(); }
   async resolveExtensionSources(sources, options) {
     const opts = options || {};
-    const scope = opts.local ? "project" : "user";
-    const entries = (Array.isArray(sources) ? sources : []).filter((s) => typeof s === "string").map((source) => ({ source, scope, filtered: false, raw: source }));
-    return this._resolveEntries(entries);
+    const scope = opts.temporary ? "temporary" : opts.local ? "project" : "user";
+    const list = Array.isArray(sources) ? sources.filter((s) => typeof s === "string") : [];
+    const entries = [];
+    for (const source of list) {
+      if (source.startsWith("builtin:")) continue;
+      entries.push({ source, scope, filtered: false, raw: source });
+    }
+    const resolved = await this._resolveEntries(entries);
+    for (const source of list) {
+      if (!source.startsWith("builtin:")) continue;
+      resolved.extensions.push({ path: source, enabled: true, metadata: { source: "builtin", scope, origin: "top-level" } });
+    }
+    return resolved;
   }
   _assertProjectTrust(scope) {
     if (scope === "project" && !this._isTrusted()) throw new Error("Project is not trusted; refusing to access project package storage");
@@ -9842,34 +10154,36 @@ export class DefaultPackageManager {
   }
   _installSync(source, options) {
     const opts = options || {};
-    const scope = opts.local ? "project" : "user";
-    this._assertProjectTrust(scope);
+    const temporary = opts.temporary === true;
+    const scope = temporary || opts.scope === "temporary" ? "temporary" : opts.local ? "project" : "user";
+    if (scope === "project") this._assertProjectTrust(scope);
     const parsed = this._parseSource(source, scope);
     if (parsed.kind === "local") {
       if (!nodeFs.existsSync(parsed.path)) throw new Error("Path does not exist: " + parsed.path);
       return;
     }
-    this._emit({ type: "start", action: parsed.kind === "npm" ? "install" : "clone", source });
+    const action = parsed.kind === "npm" ? "install" : "clone";
+    this._emit({ type: "start", action, source });
     if (parsed.kind === "npm") {
-      const root = nodePath.join(this._baseDir(scope), "npm");
-      this._ensureNpmProject(root);
-      const cmd = this._npmInstallArgs(root, [parsed.spec], "install");
-      this._run(cmd.command, cmd.args, { env: this._envWithGit() });
+      this._installNpmSpecs([parsed.spec], scope, temporary);
       this._emit({ type: "complete", action: "install", source });
       return;
     }
-    const target = this._getInstalledPathFor(parsed);
-    try { if (nodeFs.existsSync(target)) nodeFs.rmSync(target, { recursive: true, force: true }); } catch (_) {}
-    nodeFs.mkdirSync(nodePath.dirname(target), { recursive: true });
-    const env = this._envWithGit();
-    this._run("git", ["clone", parsed.repo, target], { env });
-    if (parsed.ref) this._run("git", ["checkout", parsed.ref], { cwd: target, env });
-    this._installDepsSync(target);
-    this._emit({ type: "complete", action: parsed.kind === "git" ? "clone" : "install", source });
+    if (nodeFs.existsSync(this._getInstalledPathFor(parsed))) {
+      this._updateGitTarget(parsed, scope);
+    } else {
+      this._installGitFresh(parsed, scope);
+    }
+    this._emit({ type: "complete", action: "clone", source });
   }
   async install(source, options) {
     try { this._installSync(source, options); }
-    catch (error) { this._emit({ type: "error", action: "install", source, message: error && error.message ? error.message : String(error) }); throw error; }
+    catch (error) {
+      let action = "install";
+      try { const parsed = this._parseSource(source, (options || {}).local ? "project" : "user"); if (parsed.kind === "git") action = "clone"; } catch (_) {}
+      this._emit({ type: "error", action, source, message: error && error.message ? error.message : String(error) });
+      throw error;
+    }
   }
   async installAndPersist(source, options) {
     const opts = options || {};
@@ -9899,43 +10213,109 @@ export class DefaultPackageManager {
     await this.remove(source, opts);
     return this.removeSourceFromSettings(source, opts);
   }
+  _buildNoMatchingPackageMessage(source, entries) {
+    const trimmed = String(source || "").trim();
+    for (const entry of entries) {
+      const parsed = this._parseSource(entry.source, entry.scope);
+      if (parsed.kind === "npm" && (trimmed === parsed.name || trimmed === parsed.spec)) {
+        return "No matching package found for " + source + ". Did you mean " + entry.source + "?";
+      }
+      if (parsed.kind === "git") {
+        const shorthand = parsed.host + "/" + parsed.path;
+        if (trimmed === shorthand || (parsed.ref && trimmed === shorthand + "@" + parsed.ref)) {
+          return "No matching package found for " + source + ". Did you mean " + entry.source + "?";
+        }
+      }
+    }
+    return "No matching package found for " + source;
+  }
+  async _updateNpmBatch(entries, scope) {
+    if (!entries.length) return;
+    const sourceLabel = entries.length === 1 ? entries[0].source : scope + " npm packages";
+    const message = entries.length === 1 ? "Updating " + entries[0].source + "..." : "Updating " + scope + " npm packages...";
+    const specs = entries.map((entry) => entry.parsed.version ? entry.parsed.spec : entry.parsed.name + "@latest");
+    await this._withProgress("update", sourceLabel, message, async () => {
+      if (isOfflineModeEnabled()) return;
+      this._installNpmSpecs(specs, scope, false);
+    });
+    for (const entry of entries) {
+      if (!entry.installedVersion || !entry.targetVersion) continue;
+      const installedPath = this._getInstalledPathFor(entry.parsed);
+      const after = this._getInstalledNpmVersion(installedPath);
+      if (after === entry.installedVersion) {
+        this._emit({
+          type: "progress", action: "update", source: entry.source,
+          message: entry.source + " is still " + after + " (registry reports " + entry.targetVersion + "); npm registry metadata may be stale, try again in a few minutes",
+        });
+      }
+    }
+  }
+  async _updateConfiguredSources(sources) {
+    if (isOfflineModeEnabled() || !sources.length) return;
+    const npmCandidates = [];
+    const gitCandidates = [];
+    for (const entry of sources) {
+      const parsed = this._parseSource(entry.source, entry.scope);
+      if (parsed.kind === "npm") {
+        if (!parsed.pinned) npmCandidates.push(Object.assign({}, entry, { parsed }));
+      } else if (parsed.kind === "git") {
+        gitCandidates.push(Object.assign({}, entry, { parsed }));
+      }
+    }
+    const npmUpdates = [];
+    for (const entry of npmCandidates) {
+      const installedPath = this._getInstalledPathFor(entry.parsed);
+      const installedVersion = this._getInstalledNpmVersion(installedPath);
+      let shouldUpdate = true;
+      let targetVersion;
+      if (installedVersion) {
+        targetVersion = this._getLatestNpmVersion(entry.parsed);
+        if (targetVersion) shouldUpdate = this._compareVersions(targetVersion, installedVersion) > 0;
+      }
+      if (shouldUpdate) npmUpdates.push(Object.assign({}, entry, { installedVersion, targetVersion }));
+    }
+    const userNpm = npmUpdates.filter((entry) => entry.scope === "user");
+    const projectNpm = npmUpdates.filter((entry) => entry.scope === "project");
+    const tasks = [];
+    if (userNpm.length) tasks.push(this._updateNpmBatch(userNpm, "user"));
+    if (projectNpm.length) tasks.push(this._updateNpmBatch(projectNpm, "project"));
+    await Promise.all(tasks);
+    const updated = [];
+    for (const entry of npmUpdates) {
+      const installedPath = this._getInstalledPathFor(entry.parsed);
+      const to = this._getInstalledNpmVersion(installedPath);
+      if (to !== entry.installedVersion) updated.push({ source: entry.source, type: "npm", scope: entry.scope, from: entry.installedVersion, to });
+    }
+    for (const entry of gitCandidates) {
+      const target = this._getInstalledPathFor(entry.parsed);
+      const from = this._gitHead(target);
+      await this._withProgress("update", entry.source, "Updating " + entry.source + "...", () => Promise.resolve(this._updateGitTarget(entry.parsed, entry.scope)));
+      const to = this._gitHead(target);
+      if (from !== to) updated.push({ source: entry.source, type: "git", scope: entry.scope, from, to });
+    }
+    for (const pkg of updated) {
+      const fmt = (value) => value === undefined ? "(none)" : pkg.type === "git" ? String(value).slice(0, 7) : String(value);
+      const scopeText = pkg.scope === "project" ? " (project)" : "";
+      this._emit({ type: "result", action: "update", source: pkg.source, message: pkg.source + scopeText + " " + fmt(pkg.from) + " -> " + fmt(pkg.to) });
+    }
+  }
   async update(source) {
     const entries = [];
     if (this._isTrusted()) entries.push(...this._configuredEntries("project"));
     entries.push(...this._configuredEntries("user"));
-    const seen = new Set();
     let matched = false;
+    const updateSources = [];
     const targetIdentity = source ? this._identityOfSource(source, "user") : undefined;
     for (const entry of entries) {
-      const parsed = this._parseSource(entry.source, entry.scope);
-      const key = parsed.identity;
-      if (source) {
-        if (key !== targetIdentity && entry.source !== source) continue;
-        matched = true;
-      }
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (parsed.kind === "local") continue;
-      const target = this._getInstalledPathFor(parsed);
-      let exists = false;
-      try { exists = nodeFs.existsSync(target); } catch (_) {}
-      if (parsed.kind === "npm") {
-        if (parsed.version && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(parsed.version)) continue;
-        const root = nodePath.join(this._baseDir(entry.scope), "npm");
-        this._ensureNpmProject(root);
-        const desired = parsed.version ? parsed.name + "@" + parsed.version : parsed.name + "@latest";
-        const cmd = this._npmInstallArgs(root, [desired], "install");
-        this._run(cmd.command, cmd.args, { env: this._envWithGit() });
-      } else {
-        if (!exists) { this._installSync(entry.source, { local: entry.scope === "project" }); continue; }
-        const env = this._envWithGit();
-        this._run("git", ["fetch", "--prune", "origin"], { cwd: target, env });
-        if (parsed.ref) this._run("git", ["checkout", parsed.ref], { cwd: target, env });
-        else this._run("git", ["reset", "--hard", "@{upstream}"], { cwd: target, env });
-        this._installDepsSync(target);
-      }
+      const key = this._identityOfSource(entry.source, entry.scope);
+      const isMatch = !source || key === targetIdentity || entry.source === source;
+      if (source && isMatch) matched = true;
+      if (source && !isMatch) continue;
+      if (entry.scope === "project" && this._findAutoloadDeltaBase(entry, entries)) continue;
+      updateSources.push(entry);
     }
-    if (source && !matched) throw new Error("No matching package found for " + source);
+    if (source && !matched) throw new Error(this._buildNoMatchingPackageMessage(source, entries));
+    await this._updateConfiguredSources(updateSources);
   }
   addSourceToSettings(source, options) {
     const opts = options || {};

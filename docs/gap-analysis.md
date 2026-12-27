@@ -9,7 +9,7 @@
 > 分类、摘要禁用 prompt cache、branchSummary 语义澄清）、原版 packages 复用，以及真实 npm
 > registry/GitHub git packages 安装/加载/更新/移除验收（同时补齐扩展 `agent_settled` 事件）。
 > 剩余差距集中在 **其他 provider 真实账号验收（用户仅有 DeepSeek key，已实机通过；其余按用户
-> 要求仅逻辑复刻不实测）、扩展 SDK 高级边缘（`pi-durable` sqlite/复杂调度、复杂 package 依赖解析）、跨平台实机；
+> 要求仅逻辑复刻不实测）、扩展 SDK 边缘（packages 远端/临时刷新、marketplace、`runToolCall` 边缘）、跨平台实机；
 > deb/rpm 打包已接入 Debian 12 CI。**
 
 ## 一、AI Provider / 协议 / 认证
@@ -88,7 +88,7 @@
    修采样窗口（真实 HOME 下 0.2s grace 未收齐 agent events）。
 2. **真实验收（按可用账号）**：DeepSeek key 已通过 `real_provider_e2e.py`；其他 provider 暂按用户
    条件只复刻逻辑不实测，待有 key/账号后补真实 OAuth/MCP/`update models`。
-3. **扩展 SDK 余项**：核心扩展项已补齐（packages API、MCP 资源/管理器、pi-durable 文件/SQLite/memory/jsonl 持久化与完整 Storage/IndexedDB/store 适配、任务调度 phases/signal/waiting/abort/重试、`node:sqlite` shim、codemode 独立 worker 执行、工具元数据/`tools.execute` 管线）；仍余复杂 package 依赖解析；Node 后端嵌套扩展工具已通过异步宿主桥支持。
+3. **扩展 SDK 余项**：核心扩展项已补齐（packages API、MCP 资源/管理器、pi-durable 文件/SQLite/memory/jsonl 持久化与完整 Storage/IndexedDB/store 适配、任务调度 phases/signal/waiting/abort/重试、`node:sqlite` shim、codemode 独立 worker 执行、工具元数据/`tools.execute` 管线、复杂 package 依赖解析增强）；仍余 packages 远端/临时刷新边缘与 marketplace；Node 后端嵌套扩展工具已通过异步宿主桥支持。
 4. **跨平台/分发**：GitHub Actions Linux/Windows/Debian 12 已通过（macOS CI 已移除），
    Windows 实机与 tag Release 流程待最终确认；Windows/macOS 安装包不在当前范围。
 

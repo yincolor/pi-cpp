@@ -2886,3 +2886,19 @@
 - **测试/验证**：`tests/rpc_test.py::test_pi_ext_m2c` 新增 `/m2cnested` 命令，断言
   `ctx.executeTool("m2c_tool", {x:"nested"})` 在 QuickJS、Node、auto 与默认 runtime 配置下均返回
   `ok:nested` 并持久化条目；定向测试通过，随后全量 ctest 12/12 通过。
+
+## 2026-12-29 — 复杂 package 依赖解析增强（DefaultPackageManager）
+
+- **scope / 来源语义**：支持 `temporary`（`resolveExtensionSources(..., {temporary:true})`，固定缓存目录）、
+  `builtin:<name>` 资源、离线模式（`PI_OFFLINE` 跳过安装/更新，保留已安装资源）、项目 `autoload:false`
+  向用户级同 identity 包回退基础资源、本地文件/dir 路径与相对 settings 解析。
+- **npm 更新**：版本比较、范围匹配（caret/tilde/>=/pinned）、latest 检查；按 user/project 分组批量
+  安装（单次 npm install）、stale registry 提示、progress 事件；pinned 包跳过更新。
+- **git 更新与依赖修复**：fresh clone/checkout + 依赖安装、已有仓库 fetch/ref/upstream 更新、
+  缺失依赖检测与 marker 清理/修复、离线跳过、临时 git 刷新。
+- **错误/兼容**：`update(source)` identity 匹配与 `Did you mean ...?` 建议、缺失包 install 失败收集到
+  `installFailures`、`onMissing` skip/error/install 保留；`resolve`/`checkForAvailableUpdates`
+  跳过 autoload delta 与离线未安装项。
+- **测试**：`tests/test_pi_ext_host.cpp` `p0_extra` 从 45 扩至 52 项，新增 builtin、temporary、
+  autoload delta、offline、update no-match 建议、npm 批量更新（单次 install + 1.0.0→2.0.0 事件）、
+  git 缺失依赖检测断言；`./build/pi-cpp-test-pi-ext` 通过。

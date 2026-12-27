@@ -277,7 +277,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promises as fsp } from "node:fs";
 import { contentText, getDeclaredTools, renderSystemMessageUpdate, createAssistantMessageEventStream, validateToolArguments, validateToolCall } from "@earendil-works/pi-ai";
 import { Agent, AgentHarness, InMemorySessionRepo, runToolCall, wrapToolDefinition, streamProxy } from "@earendil-works/pi-agent-core";
-import { Theme, buildSessionProjection, convertToLlm, estimateTokens, shouldCompact, formatDimensionNote, parseSessionEntries, resizeImage, convertToPng, AgentSession, createAgentSession, SessionManager, ModelRuntime, DefaultResourceLoader, SettingsManager, createReadTool, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, prepareCompaction, compact, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, generateSummary, generateSummaryWithUsage, generateBranchSummary, prepareBranchEntries, collectEntriesForBranchSummary, serializeConversation, ProjectTrustStore, createToolSearchExtension, createCodemodeExtension, createMcpExtension, loadMcpConfig, DefaultPackageManager, getAgentDir, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, wrapRegisteredTool, wrapRegisteredTools, ModelRegistry, resolveCliModel, resolveModelScopeWithDiagnostics, AgentSessionRuntime, createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeTypeFromFile, detectSupportedImageMimeType } from "@earendil-works/pi-coding-agent";
+import { Theme, buildSessionProjection, convertToLlm, estimateTokens, shouldCompact, formatDimensionNote, parseSessionEntries, resizeImage, convertToPng, AgentSession, createAgentSession, SessionManager, ModelRuntime, DefaultResourceLoader, SettingsManager, createReadTool, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, prepareCompaction, compact, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, generateSummary, generateSummaryWithUsage, generateBranchSummary, prepareBranchEntries, collectEntriesForBranchSummary, serializeConversation, ProjectTrustStore, createToolSearchExtension, createCodemodeExtension, createMcpExtension, loadMcpConfig, DefaultPackageManager, isOfflineModeEnabled, getAgentDir, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, wrapRegisteredTool, wrapRegisteredTools, ModelRegistry, resolveCliModel, resolveModelScopeWithDiagnostics, AgentSessionRuntime, createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeTypeFromFile, detectSupportedImageMimeType } from "@earendil-works/pi-coding-agent";
 import { defineDoc, defineTask, defineSignal, SubmissionSettled, ROOT_CONVERSATION_ID, configure, Harness, createFileStorage, createRegistry, registryReader, ConversationTranscript, deliverSignal, readSignal } from "@earendil-works/pi-durable";
 import { IndexedDbStorage } from "@earendil-works/pi-durable/storage/indexeddb";
 import { StoreStorage } from "@earendil-works/pi-durable/storage/store";
@@ -903,6 +903,87 @@ export default function m3Extension(pi) {
         const p0UpdateDpm = new DefaultPackageManager({ cwd: p0Root, agentDir: p0UpdateDir, projectTrusted: true });
         p0UpdateDpm._run = () => ({ stdout: "\"2.0.0\"\n", stderr: "" });
         const p0Updates = await p0UpdateDpm.checkForAvailableUpdates();
+        const p0BuiltinResolved = await p0LocalDpm.resolveExtensionSources(["builtin:echo"], { local: false });
+        const p0TemporaryResolved = await p0LocalDpm.resolveExtensionSources([p0LocalPkg], { temporary: true });
+        let p0AutoloadDelta = null;
+        {
+          const p0DeltaRoot = path.join(p0Root, "delta");
+          const p0DeltaAgent = path.join(p0DeltaRoot, "agent");
+          fs.mkdirSync(path.join(p0DeltaRoot, ".pi"), { recursive: true });
+          fs.mkdirSync(p0DeltaAgent, { recursive: true });
+          fs.writeFileSync(path.join(p0DeltaAgent, "settings.json"), JSON.stringify({ packages: [p0LocalPkg] }));
+          fs.writeFileSync(path.join(p0DeltaRoot, ".pi", "settings.json"), JSON.stringify({ packages: [{ source: p0LocalPkg, autoload: false }] }));
+          const p0DeltaDpm = new DefaultPackageManager({ cwd: p0DeltaRoot, agentDir: p0DeltaAgent, projectTrusted: true });
+          p0AutoloadDelta = await p0DeltaDpm.resolve();
+        }
+        let p0OfflineResolved = null;
+        let p0OfflineEnabled = false;
+        let p0OfflineRunCalled = false;
+        {
+          const p0OfflineAgent = path.join(p0Root, "offline-agent");
+          const p0OfflinePkg = path.join(p0OfflineAgent, "npm", "node_modules", "offline-pkg");
+          fs.mkdirSync(p0OfflinePkg, { recursive: true });
+          fs.writeFileSync(path.join(p0OfflinePkg, "package.json"), JSON.stringify({ name: "offline-pkg", version: "1.0.0", pi: { extensions: ["./index.js"] } }));
+          fs.writeFileSync(path.join(p0OfflinePkg, "index.js"), "export default function () {}\n");
+          fs.writeFileSync(path.join(p0OfflineAgent, "settings.json"), JSON.stringify({ packages: ["npm:offline-pkg", "npm:offline-absent"] }));
+          const p0OfflineDpm = new DefaultPackageManager({ cwd: p0Root, agentDir: p0OfflineAgent, projectTrusted: false });
+          p0OfflineDpm._run = () => { p0OfflineRunCalled = true; throw new Error("should not run in offline mode"); };
+          const p0PrevOffline = process.env.PI_OFFLINE;
+          process.env.PI_OFFLINE = "1";
+          try {
+            p0OfflineEnabled = isOfflineModeEnabled();
+            p0OfflineResolved = await p0OfflineDpm.resolve(async () => "install");
+          } finally {
+            if (p0PrevOffline === undefined) delete process.env.PI_OFFLINE; else process.env.PI_OFFLINE = p0PrevOffline;
+          }
+        }
+        let p0NoMatchError = "";
+        {
+          const p0NoMatchRoot = path.join(p0Root, "nomatch");
+          fs.mkdirSync(path.join(p0NoMatchRoot, ".pi"), { recursive: true });
+          fs.writeFileSync(path.join(p0NoMatchRoot, ".pi", "settings.json"), JSON.stringify({ packages: ["https://github.com/example/no-such-pkg"] }));
+          const p0NoMatchDpm = new DefaultPackageManager({ cwd: p0NoMatchRoot, agentDir: path.join(p0NoMatchRoot, "agent"), projectTrusted: true });
+          try { await p0NoMatchDpm.update("github.com/example/no-such-pkg"); }
+          catch (e) { p0NoMatchError = String(e && e.message || e); }
+        }
+        const p0BatchDpm = new DefaultPackageManager({ cwd: p0Root, agentDir: p0UpdateDir, projectTrusted: true });
+        fs.writeFileSync(path.join(p0UpdateDir, "settings.json"), JSON.stringify({ packages: ["npm:updatable", "npm:updatable-two"] }));
+        for (const p0BatchName of ["updatable", "updatable-two"]) {
+          const p0BatchPkgDir = path.join(p0UpdateDir, "npm", "node_modules", p0BatchName);
+          fs.mkdirSync(p0BatchPkgDir, { recursive: true });
+          fs.writeFileSync(path.join(p0BatchPkgDir, "package.json"), JSON.stringify({ name: p0BatchName, version: "1.0.0" }));
+        }
+        const p0BatchEvents = [];
+        const p0BatchInstallCalls = [];
+        p0BatchDpm.setProgressCallback((event) => p0BatchEvents.push(event));
+        p0BatchDpm._run = (command, args) => {
+          const list = Array.isArray(args) ? args : [];
+          if (list[0] === "view") return { stdout: "\"2.0.0\"\n", stderr: "" };
+          if (list[0] === "install") {
+            const specs = [];
+            for (let i = 1; i < list.length; i++) {
+              if (String(list[i]).startsWith("--")) break;
+              specs.push(String(list[i]));
+            }
+            p0BatchInstallCalls.push(specs);
+            for (const spec of specs) {
+              const at = spec.lastIndexOf("@");
+              const name = at > 0 ? spec.slice(0, at) : spec;
+              const pkgDir = path.join(p0UpdateDir, "npm", "node_modules", name);
+              if (fs.existsSync(pkgDir)) fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name, version: "2.0.0" }));
+            }
+          }
+          return { stdout: "", stderr: "" };
+        };
+        await p0BatchDpm.update();
+        const p0BatchVersions = ["updatable", "updatable-two"].map((name) => JSON.parse(String(fs.readFileSync(path.join(p0UpdateDir, "npm", "node_modules", name, "package.json"), "utf-8"))).version);
+        const p0BatchResultMessages = p0BatchEvents.filter((event) => event.type === "result").map((event) => String(event.message || ""));
+        const p0GitDepDir = path.join(p0Root, "gitdep-pkg");
+        fs.mkdirSync(p0GitDepDir, { recursive: true });
+        fs.writeFileSync(path.join(p0GitDepDir, "package.json"), JSON.stringify({ dependencies: { "left-pad": "1.0.0" } }));
+        const p0GitDepsMissingBefore = p0LocalDpm._hasMissingGitDependencies(p0GitDepDir);
+        fs.mkdirSync(path.join(p0GitDepDir, "node_modules", "left-pad"), { recursive: true });
+        const p0GitDepsMissingAfter = p0LocalDpm._hasMissingGitDependencies(p0GitDepDir);
         const p0ExtEvents = [];
         const p0ExtFactory = (pi) => {
           pi.on("session_start", (event) => { p0ExtEvents.push("start:" + event.reason); });
@@ -1090,6 +1171,13 @@ export default function m3Extension(pi) {
           p0WaitChildDone.state.outcome.status === "completed" && p0WaitParentDone.state.outcome.status === "completed" && p0WaitParentDone.state.outcome.result === "completed",
           !!p0TaskSnapshot.tasks && Object.keys(p0TaskSnapshot.tasks).length >= 5 && p0TaskGraph.nodes.length === Object.keys(p0TaskSnapshot.tasks).length && !!p0RegistrySnap.quick && !!p0RegistrySnap.waiter,
           !!p0SignalObj && p0SignalObj.signal === "pi.submission-settled" && p0SignalObj.key === "x" && !!p0TaskHarness && !!p0SleepDef.definition && !!p0SleepDef.phases,
+          p0BuiltinResolved.extensions.length === 1 && p0BuiltinResolved.extensions[0].path === "builtin:echo" && p0BuiltinResolved.extensions[0].metadata.source === "builtin" && p0BuiltinResolved.extensions[0].metadata.scope === "user" && p0BuiltinResolved.extensions[0].metadata.origin === "top-level",
+          p0TemporaryResolved.extensions.length === 1 && p0TemporaryResolved.extensions[0].path.endsWith("index.js") && p0TemporaryResolved.extensions[0].metadata.scope === "temporary",
+          p0AutoloadDelta.extensions.length === 1 && p0AutoloadDelta.extensions[0].path.endsWith("index.js"),
+          p0OfflineEnabled && p0OfflineResolved.extensions.length === 1 && p0OfflineResolved.installFailures.length === 0 && !p0OfflineRunCalled,
+          p0NoMatchError.includes("No matching package found for github.com/example/no-such-pkg") && p0NoMatchError.includes("Did you mean https://github.com/example/no-such-pkg"),
+          p0BatchInstallCalls.length === 1 && p0BatchInstallCalls[0].length === 2 && p0BatchVersions[0] === "2.0.0" && p0BatchVersions[1] === "2.0.0" && p0BatchResultMessages.length === 2 && p0BatchResultMessages.every((message) => message.includes("1.0.0 -> 2.0.0")),
+          p0GitDepsMissingBefore === true && p0GitDepsMissingAfter === false,
         ];
         out.p0 = [
           p0DirLoaded.skills.length, p0DirLoaded.skills[0] && p0DirLoaded.skills[0].name,
@@ -1698,7 +1786,7 @@ export default function m3Extension(pi) {
                   ah[2].asString() == "call:ctx_tool,result:ctx_tool" && ah[3].asBool(),
               "pi-agent-core AgentHarness/InMemorySessionRepo hooks");
         const auto& p0x = parsed.at("p0_extra").asArray();
-        bool p0ExtraAllTrue = p0x.size() == 45;
+        bool p0ExtraAllTrue = p0x.size() == 52;
         for (const auto& item : p0x) p0ExtraAllTrue = p0ExtraAllTrue && item.isBool() && item.asBool();
         check(p0ExtraAllTrue, "P0 extension durable/packages/MCP/sqlite extras");
         const auto& p0 = parsed.at("p0").asArray();

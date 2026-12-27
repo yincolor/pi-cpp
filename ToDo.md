@@ -318,7 +318,9 @@
   - pi-durable 存储/调度后续已完成：内部完整 Storage 核心、IndexedDB/Store 适配、
     memory/jsonl/sqlite 统一绑定、defineTask/defineSignal/SubmissionSettled、Harness 复杂任务调度
     （phases/checkpoint、waiting/join policy、sleeping/signal、abort、重试/重启、任务图）。
-  - 仍余：复杂 package 依赖解析；Node 后端嵌套 `ctx.executeTool` 已通过异步宿主桥支持。
+  - 复杂 package 依赖解析增强已完成：temporary/builtin/offline/autoload delta、npm/git 批量更新与缺失依赖修复、
+    update 匹配与 no-match 建议、installFailures 收集；`tests/test_pi_ext_host.cpp` `p0_extra` 扩至 52 项。
+  - Node 后端嵌套 `ctx.executeTool` 已通过异步宿主桥支持。
 
 ## 历史状态（2026-12-26 P0-1/P0-2 批次）
 
