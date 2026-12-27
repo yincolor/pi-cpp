@@ -53,9 +53,9 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for f in configure.log build.log test.log; do
+          for f in configure.log build.log test.log package.log; do
             if [ -f "$f" ]; then
-              (grep -n -E 'error:|CMake Error|FAILED|fatal|Error:' "$f" | head -40 || true) | while IFS= read -r line; do
+              (grep -n -E 'error:|error C[0-9]+:|error LNK|CMake Error|FAILED|fatal|Error:' "$f" | head -40 || true) | while IFS= read -r line; do
                 echo "::error::$f: ${line//%/%25}"
               done
             fi
@@ -109,9 +109,9 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for f in configure.log build.log test.log; do
+          for f in configure.log build.log test.log package.log; do
             if [ -f "$f" ]; then
-              (grep -n -E 'error:|CMake Error|FAILED|fatal|Error:' "$f" | head -40 || true) | while IFS= read -r line; do
+              (grep -n -E 'error:|error C[0-9]+:|error LNK|CMake Error|FAILED|fatal|Error:' "$f" | head -40 || true) | while IFS= read -r line; do
                 echo "::error::$f: ${line//%/%25}"
               done
             fi
@@ -183,7 +183,7 @@ jobs:
         run: |
           foreach ($f in @('configure.log','build.log','test.log')) {
             if (Test-Path $f) {
-              Get-Content -Path $f | Select-String -Pattern 'error:', 'CMake Error', 'fatal', 'FAILED' | Select-Object -First 40 | ForEach-Object {
+              Get-Content -Path $f | Select-String -Pattern 'error:', 'error C[0-9]+', 'error LNK', 'CMake Error', 'fatal', 'FAILED' | Select-Object -First 40 | ForEach-Object {
                 $line = $_.Line -replace '%','%25'
                 Write-Output "::error::[$f] $line"
               }
@@ -256,10 +256,13 @@ jobs:
           ctest --test-dir build --output-on-failure 2>&1 | tee test.log
       - name: Build deb and rpm packages
         run: |
-          cd build
-          cpack -G DEB
-          cpack -G RPM
-          ls -lh pi-cpp_*.deb pi-cpp-*.rpm
+          set -o pipefail
+          (
+            cd build
+            cpack -G DEB
+            cpack -G RPM
+            ls -lh pi-cpp_*.deb pi-cpp-*.rpm
+          ) 2>&1 | tee package.log
       - name: Install DEB and smoke test
         run: |
           apt-get install -y ./build/pi-cpp_*.deb
@@ -274,9 +277,9 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for f in configure.log build.log test.log; do
+          for f in configure.log build.log test.log package.log; do
             if [ -f "$f" ]; then
-              (grep -n -E 'error:|CMake Error|FAILED|fatal|Error:' "$f" | head -40 || true) | while IFS= read -r line; do
+              (grep -n -E 'error:|error C[0-9]+:|error LNK|CMake Error|FAILED|fatal|Error:' "$f" | head -40 || true) | while IFS= read -r line; do
                 echo "::error::$f: ${line//%/%25}"
               done
             fi
@@ -292,6 +295,7 @@ jobs:
             configure.log
             build.log
             test.log
+            package.log
           if-no-files-found: ignore
       - name: Upload test logs
         if: always()
@@ -303,6 +307,7 @@ jobs:
             configure.log
             build.log
             test.log
+            package.log
           if-no-files-found: ignore
 
   release:

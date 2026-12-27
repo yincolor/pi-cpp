@@ -186,7 +186,11 @@ WebSocketClient::RecvResult WebSocketClient::recvText(std::string* message, std:
     }
     char buffer[16384];
     size_t received = 0;
+#if LIBCURL_VERSION_NUM >= 0x080200
     const struct curl_ws_frame* meta = nullptr;
+#else
+    struct curl_ws_frame* meta = nullptr;
+#endif
     CURLcode code = curl_ws_recv(impl_->curl, buffer, sizeof(buffer), &received, &meta);
     if (code == CURLE_AGAIN) {
       fd_set rfds;
