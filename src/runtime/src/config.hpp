@@ -106,6 +106,10 @@ struct RuntimeConfig {
   std::vector<std::string> extensionExcludePaths;
   std::vector<std::string> extensionExcludePatterns;
   std::optional<std::vector<std::string>> defaultTools;
+  std::string codemodeMode = "on";
+  int64_t codemodeInlineBudget = 0;
+  int64_t codemodeTimeoutMs = 30000;
+  int64_t codemodeMemoryLimitMb = 256;
   bool noTools = false;
   bool noBuiltinTools = false;
   std::vector<std::string> toolPatterns;

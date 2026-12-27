@@ -39,15 +39,30 @@ const char* kCodemodeWorker = R"PIJS((function () {
     for (const tool of tools) if (tool && tool.name) toolByName.set(String(tool.name), tool);
     const toolCalls = [];
     const logs = [];
+    const toolCallPrefix = String(params.toolCallId || "codemode");
     const executeTool = async (name, args) => {
       const callArgs = args === undefined || args === null ? {} : args;
-      toolCalls.push({ name: String(name), args: callArgs });
-      const raw = piHost.call("ext.sync", "codemode.tool", {
+      const call = {
+        id: toolCallPrefix + "/" + (toolCalls.length + 1),
         name: String(name),
         args: callArgs,
-        toolCallId: "codemode/tool" + toolCalls.length,
-      });
-      return unwrapResult(raw);
+        status: "pending",
+      };
+      toolCalls.push(call);
+      try {
+        const raw = piHost.call("ext.sync", "codemode.tool", {
+          name: String(name),
+          args: callArgs,
+          toolCallId: call.id,
+        });
+        const value = unwrapResult(raw);
+        call.status = "completed";
+        return value;
+      } catch (error) {
+        call.status = "error";
+        call.error = error && error.message ? String(error.message) : String(error);
+        throw error;
+      }
     };
     const makeToolProxy = (pathParts) => {
       const call = async (args) => await executeTool(resolveToolPath(pathParts, toolByName), args);
@@ -84,11 +99,39 @@ const char* kCodemodeWorker = R"PIJS((function () {
       error: (...args) => consoleProxy.log(...args),
     };
     const storeData = new Map();
-    const store = function(key, value) {
-      if (arguments.length >= 2) { storeData.set(key, value); return value; }
-      return storeData.get(key);
+    let storeDirty = false;
+    if (params.store && typeof params.store === "object") {
+      if (Array.isArray(params.store)) {
+        for (const pair of params.store) {
+          if (Array.isArray(pair) && pair.length >= 2) storeData.set(String(pair[0]), pair[1]);
+        }
+      } else {
+        for (const key of Object.keys(params.store)) storeData.set(String(key), params.store[key]);
+      }
+    }
+    const storeTarget = function(key, value) {
+      if (arguments.length >= 2) { storeData.set(String(key), value); storeDirty = true; return value; }
+      return storeData.get(String(key));
     };
-    const load = (key) => storeData.get(key);
+    const store = new Proxy(storeTarget, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && storeData.has(prop)) return storeData.get(prop);
+        return Reflect.get(target, prop, receiver);
+      },
+      set(_target, prop, value) {
+        if (typeof prop === "string") { storeData.set(prop, value); storeDirty = true; }
+        return true;
+      },
+    });
+    const load = (key) => storeData.get(String(key));
+    const serializeStore = () => {
+      const out = {};
+      for (const [key, value] of storeData.entries()) {
+        if (value === undefined) continue;
+        try { out[String(key)] = JSON.parse(JSON.stringify(value)); } catch (_) { out[String(key)] = value; }
+      }
+      return out;
+    };
     const searchTools = (query) => {
       const terms = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
       const scored = [];
@@ -208,8 +251,26 @@ const char* kCodemodeWorker = R"PIJS((function () {
     try {
       value = await fn(toolsProxy, text, image, exit, consoleProxy, store, load, api, searchTools, describeTool, describeNamespace, models);
     } catch (error) {
-      if (error && error.codemodeExit) throw new Error(error.message);
+      const message = error && error.message ? String(error.message) : String(error);
+      if (params.captureErrors) {
+        const out = { ok: false, error: message, logs, toolCalls };
+        if (storeDirty) out.store = serializeStore();
+        if (error && error.codemodeExit) out.exitCode = error.exitCode;
+        return out;
+      }
+      if (error && error.codemodeExit) throw new Error(message);
       throw error;
+    }
+    if (params.captureErrors) {
+      const out = {
+        ok: true,
+        value: value === undefined ? null : value,
+        hasValue: value !== undefined,
+        logs,
+        toolCalls,
+      };
+      if (storeDirty) out.store = serializeStore();
+      return out;
     }
     return { value: value === undefined ? null : value, hasValue: value !== undefined, logs, toolCalls };
   };

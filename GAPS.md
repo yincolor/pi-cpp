@@ -97,8 +97,8 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 | `grep` / `find` | 外部/内置完整语义 | `ignore` 对齐 | 🟡 集成 vendored `mtgrep`/`fnd`（Linux 构建，JSON/glob/.git/截断；依赖系统 pcre2/lzma/zlib/liburing/jemalloc；无原生时回退内部实现；AGPL-3.0 约束） |
 | `ls` | 排序/dotfiles/截断 | 对齐 | ✅ |
 | `powershell` | ✅ | ✅ | 🚫 按用户决定暂不做 |
-| `codemode` | JS 工具编排 | ✅ | 🟡 核心仍不内建独立 codemode JS 工具（codemode exposure 由 `tool_search` 加载替代）；扩展 shim `createCodemodeExtension` 可在扩展 JS 域内实际执行脚本并注入工具/模型/搜索 API |
-| `tool_search` / deferred | ✅ | ✅ | ✅ BM25 工具搜索、按次加载、MCP/扩展 exposure；MCP lazy 延迟连接、动态 list_changed 刷新与缓存已实现；加载结果持久化到 session custom entry（`pi.tool-search-loaded`）并在启动/重载恢复；MCP 默认 direct |
+| `codemode` | JS 工具编排 | ✅ | ✅ 核心内置 `codemode` 工具（独立 worker 线程/QuickJS 运行时，硬超时、内存上限、工具/模型/搜索/存储 API、`codemode-store` 持久化，`--tools`/settings 可选、MCP codemode exposure 自动激活）；扩展 shim `createCodemodeExtension` 复用同一 worker |
+| `tool_search` / deferred | ✅ | ✅ | ✅ BM25 工具搜索、按次加载、MCP/扩展 exposure；MCP lazy 延迟连接、动态 list_changed 刷新与缓存已实现；加载结果持久化到 session custom entry（`pi.tool-search-loaded`）并在启动/重载恢复；MCP 默认 codemode exposure（可配置覆盖） |
 | JSON Schema 校验 | 完整 | 对齐 | 🟡 常用子集 + pi 风格 coercion + 格式化错误；支持 if/then/else、not、default、format、patternProperties、propertyNames、dependentRequired/dependentSchemas/dependencies、contains/minContains/maxContains、prefixItems、预加载外部 schema 的 URI/#fragment `$ref`、`unevaluatedProperties`/`unevaluatedItems`；不自动联网抓取远程 schema，未实现 `$dynamicRef`/`$dynamicAnchor` |
 | CLI/settings 工具过滤 | ✅ | ✅ | ✅ `--tools/-t`、`--exclude-tools/-xt`、`--no-tools/-nt`、`--no-builtin-tools/-nbt`、`defaultTools`、modifier 语法 |
 | 工具结果 details/structuredContent | 完整 | 对齐 | ✅ 已逐字段核对 read/edit/bash/grep/find/ls details 与上游一致（read 的 `imageUnsupportedByModel` 需当前模型上下文，暂未支持）；bash structuredContent、MCP/扩展结构化结果基础 |
@@ -128,8 +128,8 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 | MCP stdio | ✅ | ✅ | ✅ 分页 tools/list、tools/call、env/cwd/timeout、JSONL 复用、自动重连/重新握手 |
 | MCP Streamable HTTP | ✅ | ✅ | ✅ JSON/SSE、session/protocol header、headers/`!command`、provider auth Bearer、流内 ping/roots、重试、旧式 SSE 拒绝、自动重连 |
 | MCP OAuth | 完整（discovery/DCR/CIMD/refresh） | 完整 + cache | 🧪 `mcp-auth.json`、RFC 9728/8414 discovery、DCR/预注册/CIMD 客户端（pi.dev 文档、server-specific 回调/文档、iss 场景、refresh）、PKCE 回调/粘贴、refresh/401 retry、`insufficient_scope` challenge 持久化与 step-up scope 合并（`pi mcp login`）、外部重新登录后下一轮自动重连（含启动 needs-auth）；真实 OAuth server 未实机 |
-| MCP 配置/信任/生命周期 | 用户 + 项目 trusted、lazy/cache/重连、`/mcp` | 对齐 + cache | 🟡 项目 `.pi/mcp.json` + trust + `pi mcp` CLI + `get_mcp_status` + `/mcp`；lazy:true 延迟连接 + `mcp-cache.json` + `list_mcp_servers`/`list_mcp_tools`/`call_mcp_tool` + 动态 tools/list_changed 刷新 + 自动重连；`mcp list --json` 连接并输出 state/tools/resources/error/source/override 结构化报告；removeServer/runtime unregister 清理工具、缓存、状态与 meta 工具并避开 reserved 名；默认 direct exposure |
-| MCP resources/prompts/sampling | 完整 | 对齐 | 🟡 resources 3 工具、prompts/list/get 工具、sampling/createMessage 经当前模型执行、elicitation/create 默认 decline/可扩展；prompts/list_changed 标记刷新；meta 工具按可用 server 动态增删；缺 MCPApps 渲染与 codemode exposure |
+| MCP 配置/信任/生命周期 | 用户 + 项目 trusted、lazy/cache/重连、`/mcp` | 对齐 + cache | 🟡 项目 `.pi/mcp.json` + trust + `pi mcp` CLI + `get_mcp_status` + `/mcp`；lazy:true 延迟连接 + `mcp-cache.json` + `list_mcp_servers`/`list_mcp_tools`/`call_mcp_tool` + 动态 tools/list_changed 刷新 + 自动重连；`mcp list --json` 连接并输出 state/tools/resources/error/source/override 结构化报告；removeServer/runtime unregister 清理工具、缓存、状态与 meta 工具并避开 reserved 名；默认 codemode exposure（可配置覆盖） |
+| MCP resources/prompts/sampling | 完整 | 对齐 | 🟡 resources 3 工具、prompts/list/get 工具、sampling/createMessage 经当前模型执行、elicitation/create 默认 decline/可扩展；prompts/list_changed 标记刷新；meta 工具按可用 server 动态增删；已支持 MCP codemode exposure；仍缺 MCPApps UI 渲染 |
 
 ### 6. CLI、RPC、生态与 TUI
 
@@ -172,8 +172,8 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   `createMcpExtension` 资源工具与管理器（状态/重连/启停/exposure/配置回写）、
   工具元数据透传、`tools.execute` 完整校验与 hooks、codemode 扩展独立 worker 隔离/内存上限/硬超时执行（工具/模型注入与嵌套调用）；此前扩展 flags CLI、shortcuts TUI、
   `setActiveTools` 真实联动、tree label rename、`user_bash` custom operations、SDK helpers 与 `appendUsage` 均已落地。
-- **MCP 剩余**：MCPApps UI 渲染与 codemode JS exposure（明确不做 codemode）、真实 OAuth/MCP 服务
-  实机验收；CIMD、step-up scope 合并、外部重新登录自动重连、`removeServer` 清理、reserved 冲突与
+- **MCP 剩余**：MCPApps UI 渲染（明确不做）、真实 OAuth/MCP 服务实机验收；核心 codemode 工具与
+  MCP 默认 codemode exposure 已补齐；CIMD、step-up scope 合并、外部重新登录自动重连、`removeServer` 清理、reserved 冲突与
   `mcp list --json` 结构化字段已在 P0-7 补齐。
 - **Node 后端/扩展运行边界**：Windows 后端与 socket/server 能力、`tls.connect`、worker 完整语义、
   HTTP chunked/keep-alive；`@onkernel/browser-loop` 的 `sharp` 原生平台依赖。
@@ -203,10 +203,9 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 - 🚫 **ACP 模式**：永久不做；保留 interactive/print/text/json/rpc。
 - 🚫 **native 扩展协议**（pi-rust native-protocol.md）：不做（`pi.native` 仅输出不支持诊断）。
 - 🚫 **PowerShell 工具**：按用户决定暂不做；Windows 用户使用 WSL 或 Git Bash。
-- 🚫 **核心独立 codemode JS 工具**：C++ 核心不新增；`codemode` exposure 由 `tool_search` 加载替代
-  （扩展 `createCodemodeExtension` 已支持在扩展 JS 域内执行并注入工具/模型/搜索 API）。
+- ✅ **核心 codemode JS 工具**：已内置 `codemode` 工具与独立 worker 运行时，支持工具/模型/搜索/存储与 MCP codemode exposure；不再列为不做项。
 - ✅ **原版 pi-agent 扩展 package 包**：直接复用（settings `packages` + npm/git/本地目录 + `pi.extensions`）；自研 `pi-package.json` 已废弃（2026-12-27）。
-- 🟡 **MCP 默认 exposure**：当前 direct，上游默认 codemode；后续可评估调整默认行为。
+- ✅ **MCP 默认 exposure**：已改为 codemode（可配置 `direct`/`deferred`/`hidden` 覆盖）；MCPApps UI 仍明确不做。
 - ✅ **Linux/Windows CI**：GitHub Actions Linux 全量 + Debian 12 打包 + Windows MSVC portable 已远端通过；macOS CI 已按需求移除，Windows 实机人工验收仍待。
 
 ## 五、后续计划（建议顺序）
@@ -468,10 +467,12 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
   `collectEntriesForBranchSummary`、`prepareBranchEntries`、`generateBranchSummary`。
 - **内置扩展工厂**：`createToolSearchExtension` 注册并实现 `tool_search`（按 exposure=deferred/
   codemode 搜索未激活工具、调用 `pi.setActiveTools`、返回 `Loaded N tool(s)`）；`createCodemodeExtension`
-  注册 `codemode` 工具并在执行时明确抛「not supported」；`createMcpExtension`/`loadMcpConfig`
-  读取/合并 global/project `mcp.json`、调用 `pi.registerMcpServer`、注册 `/mcp` 命令。
+  注册 `codemode` 工具并在独立 worker 线程/QuickJS 运行时执行（硬超时、内存上限、工具/模型/搜索/store API）；
+  核心同样内置 `codemode` 工具；`createMcpExtension`/`loadMcpConfig` 读取/合并 global/project `mcp.json`、
+  调用 `pi.registerMcpServer`、注册 `/mcp` 命令并支持资源工具/重连/启停/exposure 管理。
 - **trust/packages**：`ProjectTrustStore` 读写 `<agentDir>/trust.json`、规范化路径、向上查找祖先、
-  支持 true/false/null；`DefaultPackageManager.resolve` 明确抛不支持。
+  支持 true/false/null；`DefaultPackageManager` 支持 settings/packages 读写、trust gating、resolve onMissing、
+  临时/离线/autoload delta、install/update/检查更新与 Git 依赖修复。
 - **AgentSession**：`compact` 用 `prepareCompaction`+`compact` 生成摘要并写回 `appendCompaction`、
   重建 agent messages 与事件；`bindExtensions`/构造时应用 `extensionFactories` 与
   `DefaultResourceLoader.getExtensionFactories()`，提供嵌套 `ExtensionAPI`（registerTool/on/

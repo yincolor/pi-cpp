@@ -1720,6 +1720,23 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
         config.defaultTools = std::move(combined);
       }
     }
+    if (const Json* codemode = settings.find("codemode"); codemode && codemode->isObject()) {
+      const std::string mode = codemode->stringOr("mode");
+      if (mode == "on" || mode == "only") config.codemodeMode = mode;
+      if (const Json* budget = codemode->find("inlineBudget");
+          budget && budget->isNumber() && budget->asDouble() >= 0) {
+        config.codemodeInlineBudget = static_cast<int64_t>(budget->asDouble());
+      }
+      if (const Json* timeout = codemode->find("timeoutMs");
+          timeout && timeout->isNumber() && timeout->asDouble() >= 100) {
+        config.codemodeTimeoutMs = std::min<int64_t>(600000, static_cast<int64_t>(timeout->asDouble()));
+      }
+      if (const Json* memory = codemode->find("memoryLimitMb");
+          memory && memory->isNumber() && memory->asDouble() >= 16) {
+        config.codemodeMemoryLimitMb =
+            std::min<int64_t>(2048, static_cast<int64_t>(memory->asDouble()));
+      }
+    }
     if (const Json* disabled = settings.find("disabledProviders"); disabled && disabled->isArray()) {
       config.disabledProviders.clear();
       for (const auto& item : disabled->asArray()) {
@@ -2462,7 +2479,8 @@ pi::agent::ThinkingLevel clampThinkingLevel(const Model& model, pi::agent::Think
 
 bool isBuiltinToolName(const std::string& name) {
   return name == "read" || name == "bash" || name == "powershell" || name == "edit" ||
-         name == "write" || name == "grep" || name == "find" || name == "ls";
+         name == "write" || name == "grep" || name == "find" || name == "ls" ||
+         name == "codemode";
 }
 
 bool toolPatternMatches(const std::string& pattern, const std::string& name) {

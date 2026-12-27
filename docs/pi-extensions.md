@@ -155,7 +155,7 @@ export default function (pi: ExtensionAPI) {
 - `on(event, handler)` → 取消订阅函数；事件对象 `event.type` 由宿主设置，处理器签名
   `(event, ctx)`，支持 async/Promise（每个事件逐个 await）。
 - `registerTool(def)`：`name`、`label`、`description`、`parameters`（TypeBox/JSON Schema）、
-  `exposure`（默认 `direct`；`deferred`/`codemode` 接入既有 deferred/tool_search 流程）、
+  `exposure`（默认 `direct`；`deferred` 由 `tool_search` 加载，`codemode` 由核心 `codemode` worker 的 namespace/搜索 API 调用）、
   `namespace`、`defaultActive`、`execute(toolCallId, params, signal, onUpdate, ctx)`。
   返回 `{content, details?, structuredContent?, isError?, terminate?}`；`onUpdate(partial)`
   会经 host op `tool.update` 回调到 Agent 的 `ToolUpdateCallback`。
@@ -325,7 +325,9 @@ Agent/RPC），拦截型钩子通过同步桥接往返。已接入：
   实现 `tool_search`；`createMcpExtension`/`loadMcpConfig` 读取/合并 `mcp.json` 并调用
   `pi.registerMcpServer`（含 resources 3 工具、`/mcp` 状态/重连/启停/exposure 管理与配置回写）；
   `createCodemodeExtension` 注册 `codemode` 工具并在独立 worker 线程/QuickJS 运行时执行脚本
-  （硬超时、内存上限、宿主工具桥；非宿主环境保留扩展 JS 域 fallback），注入工具/模型/搜索 API；
+  （硬超时、内存上限、宿主工具桥；非宿主环境保留扩展 JS 域 fallback），注入工具/模型/搜索 API；核心
+  同时内置 `codemode` 工具（默认不激活，可由 `--tools`/settings 选择或 MCP codemode exposure 自动激活，
+  支持 `codemode.mode/inlineBudget/timeoutMs/memoryLimitMb` 设置、tool store 持久化与提示词段）；
   `DefaultPackageManager.resolve` 支持本地/已安装包解析与 `onMissing` 回调；重新导出 `Text`/`Box`/`Editor`/`CustomEditor`；
   补充导出 `CURRENT_SESSION_VERSION`/`VIRTUAL_MODEL_STATE_ENTRY`/`migrateSessionEntries`/
   `getLatestCompactionEntry`/`buildContextEntries`/`createSyntheticSourceInfo`/
@@ -399,8 +401,9 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   `JsModuleSystem`（cwd + `<agentDir>/cache/pi-ext-js`）；所有 JS 访问（加载/事件/工具/命令）
   都通过 `loop.callSync` 或 `loop.post` 在 loop 线程执行；构造时在 loop 线程内完成注册，
   之后在宿主线程生成工具/命令快照。析构时先在 loop 线程释放 `JsModuleSystem`，再停止 loop。
-- RPC 接入：`rpc.cpp` 仅持有 `PiExtHost`；工具列表应用 exposure（deferred/codemode 进入
-  tool_search/deferred，hidden 不进入模型工具列表），命令列表/执行、事件广播、集成 UI 与
+- RPC 接入：`rpc.cpp` 仅持有 `PiExtHost`；工具列表应用 exposure（deferred 进入 tool_search，
+  codemode 由内置 `codemode` 工具按 namespace/搜索 API 调用，hidden 不进入模型工具列表；MCP 默认
+  `codemode` 并自动激活 codemode 工具），命令列表/执行、事件广播、集成 UI 与
   `get_commands`/`extensionCount`、`performReload` 重建均走 QuickJS 宿主；
   `--no-extensions` 禁用扩展。M4 起旧可执行扩展宿主已归档移除。
 

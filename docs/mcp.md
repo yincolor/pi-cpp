@@ -5,8 +5,9 @@
 `pi-cpp mcp add/remove/list/login/logout`、MCP resources/templates/read 工具、prompts（`prompts/list/get`）、
 服务端发起的 sampling/elicitation、动态 `tools/list_changed` 刷新、stdio/HTTP 自动重连、`lazy: true`
 延迟连接与 `mcp-cache.json` 缓存，以及 `list_mcp_servers`/`list_mcp_tools`/`call_mcp_tool` 按需工具。
-`codemode` JS 脚本运行时与 MCP 默认 `codemode` 暴露仍不做（默认 `direct`，`deferred`/`codemode`
-由 `tool_search` 加载）。
+核心已内置 `codemode` JS 脚本工具，MCP 默认按 `codemode` exposure 暴露（可配置 `direct`/`deferred`/
+`hidden` 覆盖）；`deferred` 工具由 `tool_search` 加载，`codemode` 工具通过 `codemode` 的 namespace/搜索 API
+调用并自动激活。MCPApps UI 渲染仍不做。
 
 ## 配置文件
 
@@ -57,8 +58,8 @@
 - `auth.provider` 引用 pi provider id：从已加载配置的 provider apiKey 注入
   `Authorization: Bearer <key>`；只允许 https URL（localhost 例外），避免明文发送凭据
 - `exposure`/`toolExposure` 接受 `direct` / `deferred` / `codemode` / `codemode-deferred` / `hidden`；
-  **当前差异**：没有 codemode/tool_search，默认按 `direct` 暴露工具（原版 pi 默认 `codemode`）；
-  `hidden` 或 `toolExposure` 匹配为 `hidden` 的工具不注册。
+  默认 `codemode`（与上游一致），存在 codemode 工具时自动激活核心 `codemode` 工具；`deferred` 由
+  `tool_search` 加载；`hidden` 或 `toolExposure` 匹配为 `hidden` 的工具不注册。
 - server 名只允许字母、数字、`_`、`-`；仅 `-`/`_` 不同的名称视为冲突，保留先加载者
 - 无效条目、启动失败、initialize 失败、tools/list 失败均打印诊断并跳过，不影响其他 server
 
@@ -190,13 +191,15 @@ CLI：
 - 项目 trust 已统一用于项目级 MCP 配置、settings、SYSTEM/APPEND、extensions、skills、prompts 与
   native packages（未信任时跳过并输出 stderr 诊断）；上下文文件按上游 pi 1.11 行为不受 trust 门控；
   TUI 通过统一 `/trust` 选择器与启动期自动 trust 询问授权，无独立 MCP 授权界面
-- MCP 服务默认 exposure 为 `direct`（上游为 `codemode`）；显式 `deferred`/`codemode` 工具通过
+- MCP 服务默认 exposure 为 `codemode`（与上游一致，可配置覆盖）；codemode 暴露的工具不直接进入模型
+  工具列表，而是由核心 `codemode` 工具的 namespace/prompt 与搜索 API 调用；`deferred` 工具通过
   `tool_search` 加载，详见 `docs/tool-search.md`
 - QuickJS 扩展可通过 `pi.registerMcpServer(name, config)` 注册 MCP 服务：启动时接入 `McpHost`
   （与 `mcp.json` 同名时 `mcp.json` 优先），运行时 `registerMcpServer`/`unregisterMcpServer`
   经 bridge 调用 `addServer`/`removeServer` 并同步 session 工具表；运行时注册会避开 reserved
   tool 名，`removeServer` 清理该 server 的工具、缓存、状态及不再需要的 resource/prompt/lazy meta 工具
-- 不实现 codemode JS 脚本运行时
+- 核心已内置 `codemode` JS 工具（独立 worker、硬超时、内存上限、工具/模型/搜索/store API）；
+  MCPApps UI 渲染仍明确不实现
 - 已支持 MCP prompts：`list_mcp_prompts` / `get_mcp_prompt` 工具（`prompts/list`、`prompts/get`）；
   已支持服务端发起的 `sampling/createMessage`（经当前模型执行并返回结果）与 `elicitation/create`
   （无 UI handler 时返回 `{"action":"decline"}`），并处理 `notifications/tools/list_changed`

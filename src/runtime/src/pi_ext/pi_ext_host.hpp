@@ -99,7 +99,12 @@ class PiExtHost {
   // Returns user-facing diagnostics for unknown flags / missing string values.
   std::vector<std::string> applyFlagValues(
       const std::map<std::string, std::optional<std::string>>& provided);
+  pi::ai::Json effectiveFlagValues() const;
   std::optional<std::vector<std::string>> takePendingActiveTools();
+  // Core codemode worker jobs (used by the built-in codemode tool).
+  pi::ai::Json startCodemodeJob(const pi::ai::Json& params) const;
+  pi::ai::Json pollCodemodeJob(int jobId) const;
+  void disposeCodemodeJob(int jobId) const;
   pi::ai::Json invokeShortcut(const std::string& shortcut,
                               const pi::ai::Json& context = pi::ai::Json()) const;
 

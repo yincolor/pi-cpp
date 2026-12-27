@@ -27,7 +27,8 @@ struct McpServerRequestHandlers {
 //
 // Supports stdio and Streamable HTTP transports (legacy SSE is rejected),
 // MCP OAuth, project-level mcp.json (trust-gated) and MCP resource tools.
-// Tools are exposed directly to the model; codemode/deferred exposures are not
+// Tools are exposed through codemode by default; direct/deferred/hidden
+// exposures can be selected per server/tool.
 // available yet (effective default is direct, unless a server/tool sets exposure
 // to hidden).
 class McpHost {

@@ -2926,3 +2926,16 @@
 - **OpenAI Completions compat**：补齐 `supportsFinishReason`（缺 finish_reason 时按 stop/toolUse 回落）、`requiresToolResultName`、`requiresToolsWithToolHistory`（无工具时保留 `tools: []`）、`zaiToolStream`、`vllmPriority`、`requiresThinkingAsText`、`requiresAssistantAfterToolResult`、`requiresNonNullAssistantContent`、`supportsMidConvoSystemMessages`（合并到首条 system）；`tests/test_ai_client.cpp` 增加重放/系统消息/finish 容错断言。
 - **工具 details 审计**：逐字段核对 read/edit/bash/grep/find/ls details，与上游一致；read 的 `imageUnsupportedByModel` 因工具执行无当前模型上下文暂未支持。
 - **验证**：`cmake --build build -j2`；定向测试 `ai_mock_sse`/`core`/`pi_ext` 3/3 通过；`ctest --test-dir build --output-on-failure` 全量 12/12 通过（rpc 122.99s）。
+
+## 2026-12-30 — 核心 codemode 工具与 MCP codemode exposure
+
+- **核心 codemode 工具**：`rpc.cpp` 内置 `CoreCodemodeTool`（默认不激活，可由 `--tools`/settings 选择或
+  MCP codemode exposure 自动激活）；通过 `PiExtHost` 启动独立 worker 线程/QuickJS 运行时执行脚本，
+  支持 toolCalls 记录、store 持久化到 session custom entry、超时/内存上限、工具/模型/搜索 API 注入、
+  失败/日志/耗时输出与图片结果；`composeSystemSections` 增加 `<codemode>` 与 `<mcp_servers>` 提示词段；
+  `config` 增加 `codemode.mode`/`inlineBudget`/`timeoutMs`/`memoryLimitMb` 设置与快照。
+- **MCP codemode exposure**：MCP server 默认 exposure 从 `direct` 改为 `codemode`，存在 codemode
+  暴露工具时自动激活核心 `codemode` 工具；`tool_search` 仅用于 `deferred` 暴露；`mcp` CLI/配置/文档同步。
+- **测试**：`tests/rpc_test.py` 新增 `test_core_codemode_and_mcp_exposure`，覆盖核心 codemode 工具调用、
+  MCP 工具不直接暴露且自动激活 codemode、`<codemode>`/`<mcp_servers>` 提示词、store 跨轮持久化；旧 MCP
+  用例显式设置 `exposure: direct` 保持兼容。

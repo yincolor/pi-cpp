@@ -3803,10 +3803,6 @@ PiExtHost::PiExtHost(std::string cwd, std::string agentDir, bool enabled,
                      const std::string& extensionRuntime)
     : cwd_(std::move(cwd)), agentDir_(std::move(agentDir)), enabled_(enabled) {
   if (!enabled_) return;
-  std::vector<Entry> entries =
-      discoverEntries(extraPaths, excludedPaths, excludePatterns, projectTrusted);
-  if (entries.empty()) return;
-
   auto makeCore = [&]() {
     auto core = std::make_shared<Core>();
     core->cwd = cwd_;
@@ -3817,6 +3813,10 @@ PiExtHost::PiExtHost(std::string cwd, std::string agentDir, bool enabled,
     core->reservedToolNames = reservedToolNames;
     return core;
   };
+  core_ = makeCore();
+  std::vector<Entry> entries =
+      discoverEntries(extraPaths, excludedPaths, excludePatterns, projectTrusted);
+  if (entries.empty()) return;
   auto printLine = [](const std::string& line) {
     std::cerr << "pi-cpp: extension: " << line << "\n";
   };
@@ -4473,12 +4473,42 @@ std::vector<std::string> PiExtHost::applyFlagValues(
   return diagnostics;
 }
 
+Json PiExtHost::effectiveFlagValues() const {
+  Json out = Json::object();
+  if (!core_) return out;
+  std::lock_guard<std::mutex> lock(core_->flagsMutex);
+  if (core_->snapshot.isObject()) {
+    if (const Json* values = core_->snapshot.find("flagValues"); values && values->isObject()) {
+      out = *values;
+    }
+  }
+  if (core_->flagValues.isObject()) {
+    for (const auto& kv : core_->flagValues.asObject()) out.set(kv.first, kv.second);
+  }
+  return out;
+}
+
 std::optional<std::vector<std::string>> PiExtHost::takePendingActiveTools() {
   if (!core_) return std::nullopt;
   std::lock_guard<std::mutex> lock(core_->hostMutex);
   auto pending = std::move(core_->pendingActiveTools);
   core_->pendingActiveTools.reset();
   return pending;
+}
+
+Json PiExtHost::startCodemodeJob(const Json& params) const {
+  if (!core_) throw std::runtime_error("Extension host is not available");
+  return core_->startCodemodeJob(params);
+}
+
+Json PiExtHost::pollCodemodeJob(int jobId) const {
+  if (!core_) throw std::runtime_error("Extension host is not available");
+  return core_->pollCodemodeJob(jobId);
+}
+
+void PiExtHost::disposeCodemodeJob(int jobId) const {
+  if (!core_) return;
+  core_->disposeCodemodeJob(jobId);
 }
 
 Json PiExtHost::invokeShortcut(const std::string& shortcut, const Json& context) const {

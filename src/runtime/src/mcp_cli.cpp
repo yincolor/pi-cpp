@@ -410,7 +410,7 @@ Options for add:
   --oauth-callback-port <port>   Fixed OAuth callback port
   --oauth-client-name <name>     Client name sent when registering
   --oauth-client-registration <mode>  auto (default), cimd, or dcr
-  --exposure <mode>              direct (default), deferred, codemode, or hidden
+  --exposure <mode>              codemode (default), direct, deferred, or hidden
   --description <text>           Description of the server
 )";
 
@@ -872,7 +872,7 @@ int runMcpCli(int argc, char** argv) {
           }
         }
       }
-      std::string exposure = entry.stringOr("exposure", "direct");
+      std::string exposure = entry.stringOr("exposure", "codemode");
       if (exposure == "codemode-deferred") exposure = "codemode";
       std::string authProvider;
       if (const Json* auth = entry.find("auth"); auth && auth->isObject()) {

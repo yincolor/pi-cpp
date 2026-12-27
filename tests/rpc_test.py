@@ -537,6 +537,74 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                         f"m2b before_agent_start system prompt missing: {messages!r}")
                 send_text("extra ok")
                 return
+            if "CORECM" in last_user or "MCPCM" in last_user:
+                tool_messages = [
+                    m for m in messages[last_user_index + 1:]
+                    if isinstance(m, dict) and m.get("role") == "tool"
+                ]
+                tools = body.get("tools", [])
+                tool_names = []
+                for t in tools:
+                    if not isinstance(t, dict):
+                        continue
+                    fn = t.get("function") if isinstance(t.get("function"), dict) else {}
+                    tool_names.append(fn.get("name") or t.get("name"))
+                if "CORECM_STORE" in last_user:
+                    expected = "STORE:1" if "STORE1" in last_user else "STORE:2"
+                    if not tool_messages:
+                        if "codemode" not in tool_names:
+                            self.server.failures.append(
+                                f"core codemode tool missing from request tools: {tool_names!r}")
+                        send_tool_call(
+                            "core_cm_store_" + ("1" if "STORE1" in last_user else "2"),
+                            "codemode",
+                            {"code": "store.count = (store.count || 0) + 1; return 'STORE:' + store.count;"},
+                        )
+                    else:
+                        text = content_text(tool_messages[-1].get("content"))
+                        if "Script completed" not in text or expected not in text:
+                            self.server.failures.append(
+                                f"core codemode store result expected {expected!r}: {text!r}")
+                        send_text("core codemode store done")
+                    return
+                if "CORECM" in last_user:
+                    if not tool_messages:
+                        if "codemode" not in tool_names:
+                            self.server.failures.append(
+                                f"core codemode tool missing from request tools: {tool_names!r}")
+                        if "mcp__test_srv__echo" in tool_names:
+                            self.server.failures.append(
+                                f"mcp codemode-exposed tool leaked into direct tools: {tool_names!r}")
+                        if "tool_search" in tool_names:
+                            self.server.failures.append(
+                                f"codemode should not auto enable tool_search: {tool_names!r}")
+                        system_text = json.dumps(messages, ensure_ascii=False)
+                        if "<codemode>" not in system_text:
+                            self.server.failures.append("core codemode prompt section missing")
+                        if "<mcp_servers>" not in system_text:
+                            self.server.failures.append("mcp_servers prompt section missing")
+                        send_tool_call("core_cm_1", "codemode", {
+                            "code": "const t = await tools.read({ path: 'demo.txt' }); return 'CORE_CM:' + String(t).trim();"
+                        })
+                    else:
+                        text = content_text(tool_messages[-1].get("content"))
+                        if "Script completed" not in text or "CORE_CM:CMDEMO" not in text:
+                            self.server.failures.append(f"core codemode result: {text!r}")
+                        send_text("core codemode done")
+                else:
+                    if not tool_messages:
+                        if "codemode" not in tool_names:
+                            self.server.failures.append(
+                                f"mcp codemode auto activation missing: {tool_names!r}")
+                        send_tool_call("mcp_cm_1", "codemode", {
+                            "code": "const out = await tools.mcp__test_srv.echo({ text: 'via-codemode' }); return 'MCP_CM:' + String(out).trim();"
+                        })
+                    else:
+                        text = content_text(tool_messages[-1].get("content"))
+                        if "Script completed" not in text or "MCP_CM:" not in text or "via-codemode" not in text:
+                            self.server.failures.append(f"mcp codemode result: {text!r}")
+                        send_text("mcp codemode done")
+                return
             if "M2C_TOOL" in last_user:
                 tool_messages = [
                     m for m in messages[last_user_index + 1:]
@@ -4727,8 +4795,8 @@ def test_mcp_p5(binary: str, server: MockServer) -> None:
         handle.write(MCP_P5_SERVER_SCRIPT)
     with open(os.path.join(agent_dir, "mcp.json"), "w", encoding="utf-8") as handle:
         json.dump({"mcpServers": {
-            "p5-srv": {"command": "python3", "args": [script_path], "timeout": 5},
-            "p5-lazy": {"command": "python3", "args": [script_path], "timeout": 5, "lazy": True},
+            "p5-srv": {"command": "python3", "args": [script_path], "timeout": 5, "exposure": "direct"},
+            "p5-lazy": {"command": "python3", "args": [script_path], "timeout": 5, "lazy": True, "exposure": "direct"},
         }}, handle)
     rpc = RpcProc(binary, agent_dir, work_dir, no_session=True)
     try:
@@ -4773,6 +4841,45 @@ def test_mcp_p5(binary: str, server: MockServer) -> None:
     finally:
         rpc.close()
         shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_core_codemode_and_mcp_exposure(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-codemode-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    with open(os.path.join(work_dir, "demo.txt"), "w", encoding="utf-8") as handle:
+        handle.write("CMDEMO\n")
+    with open(os.path.join(agent_dir, "server.py"), "w", encoding="utf-8") as handle:
+        handle.write(MCP_SERVER_SCRIPT)
+    mcp_config = {
+        "mcpServers": {
+            "test-srv": {
+                "command": "python3",
+                "args": [os.path.join(agent_dir, "server.py")],
+                "env": {"MCP_TEST_TOKEN": "secret-token", "MCP_FIXED": "yes"},
+                "timeout": 5,
+            }
+        }
+    }
+    with open(os.path.join(agent_dir, "mcp.json"), "w", encoding="utf-8") as handle:
+        json.dump(mcp_config, handle)
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False)
+    try:
+        events = prompt_and_collect(rpc, "cm1", "CORECM")
+        check(any(e.get("type") == "agent_settled" for e in events), "core codemode settled")
+        events = prompt_and_collect(rpc, "cm2", "MCPCM")
+        check(any(e.get("type") == "agent_settled" for e in events), "mcp codemode settled")
+        events = prompt_and_collect(rpc, "cm3", "CORECM_STORE1")
+        check(any(e.get("type") == "agent_settled" for e in events), "core codemode store1 settled")
+        events = prompt_and_collect(rpc, "cm4", "CORECM_STORE2")
+        check(any(e.get("type") == "agent_settled" for e in events), "core codemode store2 settled")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("core codemode and mcp codemode exposure ok")
 
 
 def test_tool_search_and_exposure(binary: str, server: MockServer) -> None:
@@ -4874,6 +4981,7 @@ def test_mcp_stdio(binary: str, server: MockServer) -> None:
                 "args": [os.path.join(agent_dir, "server.py")],
                 "env": {"MCP_TEST_TOKEN": "${MCP_TEST_TOKEN}", "MCP_FIXED": "yes"},
                 "timeout": 5,
+                "exposure": "direct",
             },
             "disabled-srv": {
                 "command": "python3",
@@ -5010,10 +5118,11 @@ def test_mcp_oauth(binary: str, server: MockServer) -> None:
         write_config(agent_dir, server.port)
         mcp_config = {
             "mcpServers": {
-                "oauth-srv": {"url": oauth_url, "timeout": 5},
+                "oauth-srv": {"url": oauth_url, "timeout": 5, "exposure": "direct"},
                 "configured-srv": {
                     "url": oauth_url,
                     "timeout": 5,
+                    "exposure": "direct",
                     "oauth": {
                         "clientId": "pre-client",
                         "clientSecret": "pre-secret",
@@ -5187,7 +5296,7 @@ def test_mcp_oauth(binary: str, server: MockServer) -> None:
             os.makedirs(agent3)
             write_config(agent3, server.port)
             with open(os.path.join(agent3, "mcp.json"), "w", encoding="utf-8") as handle:
-                json.dump({"mcpServers": {"oauth-srv": {"url": proactive_url, "timeout": 5}}}, handle)
+                json.dump({"mcpServers": {"oauth-srv": {"url": proactive_url, "timeout": 5, "exposure": "direct"}}}, handle)
             now_ms = int(time.time() * 1000)
             proactive_key = "mcp__oauth_srv|" + proactive_url
             with open(os.path.join(agent3, "mcp-auth.json"), "w", encoding="utf-8") as handle:
@@ -5295,7 +5404,7 @@ def test_mcp_resources_cli_and_project(binary: str, server: MockServer) -> None:
 
     # local add writes .pi/mcp.json and is ignored until trusted
     r = run_cli(["add", "local-srv", "-l", "--url", base_url, "--header", "X-Res-Test=ok",
-                 "--agent-dir", agent_dir])
+                 "--exposure", "direct", "--agent-dir", agent_dir])
     check(r.returncode == 0 and "Added project" in r.stdout, f"mcp add local {r.stdout!r} {r.stderr!r}")
     check("not trusted" in r.stdout, f"mcp add local trust note {r.stdout!r}")
     local_path = os.path.join(work_dir, ".pi", "mcp.json")
@@ -5328,6 +5437,7 @@ def test_mcp_resources_cli_and_project(binary: str, server: MockServer) -> None:
                 "url": base_url,
                 "headers": {"X-Res-Test": "ok"},
                 "timeout": 5,
+                "exposure": "direct",
             }
         }
     }
@@ -5356,6 +5466,7 @@ def test_mcp_http(binary: str, server: MockServer) -> None:
             "http-srv": {
                 "type": "http",
                 "url": f"http://127.0.0.1:{server.port}/mcp",
+                "exposure": "direct",
                 "headers": {
                     "X-MCP-Test": "headerok",
                     "X-MCP-Env": "${MCP_HEADER_TOKEN}",
@@ -9415,7 +9526,7 @@ def test_ecosystem_cli(binary: str, server: MockServer) -> None:
               demo_entry.get("scope") == "global" and
               demo_entry.get("source", "").endswith("mcp.json") and
               demo_entry.get("enabled") is True and
-              demo_entry.get("exposure") == "direct" and
+              demo_entry.get("exposure") == "codemode" and
               demo_entry.get("state") == "connected" and
               demo_entry.get("transport", "").startswith("python3 ") and
               "echo" in demo_entry.get("tools", []),
@@ -13480,6 +13591,7 @@ export default function (pi) {
     command: "python3",
     args: [join(process.cwd(), "server.py")],
     env: { MCP_TEST_TOKEN: "secret-token", MCP_FIXED: "yes" },
+    exposure: "direct",
     timeout: 5,
   });
   pi.registerCommand("setcancel", {
@@ -14381,7 +14493,7 @@ def test_mcp_p0_7(binary: str, server: MockServer) -> None:
         # ---- 2. Step-up insufficient_scope in a session + external login + reconnect in the same session ----
         agent2, work2 = make_dirs("step")
         step_url = origin + "/mcp-oauth-step/mcp"
-        write_mcp(agent2, {"step-srv": {"url": step_url, "timeout": 5}})
+        write_mcp(agent2, {"step-srv": {"url": step_url, "timeout": 5, "exposure": "direct"}})
         step_key = "mcp__step_srv|" + step_url
         now_ms = int(time.time() * 1000)
         with open(os.path.join(agent2, "mcp-auth.json"), "w", encoding="utf-8") as handle:
@@ -14465,7 +14577,7 @@ def test_mcp_p0_7(binary: str, server: MockServer) -> None:
         # ---- 3. External login reconnects a server that failed at startup (needs-auth) ----
         agent3, work3 = make_dirs("extlogin")
         oauth_url = origin + "/mcp-oauth/mcp"
-        write_mcp(agent3, {"oauth-srv": {"url": oauth_url, "timeout": 5}})
+        write_mcp(agent3, {"oauth-srv": {"url": oauth_url, "timeout": 5, "exposure": "direct"}})
         rpc3 = RpcProc(binary, agent3, work3, no_session=True)
         try:
             status = response_for(rpc3, {"id": "ext_status1", "type": "get_mcp_status"})
@@ -14516,6 +14628,7 @@ def test_mcp_p0_7(binary: str, server: MockServer) -> None:
   pi.registerMcpServer("res-ext", {
     url: "__ORIGIN__/mcp-res",
     headers: { "X-Res-Test": "ok" },
+    exposure: "direct",
     timeout: 5,
   });
   pi.registerCommand("unregmcp", {
@@ -14609,6 +14722,7 @@ def main() -> int:
         test_mcp_stdio(binary, server)
         test_mcp_http(binary, server)
         test_mcp_p5(binary, server)
+        test_core_codemode_and_mcp_exposure(binary, server)
         test_tool_search_and_exposure(binary, server)
         test_mcp_resources_cli_and_project(binary, server)
         test_mcp_oauth(binary, server)

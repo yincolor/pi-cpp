@@ -572,7 +572,9 @@
   `isToolCallEventType`、`resizeImage`/`convertToPng`/`formatDimensionNote`、`Theme`（简化）/
   `createEventBus`/`ProjectTrustStore`（持久化）。仍为近似：`AgentSession` session resume/extension
   bindings 细节、内建工具固定主会话 cwd；此前缺失的 `DefaultPackageManager.resolve`、
-  完整 `createMcpExtension` 资源/管理器与 codemode 实际执行已补齐（codemode 现为独立 worker 执行）。
+  完整 `createMcpExtension` 资源/管理器与 codemode 实际执行已补齐（codemode 现为独立 worker 执行）；
+  核心已内置独立 `codemode` 工具（worker、store、settings、提示词段），MCP 默认 exposure 已改为
+  `codemode` 并自动激活。
 - B2 空实现/占位（2026-12-26 P0 后）：**已补** `createMcpExtension`（最小配置注册/`mcp` 命令）、
   `createToolSearchExtension`（真实搜索并激活 deferred/codemode 工具）、`createCodemodeExtension`
   （注册并明确抛不支持）、`loadSkills`/`loadSkillsFromDir`/`formatSkillsForPrompt`/`parseSkillBlock`、

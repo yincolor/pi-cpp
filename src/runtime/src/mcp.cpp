@@ -273,7 +273,7 @@ struct McpServerConfig {
   McpOAuthSettings oauth;
   bool oauthEnabled = false;
   int64_t timeoutMs = kDefaultTimeoutMs;
-  std::string exposure = "direct";
+  std::string exposure = "codemode";
   std::vector<std::pair<std::string, std::string>> toolExposure;
 };
 
@@ -470,7 +470,7 @@ std::optional<McpServerConfig> parseServerConfig(const std::string& name, const 
   }
   if (config.timeoutMs <= 0) config.timeoutMs = kDefaultTimeoutMs;
 
-  const std::string rawExposure = entry.stringOr("exposure", "direct");
+  const std::string rawExposure = entry.stringOr("exposure", "codemode");
   if (!normalizeSupportedExposure(rawExposure, config.exposure)) {
     *error = "invalid exposure '" + rawExposure + "'";
     return std::nullopt;

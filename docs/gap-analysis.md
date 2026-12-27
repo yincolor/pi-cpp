@@ -41,8 +41,8 @@
 | --- | --- | --- |
 | read/write/edit/bash/grep/find/ls | ✅ 已对齐（含截断/取消/hook） | — |
 | PowerShell 工具 | 🚫 按用户决定不做（Windows 走 WSL/Git Bash） | 保持不做 |
-| codemode JS | 🟡 核心不内建独立工具；扩展 shim `createCodemodeExtension` 已可实际执行 JS、注入工具/模型/搜索 API，并在独立 worker/QuickJS 运行时中带内存上限与硬超时执行 | 保持核心不内建，扩展继续补边缘 |
-| MCP 默认 exposure | 当前 direct，上游默认 codemode | 评估是否改为默认 codemode |
+| codemode JS | ✅ 核心内置 `codemode` 工具（独立 worker 线程/QuickJS 运行时、硬超时、内存上限、工具/模型/搜索/store API、settings 与提示词段）；扩展 shim 复用同一 worker | — |
+| MCP 默认 exposure | ✅ 已改为 codemode，支持 direct/deferred/hidden/toolExposure 覆盖并自动激活 codemode | — |
 
 ## 四、扩展运行时（QuickJS / Node）
 
@@ -60,7 +60,7 @@
 | --- | --- | --- |
 | stdio / Streamable HTTP / OAuth（DCR/预注册/CIMD/refresh/step-up） | ✅ 已对齐（P0-7 补齐 CIMD/step-up/外部登录重连/removeServer 清理/结构化 list） | — |
 | resources/prompts/sampling/elicitation | ✅ 已对齐 | — |
-| MCPApps UI 渲染 / codemode exposure | 🚫 不做（明确） | 保持不做 |
+| MCPApps UI 渲染 | 🚫 不做（明确） | 保持不做 |
 | 真实 OAuth/MCP 服务 | 仅 mock 验收 | 真实服务实机 |
 
 ## 六、TUI
@@ -88,12 +88,12 @@
    修采样窗口（真实 HOME 下 0.2s grace 未收齐 agent events）。
 2. **真实验收（按可用账号）**：DeepSeek key 已通过 `real_provider_e2e.py`；其他 provider 暂按用户
    条件只复刻逻辑不实测，待有 key/账号后补真实 OAuth/MCP/`update models`。
-3. **扩展 SDK 余项**：核心扩展项已补齐（packages API、MCP 资源/管理器、pi-durable 文件/SQLite/memory/jsonl 持久化与完整 Storage/IndexedDB/store 适配、任务调度 phases/signal/waiting/abort/重试、`node:sqlite` shim、codemode 独立 worker 执行、工具元数据/`tools.execute` 管线、复杂 package 依赖解析增强）；已补齐 packages 临时刷新/离线/autoload delta/pinned 更新与 `runToolCall`/pi-durable 调度器边缘；仍余 marketplace 与真实 npm/git 远端实机验收，Node 后端嵌套扩展工具已通过异步宿主桥支持。
+3. **扩展 SDK 与工具边界**：核心扩展项已补齐（packages API、MCP 资源/管理器与默认 codemode exposure、核心内置 codemode 工具、pi-durable 文件/SQLite/memory/jsonl 持久化与完整 Storage/IndexedDB/store 适配、任务调度 phases/signal/waiting/abort/重试、`node:sqlite` shim、工具元数据/`tools.execute` 管线、复杂 package 依赖解析增强）；已补齐 packages 临时刷新/离线/autoload delta/pinned 更新与 `runToolCall`/pi-durable 调度器边缘；仍余 marketplace 与真实 npm/git 远端实机验收，Node 后端嵌套扩展工具已通过异步宿主桥支持。
 4. **跨平台/分发**：GitHub Actions Linux/Windows/Debian 12 已通过（macOS CI 已移除），
    Windows 实机与 tag Release 流程待最终确认；Windows/macOS 安装包不在当前范围。
 
 ## 九、明确不做（不变）
 
-themes、ACP、PowerShell、核心独立 codemode JS 工具、MCPApps UI/codemode exposure、pi-rust native 扩展协议、
+themes、ACP、PowerShell、MCPApps UI、pi-rust native 扩展协议、
 TUI 真 overlay/坐标焦点/完整主题组件库/富编辑器、TUI Markdown 表格/链接/斜体与选择器搜索、
 自研 pi-package 资源包格式与自研远程市场（改为复用原版）。

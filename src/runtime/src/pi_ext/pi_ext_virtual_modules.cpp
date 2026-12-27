@@ -1583,11 +1583,16 @@ class URL {
         entryId: entryId === undefined || entryId === null ? "" : String(entryId),
         label: label === undefined || label === null ? null : String(label),
       }); },
-      executeTool: (name, args, options) => callHostAsync("tools.execute", {
-        name: String(name),
-        args: args === undefined ? {} : args,
-        options: options === undefined ? null : options,
-      }),
+      executeTool: (name, args, options) => {
+        if (String(name) === "codemode" && ext.api && typeof ext.api.__piCodemodeRunner === "function") {
+          return Promise.resolve(ext.api.__piCodemodeRunner(args === undefined ? {} : args, options));
+        }
+        return callHostAsync("tools.execute", {
+          name: String(name),
+          args: args === undefined ? {} : args,
+          options: options === undefined ? null : options,
+        });
+      },
       ui: {
         theme: noopTheme,
         select: async (title, options, opts) => {
@@ -2031,12 +2036,18 @@ class URL {
       if (ctxJson.toolCallId !== undefined) toolCtx.toolCallId = ctxJson.toolCallId;
     }
     toolCtx.tools = toolCtx.getAllTools ? toolCtx.getAllTools() : [];
-    toolCtx.executeTool = (name, args, options) => callHostAsync("tools.execute", {
-      name: String(name),
-      args: args === undefined ? {} : args,
-      toolCallId: toolCallId,
-      options: options === undefined ? null : options,
-    });
+    const recordExt = state.extensions[record.extIndex];
+    toolCtx.executeTool = (name, args, options) => {
+      if (String(name) === "codemode" && recordExt && recordExt.api && typeof recordExt.api.__piCodemodeRunner === "function") {
+        return Promise.resolve(recordExt.api.__piCodemodeRunner(args === undefined ? {} : args, options));
+      }
+      return callHostAsync("tools.execute", {
+        name: String(name),
+        args: args === undefined ? {} : args,
+        toolCallId: toolCallId,
+        options: options === undefined ? null : options,
+      });
+    };
     const onUpdate = (partial) => {
       try { piHost.call("ext.sync", "tool.update", { toolCallId, partial }); } catch (_) {}
     };
@@ -7472,6 +7483,23 @@ export function createCodemodeExtension(options) {
   const inlineBudget = typeof opts.inlineBudget === "number" && opts.inlineBudget > 0 ? opts.inlineBudget : 64 * 1024;
   return (pi) => {
     const storeData = new Map();
+    if (pi && typeof pi === "object") {
+      pi.__piCodemodeRunner = async (input, callOptions) => {
+        try {
+          const request = input && typeof input === "object" ? input : {};
+          const code = String(request.code === undefined ? "" : request.code);
+          if (!code.trim()) throw new Error("codemode: code must not be empty");
+          if (typeof piHost === "undefined" || typeof piHost.call !== "function") {
+            throw new Error("codemode: tool execution context is unavailable");
+          }
+          const result = await __piRunHostedCodemode(pi, request, undefined, inlineBudget, Object.assign({}, opts, callOptions || {}));
+          return { content: result.content || [], details: result.details || {}, isError: false };
+        } catch (error) {
+          const message = String(error && error.message ? error.message : error);
+          return { content: [{ type: "text", text: message }], details: { error: message }, isError: true };
+        }
+      };
+    }
     pi.registerTool({
       name: "codemode",
       label: "codemode",

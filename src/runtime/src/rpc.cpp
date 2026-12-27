@@ -9,6 +9,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -333,6 +334,48 @@ std::string generateSessionHtml(const pi::session::SessionStore& store) {
       << "</script>\n</body>\n</html>\n";
   return out.str();
 }
+
+class CoreCodemodeTool final : public pi::agent::Tool {
+ public:
+  using ExecuteFn = std::function<ToolResult(const std::string&, const Json&, CancelToken&,
+                                               const pi::agent::ToolUpdateCallback&)>;
+  explicit CoreCodemodeTool(ExecuteFn execute) : execute_(std::move(execute)) {}
+  std::string name() const override { return "codemode"; }
+  std::string label() const override { return "codemode"; }
+  std::string description() const override {
+    return "Run JavaScript in an isolated sandbox to call tools, batch independent calls, "
+           "chain results, or filter large outputs.";
+  }
+  Json parameters() const override {
+    Json schema = Json::object();
+    schema.set("type", "object");
+    Json properties = Json::object();
+    Json code = Json::object();
+    code.set("type", "string");
+    code.set("description", "JavaScript source to execute. Use await tools.<namespace>.<tool>(args).");
+    properties.set("code", std::move(code));
+    schema.set("properties", std::move(properties));
+    Json required = Json::array();
+    required.push("code");
+    schema.set("required", std::move(required));
+    schema.set("additionalProperties", false);
+    return schema;
+  }
+  std::string promptSnippet() const override { return "Run JavaScript that calls other tools"; }
+  std::vector<std::string> promptGuidelines() const override {
+    return {"Use codemode to batch independent tool calls (Promise.allSettled), chain them, or "
+            "filter large output, instead of many separate calls."};
+  }
+  std::string exposure() const override { return "model-only"; }
+  std::optional<bool> defaultActive() const override { return false; }
+  ToolResult execute(const std::string& toolCallId, const Json& args, CancelToken& cancel,
+                     const pi::agent::ToolUpdateCallback& onUpdate) override {
+    return execute_(toolCallId, args, cancel, onUpdate);
+  }
+
+ private:
+  ExecuteFn execute_;
+};
 
 class RpcServer {
  public:
@@ -747,6 +790,91 @@ class RpcServer {
     }
     toolsText += "</tools>";
     sections.set("tools", toolsText);
+    if (agent_) {
+      bool codemodeActive = false;
+      for (const auto& tool : agent_->tools()) {
+        if (tool && tool->name() == "codemode") {
+          codemodeActive = true;
+          break;
+        }
+      }
+      if (codemodeActive) {
+        std::string section = "<codemode>\n";
+        section += "Use the codemode tool to run JavaScript that can call other tools. ";
+        section += "Call tools with await tools.<name>(args) or await tools.<namespace>.<tool>(args). ";
+        section += "Batch independent calls with Promise.allSettled, chain results, or filter large output.\n";
+        if (config_.codemodeMode == "only") {
+          section += "Codemode mode is only: call tools through codemode rather than directly.\n";
+        }
+        Json tools = Json::array();
+        std::set<std::string> seen;
+        auto addTool = [&](const pi::agent::ToolPtr& tool) {
+          if (!tool) return;
+          const std::string name = tool->name();
+          if (name == "codemode" || tool->exposure() == "hidden") return;
+          if (!seen.insert(name).second) return;
+          tools.push(codemodeToolJson(tool));
+        };
+        for (const auto& tool : toolCatalog_) addTool(tool);
+        for (const auto& tool : agent_->tools()) addTool(tool);
+        if (deferredTools_) {
+          for (const auto& entry : deferredTools_->entries()) addTool(entry.tool);
+        }
+        const size_t budget = config_.codemodeInlineBudget > 0
+                                  ? static_cast<size_t>(config_.codemodeInlineBudget)
+                                  : 8192u;
+        std::string lines;
+        size_t listed = 0;
+        const size_t total = tools.asArray().size();
+        for (const auto& item : tools.asArray()) {
+          if (!item.isObject()) continue;
+          std::string line = "- " + item.stringOr("name");
+          const std::string ns = item.stringOr("namespace");
+          if (!ns.empty()) line += " [" + ns + "]";
+          std::string desc = item.stringOr("description");
+          if (desc.size() > 120) desc = desc.substr(0, 117) + "...";
+          if (!desc.empty()) line += ": " + desc;
+          line += "\n";
+          if (lines.size() + line.size() > budget && listed > 0) break;
+          lines += line;
+          ++listed;
+        }
+        if (listed == 0 && total == 0) {
+          section += "No other tools are currently available.\n";
+        } else {
+          section += "Available tools:\n" + lines;
+          if (listed < total) {
+            section += "... (" + std::to_string(total - listed) + " more tools available via searchTools)\n";
+          }
+        }
+        section += "</codemode>";
+        sections.set("codemode", section);
+      }
+    }
+    if (mcp_ && !config_.noMcp) {
+      Json status = mcp_->statusJson();
+      const Json* servers = status.find("servers");
+      if (servers && servers->isArray() && !servers->asArray().empty()) {
+        std::string section = "<mcp_servers>\n";
+        size_t count = 0;
+        for (const auto& server : servers->asArray()) {
+          if (!server.isObject() || !server.boolOr("enabled", true)) continue;
+          std::string line = "- " + server.stringOr("name", "unknown");
+          const std::string state = server.stringOr("state");
+          if (!state.empty()) line += " [" + state + "]";
+          const std::string exposure = server.stringOr("exposure");
+          if (!exposure.empty()) line += " exposure=" + exposure;
+          const std::string error = server.stringOr("error");
+          if (!error.empty()) line += " error=" + error;
+          line += "\n";
+          if (section.size() + line.size() > 4096 && count > 0) break;
+          section += line;
+          ++count;
+        }
+        section += "</mcp_servers>";
+        if (count > 0) sections.set("mcp_servers", section);
+      }
+    }
     sections.set("rules", "Use the available tools when they help complete the task.");
     sections.set("docs", "Pi documentation and skills are available from the agent directory.");
     if (!config_.appendSystemPrompt.empty()) {
@@ -990,6 +1118,265 @@ class RpcServer {
     return options;
   }
 
+  Json codemodeToolJson(const pi::agent::ToolPtr& tool) const {
+    Json item = Json::object();
+    if (!tool) return item;
+    item.set("name", tool->name());
+    item.set("label", tool->label());
+    item.set("description", tool->description());
+    item.set("parameters", tool->parameters());
+    const std::string snippet = tool->promptSnippet();
+    if (!snippet.empty()) item.set("promptSnippet", snippet);
+    const auto guidelines = tool->promptGuidelines();
+    if (!guidelines.empty()) {
+      Json arr = Json::array();
+      for (const auto& line : guidelines) arr.push(line);
+      item.set("promptGuidelines", std::move(arr));
+    }
+    const Json outputSchema = tool->outputSchema();
+    if (!outputSchema.isNull()) item.set("outputSchema", outputSchema);
+    const std::string ns = tool->namespaceName();
+    if (!ns.empty()) item.set("namespace", ns);
+    const std::string exposure = tool->exposure();
+    if (!exposure.empty()) item.set("exposure", exposure);
+    if (const auto defaultActive = tool->defaultActive()) item.set("defaultActive", *defaultActive);
+    const Json reaches = tool->reachesTools();
+    if (!reaches.isNull()) item.set("reachesTools", reaches);
+    return item;
+  }
+
+  Json latestCodemodeStore() const {
+    Json store = Json::object();
+    if (!session_) return store;
+    for (const auto& entry : session_->entries()) {
+      if (entry.type != "custom") continue;
+      if (entry.stringField("customType") != "codemode-store") continue;
+      const Json* data = entry.raw.find("data");
+      if (!data || !data->isObject()) continue;
+      const Json* saved = data->find("store");
+      if (saved && saved->isObject()) store = *saved;
+    }
+    return store;
+  }
+
+  Json buildCodemodeParams(const std::string& code, const std::string& toolCallId) const {
+    Json params = Json::object();
+    params.set("code", code);
+    params.set("captureErrors", true);
+    params.set("toolCallId", toolCallId);
+    params.set("cwd", config_.cwd);
+    params.set("timeoutMs", config_.codemodeTimeoutMs);
+    params.set("memoryLimitMb", config_.codemodeMemoryLimitMb);
+    params.set("store", latestCodemodeStore());
+    if (piExtensions_) {
+      params.set("flagValues", piExtensions_->effectiveFlagValues());
+      Json flags = Json::array();
+      for (const auto& flag : piExtensions_->registeredFlags()) flags.push(flag);
+      params.set("flags", std::move(flags));
+      Json commands = Json::array();
+      for (const auto& command : piExtensions_->commands()) {
+        Json item = Json::object();
+        item.set("name", command.name);
+        item.set("description", command.description);
+        if (!command.argumentHint.empty()) item.set("argumentHint", command.argumentHint);
+        if (!command.extensionName.empty()) item.set("extensionName", command.extensionName);
+        commands.push(std::move(item));
+      }
+      params.set("commands", std::move(commands));
+    } else {
+      params.set("flagValues", Json::object());
+      params.set("flags", Json::array());
+      params.set("commands", Json::array());
+    }
+    Json tools = Json::array();
+    std::set<std::string> seen;
+    auto addTool = [&](const pi::agent::ToolPtr& tool) {
+      if (!tool) return;
+      const std::string name = tool->name();
+      if (name == "codemode" || tool->exposure() == "hidden") return;
+      if (!seen.insert(name).second) return;
+      tools.push(codemodeToolJson(tool));
+    };
+    for (const auto& tool : toolCatalog_) addTool(tool);
+    if (agent_) {
+      for (const auto& tool : agent_->tools()) addTool(tool);
+    }
+    if (deferredTools_) {
+      for (const auto& entry : deferredTools_->entries()) addTool(entry.tool);
+    }
+    params.set("tools", std::move(tools));
+    Json models = Json::array();
+    for (const auto* model : detail::availableAllModels(config_)) {
+      if (model) models.push(detail::modelToJson(*model));
+    }
+    params.set("models", std::move(models));
+    Json activeTools = Json::array();
+    for (const auto& name : activeToolNames_) activeTools.push(name);
+    params.set("activeTools", std::move(activeTools));
+    params.set("settings", settingsSummary());
+    if (mcp_) {
+      Json status = mcp_->statusJson();
+      const Json* servers = status.find("servers");
+      params.set("mcpServers", servers && servers->isArray() ? *servers : Json::array());
+    } else {
+      params.set("mcpServers", Json::array());
+    }
+    return params;
+  }
+
+  ToolResult executeCoreCodemodeScript(const std::string& toolCallId, const Json& args,
+                                       CancelToken& cancel,
+                                       const pi::agent::ToolUpdateCallback&) {
+    if (!piExtensions_) return ToolResult::error("codemode: extension host is not available");
+    const Json* codeValue = args.find("code");
+    if (!codeValue || !codeValue->isString()) {
+      return ToolResult::error("Invalid arguments: 'code' must be a string");
+    }
+    const auto started = std::chrono::steady_clock::now();
+    Json start = piExtensions_->startCodemodeJob(buildCodemodeParams(codeValue->asString(), toolCallId));
+    if (const Json* error = start.find("error"); error && error->isString()) {
+      return ToolResult::error("codemode: " + error->asString());
+    }
+    const int jobId = static_cast<int>(start.intOr("jobId", 0));
+    if (jobId <= 0) return ToolResult::error("codemode: failed to start worker");
+    Json poll = Json::object();
+    bool aborted = false;
+    while (true) {
+      if (cancel.isCancelled()) {
+        aborted = true;
+        piExtensions_->disposeCodemodeJob(jobId);
+        break;
+      }
+      poll = piExtensions_->pollCodemodeJob(jobId);
+      if (poll.boolOr("done", false)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!aborted) piExtensions_->disposeCodemodeJob(jobId);
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+    std::ostringstream seconds;
+    seconds << std::fixed << std::setprecision(2) << (static_cast<double>(elapsedMs) / 1000.0);
+    auto appendLogs = [](std::string& text, const Json* logs) {
+      if (!logs || !logs->isArray() || logs->asArray().empty()) return;
+      text += "Console output:\n";
+      for (const auto& line : logs->asArray()) {
+        if (line.isString()) text += line.asString();
+        else text += line.dump();
+        text += "\n";
+      }
+    };
+    auto makeDetails = [](const Json* result) {
+      Json details = Json::object();
+      if (result) {
+        if (const Json* calls = result->find("calls"); calls) details.set("calls", *calls);
+        else if (const Json* toolCalls = result->find("toolCalls"); toolCalls) {
+          details.set("calls", *toolCalls);
+        }
+      }
+      if (!details.has("calls")) details.set("calls", Json::array());
+      return details;
+    };
+    auto persistStore = [&](const Json* result) {
+      if (!result || !session_ || !sessionActive_) return;
+      const Json* store = result->find("store");
+      if (!store || !store->isObject()) return;
+      Json data = Json::object();
+      data.set("store", *store);
+      persistEntry(session_->appendCustom("codemode-store", data));
+    };
+    if (aborted) {
+      ToolResult out;
+      out.content.push_back(ContentBlock::makeText("Script failed\nWall time " + seconds.str() +
+                                                   " seconds\nScript error:\nOperation aborted"));
+      out.details = makeDetails(nullptr);
+      out.isError = true;
+      return out;
+    }
+    const Json* result = poll.find("result");
+    const bool jobOk = poll.boolOr("ok", false);
+    if (!jobOk) {
+      std::string message = poll.stringOr("error", "codemode: script failed");
+      if (message.rfind("codemode: ", 0) == 0) message = message.substr(9);
+      std::string text = "Script failed\nWall time " + seconds.str() + " seconds\n";
+      appendLogs(text, result ? result->find("logs") : nullptr);
+      text += "Script error:\n" + message;
+      ToolResult out;
+      out.content.push_back(ContentBlock::makeText(text));
+      out.details = makeDetails(result);
+      out.isError = true;
+      return out;
+    }
+    persistStore(result);
+    const bool workerOk = result && result->isObject() ? result->boolOr("ok", true) : true;
+    const Json* logs = result ? result->find("logs") : nullptr;
+    if (!workerOk) {
+      std::string message = result ? result->stringOr("error", "script failed") : "script failed";
+      std::string text = "Script failed\nWall time " + seconds.str() + " seconds\n";
+      appendLogs(text, logs);
+      text += "Script error:\n" + message;
+      ToolResult out;
+      out.content.push_back(ContentBlock::makeText(text));
+      out.details = makeDetails(result);
+      out.isError = true;
+      return out;
+    }
+    std::string text = "Script completed\nWall time " + seconds.str() + " seconds\n";
+    appendLogs(text, logs);
+    std::vector<ContentBlock> images;
+    std::string output;
+    auto appendValue = [&](auto&& self, const Json& value) -> void {
+      if (value.isString()) {
+        output += value.asString();
+        return;
+      }
+      if (value.isObject()) {
+        const std::string type = value.stringOr("type");
+        if (type == "text") {
+          output += value.stringOr("text");
+          return;
+        }
+        if (type == "image") {
+          images.push_back(ContentBlock::makeImage(value.stringOr("data"),
+                                                   value.stringOr("mimeType", "image/png")));
+          return;
+        }
+      }
+      if (value.isArray() && !value.asArray().empty()) {
+        bool allBlocks = true;
+        for (const auto& item : value.asArray()) {
+          if (!item.isObject() || item.stringOr("type").empty()) {
+            allBlocks = false;
+            break;
+          }
+        }
+        if (allBlocks) {
+          for (const auto& item : value.asArray()) self(self, item);
+          return;
+        }
+      }
+      output += value.isNull() ? "null" : value.dump();
+    };
+    const bool hasValue = result && result->isObject() && result->boolOr("hasValue", false);
+    if (hasValue && result) {
+      if (const Json* value = result->find("value")) {
+        appendValue(appendValue, *value);
+      }
+    }
+    if (hasValue) text += "Output:\n";
+    text += output;
+    constexpr size_t kMaxOutputChars = 100000;
+    if (text.size() > kMaxOutputChars) {
+      text.resize(kMaxOutputChars);
+      text += "\n... (output truncated)";
+    }
+    ToolResult out;
+    out.content.push_back(ContentBlock::makeText(text));
+    for (auto& image : images) out.content.push_back(std::move(image));
+    out.details = makeDetails(result);
+    return out;
+  }
+
   BuiltToolSet buildToolSet(const detail::RuntimeConfig& cfg,
                             const std::set<std::string>& previousActive, bool reload) {
     BuiltToolSet built;
@@ -1003,6 +1390,7 @@ class RpcServer {
     }
     reservedToolNames.insert("generate_images");
     reservedToolNames.insert("classify");
+    reservedToolNames.insert("codemode");
     if (detail::hasMediaModel(cfg.registry, cfg.disabledProviders, "image")) {
       defaultTools.push_back(detail::createGenerateImagesTool(
           cfg.registry, cfg.disabledProviders, cfg.sessionId));
@@ -1011,6 +1399,12 @@ class RpcServer {
       defaultTools.push_back(detail::createClassifyTool(
           cfg.registry, cfg.disabledProviders, cfg.sessionId));
     }
+    auto codemodeTool = std::make_shared<CoreCodemodeTool>(
+        [this](const std::string& toolCallId, const Json& args, CancelToken& cancel,
+               const pi::agent::ToolUpdateCallback& onUpdate) {
+          return executeCoreCodemodeScript(toolCallId, args, cancel, onUpdate);
+        });
+    defaultTools.push_back(codemodeTool);
     const std::string extensionAgentDir =
         cfg.sessionConfigDir.empty() ? cfg.piCppDir : cfg.sessionConfigDir;
     built.piExtensions = std::make_unique<detail::PiExtHost>(
@@ -1212,10 +1606,17 @@ class RpcServer {
                                         return !tool || selectedSet.count(tool->name()) == 0;
                                       }),
                        defaultTools.end());
+    bool hasDeferredExposure = false;
+    for (const auto& entry : built.deferred->entries()) {
+      if (entry.exposure == "deferred") {
+        hasDeferredExposure = true;
+        break;
+      }
+    }
     bool hasToolSearch = std::any_of(
         defaultTools.begin(), defaultTools.end(),
         [](const pi::agent::ToolPtr& tool) { return tool && tool->name() == "tool_search"; });
-    if (!hasToolSearch && !cfg.noTools && !built.deferred->entries().empty()) {
+    if (!hasToolSearch && !cfg.noTools && hasDeferredExposure) {
       bool disabled = false;
       for (const auto& pattern : cfg.excludeToolPatterns) {
         if (detail::toolPatternMatches(pattern, "tool_search")) disabled = true;
@@ -1229,6 +1630,34 @@ class RpcServer {
         }
       }
       if (!disabled) defaultTools.push_back(toolSearchTool);
+    }
+    bool hasCodemodeExposure = false;
+    for (const auto& entry : built.deferred->entries()) {
+      if (entry.exposure == "codemode") {
+        hasCodemodeExposure = true;
+        break;
+      }
+    }
+    auto codemodeExplicitlyDisabled = [&]() {
+      for (const auto& pattern : cfg.excludeToolPatterns) {
+        if (detail::toolPatternMatches(pattern, "codemode")) return true;
+      }
+      for (const auto& entry : cfg.toolPatterns) {
+        if (entry == "-codemode") return true;
+      }
+      if (cfg.defaultTools) {
+        for (const auto& entry : *cfg.defaultTools) {
+          if (entry == "-codemode") return true;
+        }
+      }
+      return false;
+    };
+    const bool hasCodemodeActive = std::any_of(
+        defaultTools.begin(), defaultTools.end(),
+        [](const pi::agent::ToolPtr& tool) { return tool && tool->name() == "codemode"; });
+    if (hasCodemodeExposure && !hasCodemodeActive && !cfg.noTools &&
+        !codemodeExplicitlyDisabled()) {
+      defaultTools.push_back(codemodeTool);
     }
     built.tools = std::move(defaultTools);
     return built;
@@ -1346,9 +1775,36 @@ class RpcServer {
       catalog[tool->name()] = tool;
     }
     if (deferredTools_) {
+      bool needsCodemode = false;
       for (const auto& entry : deferredTools_->entries()) {
+        if (entry.exposure == "codemode") needsCodemode = true;
         if (entry.tool && !catalog.count(entry.tool->name())) {
           catalog[entry.tool->name()] = entry.tool;
+        }
+      }
+      const auto active = agent_->tools();
+      const bool hasCodemode = std::any_of(
+          active.begin(), active.end(),
+          [](const pi::agent::ToolPtr& tool) { return tool && tool->name() == "codemode"; });
+      bool codemodeDisabled = false;
+      for (const auto& pattern : config_.excludeToolPatterns) {
+        if (detail::toolPatternMatches(pattern, "codemode")) codemodeDisabled = true;
+      }
+      for (const auto& entry : config_.toolPatterns) {
+        if (entry == "-codemode") codemodeDisabled = true;
+      }
+      if (config_.defaultTools) {
+        for (const auto& entry : *config_.defaultTools) {
+          if (entry == "-codemode") codemodeDisabled = true;
+        }
+      }
+      if (needsCodemode && !hasCodemode && !config_.noTools && !codemodeDisabled) {
+        for (const auto& tool : toolCatalog_) {
+          if (tool && tool->name() == "codemode") {
+            agent_->addTool(tool);
+            activeToolNames_.insert("codemode");
+            break;
+          }
         }
       }
     }
@@ -1449,6 +1905,10 @@ class RpcServer {
     config_.promptExcludePaths = reloaded.promptExcludePaths;
     config_.promptExcludePatterns = reloaded.promptExcludePatterns;
     config_.defaultTools = reloaded.defaultTools;
+    config_.codemodeMode = reloaded.codemodeMode;
+    config_.codemodeInlineBudget = reloaded.codemodeInlineBudget;
+    config_.codemodeTimeoutMs = reloaded.codemodeTimeoutMs;
+    config_.codemodeMemoryLimitMb = reloaded.codemodeMemoryLimitMb;
     config_.noTools = reloaded.noTools;
     config_.noBuiltinTools = reloaded.noBuiltinTools;
     config_.toolPatterns = reloaded.toolPatterns;
@@ -4895,6 +5355,12 @@ class RpcServer {
     data.set("shellPath", config_.shellPath);
     data.set("shellCommandPrefix", config_.shellCommandPrefix);
     data.set("projectTrusted", config_.projectTrusted);
+    {
+      Json codemode = Json::object();
+      codemode.set("mode", config_.codemodeMode);
+      codemode.set("inlineBudget", config_.codemodeInlineBudget);
+      data.set("codemode", std::move(codemode));
+    }
     data.set("noTools", config_.noTools);
     data.set("noBuiltinTools", config_.noBuiltinTools);
     data.set("noExtensions", config_.noExtensions);
