@@ -11,6 +11,24 @@ int runStatsCli(int argc, char** argv);
 int runDoctorCli(int argc, char** argv);
 int runCompletionCli(int argc, char** argv);
 int runImportCli(int argc, char** argv);
+
+struct ImportSessionResult {
+  bool ok = false;
+  // Invalid arguments (e.g. malformed session id) map to exit code 2 in the CLI.
+  bool usageError = false;
+  std::string id;
+  std::string path;
+  std::string cwd;
+  std::string timestamp;
+  int64_t entries = 0;
+  std::string error;
+};
+
+// Import a pi/pi-cpp session JSONL into the session store, preserving its id,
+// cwd, timestamp and entries. Shared by `pi-cpp import` and the TUI `/import`.
+ImportSessionResult importSessionFile(const std::string& inputPath, const std::string& agentDir,
+                                      const std::string& sessionDir,
+                                      const std::string& sessionIdOverride);
 int runShareCli(int argc, char** argv);
 int runBugCli(int argc, char** argv);
 int runUpdateCli(int argc, char** argv);

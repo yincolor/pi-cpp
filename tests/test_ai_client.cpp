@@ -2513,6 +2513,167 @@ void testMistralConversations(const std::string& baseUrl) {
   CHECK(noKeyResult.error.find("No API key for provider: mistral-mock") != std::string::npos);
 }
 
+void testPiMessages(const std::string& baseUrl) {
+  CHECK(createProtocolAdapter("pi-messages") != nullptr);
+
+  ProviderConfig provider;
+  provider.id = "radius";
+  provider.baseUrl = baseUrl + "/pi-messages";
+  provider.api = "pi-messages";
+  provider.apiKey = "test-pi-messages-key";
+  provider.headers.emplace_back("X-Custom", "value");
+
+  Model model;
+  model.id = "clef-chat";
+  model.provider = "radius";
+  model.api = "pi-messages";
+  model.reasoning = true;
+  model.maxTokens = 1000;
+
+  StreamRequest request;
+  request.systemPrompt = "Be precise";
+  request.maxTokens = 256;
+  request.temperature = 0.2;
+  request.reasoningEffort = "high";
+  request.sessionId = "session-pm";
+  request.toolChoice = "lookup";
+  {
+    ChatMessage message;
+    message.role = "user";
+    message.timestamp = 111;
+    message.content.push_back(ContentBlock::makeText("describe"));
+    request.messages.push_back(message);
+  }
+  {
+    ChatMessage message;
+    message.role = "assistant";
+    message.content.push_back(ContentBlock::makeThinking("reason"));
+    message.content.push_back(ContentBlock::makeText("answer"));
+    message.content.push_back(
+        ContentBlock::makeToolCall("prev-call", "lookup", Json::object({{"query", "pi"}})));
+    request.messages.push_back(message);
+  }
+  {
+    ChatMessage message;
+    message.role = "toolResult";
+    message.toolCallId = "prev-call";
+    message.toolName = "lookup";
+    message.content.push_back(ContentBlock::makeText("found"));
+    request.messages.push_back(message);
+  }
+  ToolDefinition tool;
+  tool.name = "lookup";
+  tool.description = "Look something up";
+  tool.parameters = Json::object({
+      {"type", "object"},
+      {"properties", Json::object({{"query", Json::object({{"type", "string"}})}})},
+      {"required", Json::array({Json("query")})},
+  });
+  request.tools.push_back(tool);
+
+  std::vector<RecordedEvent> events;
+  StreamClient client;
+  auto result = client.stream(provider, model, request, recordSink(events));
+  CHECK(result.ok);
+  if (!result.ok) {
+    std::cerr << "pi-messages error: " << result.error << "\n";
+  } else {
+    const std::string expectedSeq =
+        "start,thinking_start,thinking_delta(think),thinking_end,text_start,"
+        "text_delta(Hello ),text_delta(radius),text_end,toolcall_start,"
+        "toolcall_delta({\"query\":),toolcall_delta(\"pi\"}),toolcall_end,done";
+    CHECK_EQ(sequenceToString(events), expectedSeq);
+    CHECK_EQ(result.message.api, std::string("pi-messages"));
+    CHECK_EQ(result.message.stopReason, StopReason::ToolUse);
+    CHECK(result.message.responseId.has_value() && *result.message.responseId == "resp-1");
+    CHECK(result.message.responseModel.has_value() && *result.message.responseModel == "clef-chat-2026");
+    CHECK_EQ(result.message.content.size(), static_cast<size_t>(3));
+    if (result.message.content.size() == 3) {
+      CHECK_EQ(result.message.content[0].type, ContentType::Thinking);
+      CHECK_EQ(result.message.content[0].text, std::string("think"));
+      CHECK_EQ(result.message.content[0].thinkingSignature, std::string("sig-1"));
+      CHECK_EQ(result.message.content[1].type, ContentType::Text);
+      CHECK_EQ(result.message.content[1].text, std::string("Hello radius"));
+      CHECK_EQ(result.message.content[2].type, ContentType::ToolCall);
+      CHECK_EQ(result.message.content[2].toolName, std::string("lookup"));
+      CHECK_EQ(result.message.content[2].toolCallId, std::string("call-1"));
+      CHECK_EQ(result.message.content[2].arguments.dump(), std::string("{\"query\":\"pi\"}"));
+    }
+    CHECK_EQ(result.message.usage.input, static_cast<int64_t>(11));
+    CHECK_EQ(result.message.usage.output, static_cast<int64_t>(7));
+    CHECK_EQ(result.message.usage.cacheRead, static_cast<int64_t>(2));
+    CHECK_EQ(result.message.usage.cacheWrite, static_cast<int64_t>(1));
+    CHECK_EQ(result.message.usage.totalTokens, static_cast<int64_t>(21));
+    CHECK_NEAR(result.message.usage.cost.total, 0.0035);
+    // The rewrite impact is kept as a redacted diagnostic.
+    bool hasRewrite = false;
+    if (result.message.diagnostics.isArray()) {
+      for (const auto& diagnostic : result.message.diagnostics.asArray()) {
+        if (diagnostic.stringOr("type") != "pi_messages_rewrite") continue;
+        const Json* details = diagnostic.find("details");
+        hasRewrite = details && details->isObject() && details->stringOr("policyId") == "p1" &&
+                     details->intOr("tokenCountChange", 0) == -5;
+      }
+    }
+    CHECK(hasRewrite);
+  }
+
+  // A terminal `error` event ends the stream with the provider's message.
+  ProviderConfig errorProvider = provider;
+  errorProvider.baseUrl = baseUrl + "/pi-messages-error";
+  StreamRequest simpleRequest;
+  ChatMessage simpleUser;
+  simpleUser.role = "user";
+  simpleUser.content.push_back(ContentBlock::makeText("hi"));
+  simpleRequest.messages.push_back(simpleUser);
+  auto errorResult = client.stream(errorProvider, model, simpleRequest);
+  CHECK(!errorResult.ok);
+  CHECK_EQ(errorResult.message.stopReason, StopReason::Error);
+  CHECK(errorResult.error.find("boom") != std::string::npos);
+
+  // HTTP errors keep the envelope's message and code.
+  ProviderConfig httpErrorProvider = provider;
+  httpErrorProvider.baseUrl = baseUrl + "/pi-messages-http-error";
+  auto httpError = client.stream(httpErrorProvider, model, simpleRequest);
+  CHECK(!httpError.ok);
+  CHECK_EQ(httpError.error, std::string("HTTP 400: bad request body (invalid_request)"));
+
+  // A stream without a terminal event is a provider error, as in pi.
+  ProviderConfig noTerminalProvider = provider;
+  noTerminalProvider.baseUrl = baseUrl + "/pi-messages-no-terminal";
+  auto noTerminal = client.stream(noTerminalProvider, model, simpleRequest);
+  CHECK(!noTerminal.ok);
+  CHECK(noTerminal.error.find("stream ended without a terminal event") != std::string::npos);
+
+  // Request shape: baseUrl resolution and provider headers.
+  auto adapter = createProtocolAdapter("pi-messages");
+  CHECK(adapter != nullptr);
+  if (adapter) {
+    ProviderConfig plainProvider = provider;
+    plainProvider.headers.clear();
+    Model plainModel = model;
+    plainModel.baseUrl = "https://radius.example.dev/v1/";
+    plainProvider.headers.emplace_back("X-Custom", "value");
+    PreparedRequest prepared = adapter->buildRequest(plainProvider, plainModel, simpleRequest);
+    CHECK_EQ(prepared.url, std::string("https://radius.example.dev/v1/messages"));
+    Json body = Json::parse(prepared.body);
+    const Json* context = body.find("context");
+    CHECK(context && context->isObject());
+    const Json* messages = context ? context->find("messages") : nullptr;
+    CHECK(messages && messages->isArray() && messages->asArray().size() == 1);
+    if (messages && messages->isArray() && !messages->asArray().empty()) {
+      const Json& user = messages->asArray()[0];
+      CHECK_EQ(user.stringOr("role"), std::string("user"));
+      const Json* blocks = user.find("content");
+      CHECK(blocks && blocks->isArray() && blocks->asArray().size() == 1);
+      if (blocks && blocks->isArray() && !blocks->asArray().empty()) {
+        CHECK_EQ(blocks->asArray()[0].stringOr("type"), std::string("text"));
+        CHECK_EQ(blocks->asArray()[0].stringOr("text"), std::string("hi"));
+      }
+    }
+  }
+}
+
 void testLlamaCpp(const std::string& baseUrl) {
   CHECK_EQ(normalizeLlamaServerUrl("http://127.0.0.1:9931/v1"), std::string("http://127.0.0.1:9931"));
   CHECK_EQ(normalizeLlamaServerUrl("http://127.0.0.1:9931/v1/"), std::string("http://127.0.0.1:9931"));
@@ -5136,6 +5297,7 @@ int main(int argc, char** argv) {
   testAzureResponses(baseUrl);
   testAzureCompletions(baseUrl);
   testMistralConversations(baseUrl);
+  testPiMessages(baseUrl);
   testCloudflare();
   testLlamaCpp(baseUrl);
   testHttpError(baseUrl);

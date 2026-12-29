@@ -14,10 +14,14 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <reproc++/reproc.hpp>
 
 #include "auth_cli.hpp"
 #include "ecosystem_cli.hpp"
@@ -183,6 +187,7 @@ std::vector<std::string> buildRpcArgs(const CliOptions& options) {
   for (const auto& value : options.appendSystemPrompt) add("--append-system-prompt", value);
   for (const auto& value : options.skillPaths) add("--skill", value);
   for (const auto& value : options.promptTemplatePaths) add("--prompt-template", value);
+  for (const auto& value : options.extensionPaths) add("--extension", value);
   add("--session", options.sessionPath);
   add("--session-id", options.sessionId);
   add("--session-dir", options.sessionDir);
@@ -193,6 +198,7 @@ std::vector<std::string> buildRpcArgs(const CliOptions& options) {
     args.push_back(options.forkSession);
   }
   if (options.noSession) args.push_back("--no-session");
+  if (options.verbose) args.push_back("--verbose");
   if (options.noExtensions) args.push_back("--no-extensions");
   if (options.noMcp) args.push_back("--no-mcp");
   if (options.noSkills) args.push_back("--no-skills");
@@ -692,9 +698,21 @@ struct TuiState {
   bool editorDirty = false;
   std::vector<std::string> editorLines;
   bool toolsExpanded = false;
-  bool showThinking = true;
+  // `hideThinkingBlock`: never render thinking blocks (persisted setting).
+  bool hideThinkingBlock = false;
+  // `externalEditor`: Ctrl+G editor command; empty → $VISUAL/$EDITOR/nano.
+  std::string externalEditor;
+  // `enabledModels`: model scope patterns shown as `[x]` in /scoped-models.
+  std::vector<std::string> enabledModels;
+  // Draft toggles for the /scoped-models selector (provider/model keys).
+  std::set<std::string> scopedModelsChecked;
+  // `/import` path awaiting confirmation.
+  std::string pendingImportPath;
   bool showImages = true;
   int64_t imageWidthCells = 60;
+  // Effective `quietStartup`: "off" (header + details), "header" (header only),
+  // "all" (no start-up output). `--verbose` overrides it at render time.
+  std::string quietStartup = "off";
   bool workingVisible = true;
   std::string workingMessage;
   std::vector<std::string> workingFrames;
@@ -734,6 +752,7 @@ std::vector<SlashEntry> builtinSlashCommands() {
       {"help", "Show available slash commands"},
       {"status", "Show current session/model/status"},
       {"model", "Select model or /model provider/model"},
+      {"scoped-models", "Enable/disable models for Ctrl+P cycling"},
       {"thinking", "Select thinking level or /thinking <level>"},
       {"session", "Show session info and stats"},
       {"settings", "Show effective runtime settings"},
@@ -745,6 +764,9 @@ std::vector<SlashEntry> builtinSlashCommands() {
       {"new", "Start a new session: /new [name]"},
       {"name", "Rename current session: /name <name>"},
       {"export", "Export session: /export [html|md|jsonl] [path]"},
+      {"import", "Import a JSONL session: /import <session.jsonl>"},
+      {"changelog", "Show changelog entries"},
+      {"hotkeys", "Show all keyboard shortcuts"},
       {"copy", "Copy the last assistant message"},
       {"trust", "Review or save project trust decision"},
       {"share", "Export current session HTML: /share [--gist] [--output <file>]"},
@@ -1206,6 +1228,12 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
                 "Enter to cycle");
     addEditable(std::string("Show images: ") + (data.boolOr("showImages", true) ? "true" : "false"),
                 "edit:terminal.showImages", "Enter to toggle");
+    addEditable(std::string("Hide thinking block: ") +
+                    (data.boolOr("hideThinkingBlock", false) ? "true" : "false"),
+                "edit:hideThinkingBlock", "Enter to toggle");
+    addEditable(std::string("Skill commands: ") +
+                    (data.boolOr("enableSkillCommands", true) ? "true" : "false"),
+                "edit:enableSkillCommands", "Enter to toggle");
     addEditable("Image width (cells): " + settingText(data.find("imageWidthCells")),
                 "cycle:imageWidthCells", "Enter to cycle");
     auto sectionInt = [&](const char* section, const char* key, int64_t fallback) {
@@ -1372,7 +1400,23 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     state.showImages = data.boolOr("showImages", state.showImages);
     state.imageWidthCells = data.intOr("imageWidthCells", state.imageWidthCells);
     if (state.imageWidthCells < 1) state.imageWidthCells = 1;
-    state.showThinking = data.boolOr("showThinking", state.showThinking);
+    state.hideThinkingBlock = data.boolOr("hideThinkingBlock", state.hideThinkingBlock);
+    if (data.find("externalEditor") && data.find("externalEditor")->isString()) {
+      state.externalEditor = data.find("externalEditor")->asString();
+    }
+    if (const Json* enabled = data.find("enabledModels"); enabled && enabled->isArray()) {
+      state.enabledModels.clear();
+      for (const auto& item : enabled->asArray()) {
+        if (item.isString() && !item.asString().empty()) {
+          state.enabledModels.push_back(item.asString());
+        }
+      }
+    }
+    if (const Json* quiet = data.find("quietStartup")) {
+      if (quiet->isBool()) state.quietStartup = quiet->asBool() ? "all" : "off";
+      else if (quiet->isString() && quiet->asString() == "header") state.quietStartup = "header";
+      else state.quietStartup = "off";
+    }
     if (const Json* keybindings = data.find("keybindings");
         keybindings && keybindings->isObject()) {
       state.keybindings.setUserBindings(*keybindings);
@@ -1507,6 +1551,43 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
             const bool current = provider == state.provider && modelId == state.model;
             if (current) selector.selected = static_cast<int>(selector.items.size());
             selector.items.push_back(std::move(item));
+          }
+        }
+        if (selector.items.empty()) {
+          addNoticeLocked("No models available", true);
+        } else {
+          ensureSelectorVisible(selector);
+          state.selector = std::move(selector);
+          state.notice.clear();
+        }
+      } else if (id == "sel_scoped_models" && data && data->isObject()) {
+        Selector selector;
+        selector.active = true;
+        selector.kind = "scoped_models";
+        selector.title = "Enable Models for Cycling";
+        state.scopedModelsChecked.clear();
+        if (const Json* models = data->find("models"); models && models->isArray()) {
+          for (const auto& model : models->asArray()) {
+            if (!model.isObject()) continue;
+            const std::string provider = model.stringOr("provider");
+            const std::string modelId = model.stringOr("id");
+            if (modelId.empty()) continue;
+            const std::string key = (provider.empty() ? std::string() : provider + "/") + modelId;
+            selector.items.push_back({"[x] " + key, key, model.stringOr("name")});
+          }
+        }
+        if (const Json* enabled = data->find("enabledModels"); enabled && enabled->isArray()) {
+          for (const auto& pattern : enabled->asArray()) {
+            if (pattern.isString()) state.scopedModelsChecked.insert(pattern.asString());
+          }
+        }
+        const bool unscoped = state.scopedModelsChecked.empty();
+        for (auto& item : selector.items) {
+          if (unscoped || state.scopedModelsChecked.count(item.value) > 0) {
+            state.scopedModelsChecked.insert(item.value);
+            item.label = "[x] " + item.value;
+          } else {
+            item.label = "[ ] " + item.value;
           }
         }
         if (selector.items.empty()) {
@@ -1741,6 +1822,8 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         state.settingsData = *data;
         applyUiSettingsLocked(*data);
         state.selector = buildSettingsSelector(*data);
+        // `enableSkillCommands` changes command discovery: refresh help/autocomplete.
+        sendSimpleRequest("sync_commands", "get_commands");
         addNoticeLocked("Settings updated.", false);
       } else if (id == "sel_set_trust" && data && data->isObject()) {
         const bool trusted = data->boolOr("trusted", false);
@@ -1775,6 +1858,16 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       } else if (id == "sel_switch_session") {
         refreshSessionLocked();
         addNoticeLocked("Session resumed.", false);
+      } else if (id == "sel_import" && data && data->isObject()) {
+        addNoticeLocked("Imported " + data->stringOr("id") + ".", false);
+        Json request = Json::object();
+        request.set("id", "sel_import_switch");
+        request.set("type", "switch_session");
+        request.set("sessionPath", data->stringOr("path"));
+        sendRaw(request);
+      } else if (id == "sel_import_switch") {
+        refreshSessionLocked();
+        addNoticeLocked("Session imported.", false);
       } else if (id.rfind("prompt_", 0) == 0 && data && data->isObject()) {
         const std::string disposition = data->stringOr("disposition");
         if (disposition == "handled") {
@@ -2315,6 +2408,43 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       }
       return;
     }
+    if (selector.kind == "scoped_models") {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      if (state.selector.active && state.selector.selected >= 0 &&
+          state.selector.selected < static_cast<int>(state.selector.items.size())) {
+        SelectorItem& entry = state.selector.items[static_cast<size_t>(state.selector.selected)];
+        if (state.scopedModelsChecked.count(entry.value) > 0) {
+          state.scopedModelsChecked.erase(entry.value);
+          entry.label = "[ ] " + entry.value;
+        } else {
+          state.scopedModelsChecked.insert(entry.value);
+          entry.label = "[x] " + entry.value;
+        }
+      }
+      return;
+    }
+    if (selector.kind == "import_confirm") {
+      if (item.value != "import") {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.pendingImportPath.clear();
+        state.selector = Selector{};
+        return;
+      }
+      std::string path;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        path = state.pendingImportPath;
+        state.pendingImportPath.clear();
+        state.selector = Selector{};
+        addNoticeLocked("Importing session...", false);
+      }
+      Json request = Json::object();
+      request.set("id", "sel_import");
+      request.set("type", "import_session");
+      request.set("path", path);
+      sendRaw(request);
+      return;
+    }
     if (selector.kind == "settings") {
       if (item.disabled || item.value.empty()) {
         std::lock_guard<std::recursive_mutex> lock(stateMutex);
@@ -2376,6 +2506,10 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           Json section = Json::object();
           section.set("showImages", !data.boolOr("showImages", true));
           patch.set("terminal", std::move(section));
+        } else if (item.value == "edit:hideThinkingBlock") {
+          patch.set("hideThinkingBlock", !data.boolOr("hideThinkingBlock", false));
+        } else if (item.value == "edit:enableSkillCommands") {
+          patch.set("enableSkillCommands", !data.boolOr("enableSkillCommands", true));
         } else if (item.value == "cycle:steeringMode") {
           const std::string current = data.stringOr("steeringMode", "one-at-a-time");
           patch.set("steeringMode", current == "all" ? "one-at-a-time" : "all");
@@ -2652,6 +2786,108 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       addNoticeLocked("Loading thinking levels...", false);
       return;
     }
+    if (text == "/scoped-models") {
+      sendSimpleRequest("sel_scoped_models", "get_available_models");
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Loading models...", false);
+      return;
+    }
+    if (text == "/hotkeys") {
+      std::string lines = "Keyboard Shortcuts";
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        for (const auto& [action, definition] : keybindingDefinitions()) {
+          const std::vector<std::string> keys = state.keybindings.keys(action);
+          if (keys.empty()) continue;
+          std::string joined;
+          for (const auto& key : keys) {
+            if (!joined.empty()) joined += ", ";
+            joined += key;
+          }
+          lines += "\n" + joined + "  " + definition.description;
+        }
+        for (const auto& [name, keys] : state.shortcuts) {
+          if (keys.empty()) continue;
+          lines += "\n" + keys + "  " + name + " (extension)";
+        }
+        addNoticeLocked(lines, false);
+      }
+      return;
+    }
+    if (text == "/changelog") {
+      std::vector<std::pair<std::string, std::string>> entries;
+      const fs::path candidates[] = {exe.parent_path() / "CHANGELOG.md",
+                                     fs::current_path() / "CHANGELOG.md"};
+      for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (!fs::is_regular_file(candidate, ec)) continue;
+        std::ifstream stream(candidate);
+        if (!stream) continue;
+        std::string line;
+        std::string version;
+        std::string content;
+        bool inEntry = false;
+        const std::regex versionRe("##\\s+\\[?(\\d+)\\.(\\d+)\\.(\\d+)\\]?");
+        auto flush = [&]() {
+          if (inEntry && !content.empty()) entries.emplace_back(version, content);
+          content.clear();
+        };
+        while (std::getline(stream, line)) {
+          if (line.rfind("## ", 0) == 0) {
+            flush();
+            std::smatch match;
+            if (std::regex_search(line, match, versionRe)) {
+              version = match[1].str() + "." + match[2].str() + "." + match[3].str();
+              inEntry = true;
+              content = line;
+            } else {
+              inEntry = false;
+            }
+          } else if (inEntry) {
+            content += line + "\n";
+          }
+        }
+        flush();
+        if (!entries.empty()) break;
+      }
+      std::string lines;
+      if (entries.empty()) {
+        lines = "No changelog entries found.";
+      } else {
+        lines = "What's New";
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+          lines += "\n\n" + it->second;
+        }
+      }
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked(lines, false);
+      return;
+    }
+    if (text == "/import" || text.rfind("/import ", 0) == 0) {
+      std::string path = text.size() > 7 ? trim(text.substr(7)) : std::string();
+      if (path.size() >= 2 &&
+          ((path.front() == '"' && path.back() == '"') ||
+           (path.front() == '\'' && path.back() == '\''))) {
+        path = path.substr(1, path.size() - 2);
+      }
+      if (path.empty()) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Usage: /import <session.jsonl>", true);
+        return;
+      }
+      Selector selector;
+      selector.active = true;
+      selector.kind = "import_confirm";
+      selector.title = "Import Session";
+      selector.items.push_back({"Import " + path, "import", ""});
+      selector.items.push_back({"Cancel", "cancel", ""});
+      ensureSelectorVisible(selector);
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      state.pendingImportPath = path;
+      state.selector = std::move(selector);
+      state.notice.clear();
+      return;
+    }
     if (text == "/resume" || text == "/sessions") {
       openResumeSelector();
       return;
@@ -2870,13 +3106,137 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     return state.keybindings.matches(key, action);
   };
 
+  // Upstream `app.thinking.toggle`: flips `hideThinkingBlock` and persists it.
   auto toggleThinkingVisibility = [&]() {
-    std::lock_guard<std::recursive_mutex> lock(stateMutex);
-    state.showThinking = !state.showThinking;
+    bool hidden = false;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      state.hideThinkingBlock = !state.hideThinkingBlock;
+      hidden = state.hideThinkingBlock;
+      addNoticeLocked(std::string("Thinking blocks: ") + (hidden ? "hidden" : "visible"), false);
+    }
+    Json patch = Json::object();
+    patch.set("hideThinkingBlock", hidden);
+    Json request = Json::object();
+    request.set("id", "sync_ui_settings_thinking");
+    request.set("type", "update_settings");
+    request.set("patch", std::move(patch));
+    sendRaw(request);
   };
   auto toggleToolsExpanded = [&]() {
     std::lock_guard<std::recursive_mutex> lock(stateMutex);
     state.toolsExpanded = !state.toolsExpanded;
+  };
+  // Upstream `app.editor.external`: settings `externalEditor` > $VISUAL > $EDITOR,
+  // falling back to nano/notepad. The prompt is edited in a temp file.
+  auto openExternalEditor = [&]() {
+    std::string command;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      command = state.externalEditor;
+    }
+    if (command.empty()) {
+      const char* visual = std::getenv("VISUAL");
+      const char* editor = std::getenv("EDITOR");
+      if (visual && *visual) {
+        command = visual;
+      } else if (editor && *editor) {
+        command = editor;
+      }
+    }
+#ifdef _WIN32
+    if (command.empty()) command = "notepad";
+#else
+    if (command.empty()) command = "nano";
+#endif
+    std::vector<std::string> argv;
+    {
+      std::istringstream tokens(command);
+      std::string token;
+      while (tokens >> token) argv.push_back(token);
+    }
+    if (argv.empty()) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Failed to launch external editor: " + command, true);
+      return;
+    }
+    std::error_code ec;
+    const fs::path tempDir = fs::temp_directory_path(ec);
+    const fs::path file =
+        (ec ? fs::path(".") : tempDir) /
+        ("pi-editor-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".md");
+    {
+      std::ofstream stream(file, std::ios::binary | std::ios::trunc);
+      if (!stream) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Failed to write editor buffer: " + file.string(), true);
+        return;
+      }
+      stream << input;
+    }
+    bool launched = false;
+    int status = -1;
+    std::string failure;
+    screen.WithRestoredIO([&]() {
+      std::cout << "Launching external editor: " << command << "\n"
+                << "Pi will resume when the editor exits." << std::endl;
+      reproc::process process;
+      reproc::options options;
+      options.redirect.in.type = reproc::redirect::parent;
+      options.redirect.out.type = reproc::redirect::parent;
+      options.redirect.err.type = reproc::redirect::parent;
+      std::vector<std::string> args = argv;
+      args.push_back(file.string());
+      std::error_code startEc = process.start(reproc::arguments(args), options);
+      if (startEc) {
+        failure = startEc.message();
+        return;
+      }
+      launched = true;
+      auto [code, waitEc] = process.wait(reproc::infinite);
+      if (waitEc) {
+        failure = waitEc.message();
+        return;
+      }
+      status = code;
+    })();
+    std::string content = input;
+    if (launched && status == 0) {
+      std::ifstream stream(file, std::ios::binary);
+      std::ostringstream buffer;
+      if (stream) {
+        buffer << stream.rdbuf();
+        content = buffer.str();
+        if (content.size() >= 3 && static_cast<unsigned char>(content[0]) == 0xEF &&
+            static_cast<unsigned char>(content[1]) == 0xBB &&
+            static_cast<unsigned char>(content[2]) == 0xBF) {
+          content = content.substr(3);
+        }
+        if (!content.empty() && content.back() == '\n') content.pop_back();
+      }
+    }
+    std::error_code removeEc;
+    fs::remove(file, removeEc);
+    if (!launched) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Failed to launch external editor: " + command +
+                          (failure.empty() ? "" : " (" + failure + ")"),
+                      true);
+    } else if (status != 0) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("External editor exited with code " + std::to_string(status) +
+                          "; prompt unchanged",
+                      true);
+    } else if (content == input) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Prompt unchanged.", false);
+    } else {
+      setInput(content);
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Prompt updated from external editor.", false);
+    }
+    wake();
   };
   auto sendSyntheticRequest = [&](const std::string& id, const std::string& type) {
     Json request = Json::object();
@@ -3143,15 +3503,42 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     if (selectorCopy.active) {
       if (matchesKey(event, "tui.select.cancel")) {
         bool reopenTree = false;
+        bool saveScoped = false;
+        std::vector<std::string> scopedValues;
+        std::set<std::string> scopedChecked;
         {
           std::lock_guard<std::recursive_mutex> lock(stateMutex);
           if (state.selector.kind == "branch_summary_choice") {
             reopenTree = true;
             state.treeReturnSelection = state.pendingTreeEntryId;
           }
+          if (state.selector.kind == "scoped_models") {
+            saveScoped = true;
+            scopedChecked = state.scopedModelsChecked;
+            for (const auto& entry : state.selector.items) scopedValues.push_back(entry.value);
+          }
           state.selector = Selector{};
         }
         if (reopenTree) sendSimpleRequest("sel_tree", "get_tree");
+        if (saveScoped) {
+          Json array = Json::array();
+          const bool allSelected =
+              !scopedValues.empty() && scopedChecked.size() == scopedValues.size();
+          if (!allSelected) {
+            for (const auto& value : scopedValues) {
+              if (scopedChecked.count(value) > 0) array.push(value);
+            }
+          }
+          Json patch = Json::object();
+          patch.set("enabledModels", std::move(array));
+          Json request = Json::object();
+          request.set("id", "sync_ui_settings_scoped");
+          request.set("type", "update_settings");
+          request.set("patch", std::move(patch));
+          sendRaw(request);
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          addNoticeLocked("Scoped models updated.", false);
+        }
         return true;
       }
       if (matchesKey(event, "tui.select.up")) {
@@ -3443,6 +3830,10 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     }
     if (matchesKey(event, "app.thinking.toggle")) {
       toggleThinkingVisibility();
+      return true;
+    }
+    if (matchesKey(event, "app.editor.external")) {
+      openExternalEditor();
       return true;
     }
     if (matchesKey(event, "app.tools.expand")) {
@@ -3807,7 +4198,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         Elements body;
         body.push_back(text(item.streaming ? "Assistant (streaming...)" : "Assistant") | bold |
                        color(item.isError ? Color::Red : Color::Green));
-        if (state.showThinking && !item.thinking.empty()) {
+        if (!state.hideThinkingBlock && !item.thinking.empty()) {
           const std::string label = state.hiddenThinkingLabel.empty() ? "[thinking] "
                                                                       : state.hiddenThinkingLabel + " ";
           body.push_back(paragraph(label + truncateText(item.thinking, 300)) |
@@ -3872,9 +4263,15 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       transcriptElements.push_back(separatorEmpty());
     }
     Element transcript = vbox(std::move(transcriptElements));
+    // `quietStartup` follows upstream: `true` hides the start-up header and
+    // details, `"header"` keeps only the header; `--verbose` forces both.
+    const bool showStartupHeader = options.verbose || state.quietStartup != "all";
+    const bool showStartupDetails = options.verbose || state.quietStartup == "off";
     if (state.items.empty()) {
-      transcript = vbox({text("Welcome to pi-cpp. Type a message or /help; /reload reloads resources.") |
-                         dim});
+      transcript = vbox({showStartupHeader
+                             ? text("Welcome to pi-cpp. Type a message or /help; /reload reloads resources.") |
+                                   dim
+                             : text("")});
     }
     std::string status = state.streaming ? "streaming" : (state.compacting ? "compacting" : "idle");
     if (state.streaming && !state.workingMessage.empty()) status = state.workingMessage;
@@ -3894,10 +4291,12 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
                                 : state.provider + "/" + state.model;
     std::string sessionLabel = state.sessionName.empty() ? state.sessionId : state.sessionName;
     auto header = hbox({
-        text(" pi-cpp ") | bold | bgcolor(Color::Blue),
-        text(" " + modelLine + " "),
-        text(" thinking:" + state.thinking + " ") | dim,
-        text(sessionLabel.empty() ? "" : " session:" + sessionLabel) | dim,
+        showStartupHeader ? text(" pi-cpp ") | bold | bgcolor(Color::Blue) : text(""),
+        showStartupDetails ? text(" " + modelLine + " ") : text(""),
+        showStartupDetails ? text(" thinking:" + state.thinking + " ") | dim : text(""),
+        showStartupDetails && !sessionLabel.empty()
+            ? text(" session:" + sessionLabel) | dim
+            : text(""),
         filler(),
         text(status + " ") | color(state.streaming ? Color::Yellow : Color::Green),
     });
@@ -4226,6 +4625,16 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     request.set("id", "init_trust_status");
     request.set("type", "get_trust_status");
     sendRaw(request);
+  }
+  // Pull UI settings before the first frame so `quietStartup` never flashes the
+  // header it is supposed to hide.
+  {
+    Json response = requestSync("get_ui_settings", Json::object(), 500);
+    const Json* data = response.isObject() ? response.find("data") : nullptr;
+    if (data && data->isObject()) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      applyUiSettingsLocked(*data);
+    }
   }
   if (options.resume) openResumeSelector();
 

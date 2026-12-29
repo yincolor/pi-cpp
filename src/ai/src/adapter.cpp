@@ -13,6 +13,7 @@
 #include "pi/ai/mistral.hpp"
 #include "pi/ai/openai_completions.hpp"
 #include "pi/ai/openai_responses.hpp"
+#include "pi/ai/pi_messages.hpp"
 
 namespace pi::ai {
 
@@ -195,6 +196,9 @@ std::unique_ptr<ProtocolAdapter> createProtocolAdapter(const std::string& apiTyp
   }
   if (apiType == "mistral-conversations") {
     return std::make_unique<MistralConversationsAdapter>();
+  }
+  if (apiType == "pi-messages") {
+    return std::make_unique<PiMessagesAdapter>();
   }
   return nullptr;
 }

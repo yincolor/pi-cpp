@@ -109,4 +109,52 @@ const std::map<std::string, std::string>& defaultModelPerProvider() {
   return catalog().defaults;
 }
 
+const pi::ai::Json& builtinCatalogSnapshot() {
+  static const pi::ai::Json snapshot = [] {
+    const CatalogData& data = catalog();
+    pi::ai::Json root = pi::ai::Json::object();
+    root.set("generatedAtMs", data.generatedAtMs);
+    pi::ai::Json providers = pi::ai::Json::object();
+    for (const auto& provider : data.providers) {
+      pi::ai::Json entry = pi::ai::Json::object();
+      entry.set("name", provider.name);
+      entry.set("baseUrl", provider.baseUrl);
+      const auto defaultIt = data.defaults.find(provider.id);
+      if (defaultIt != data.defaults.end()) entry.set("defaultModel", defaultIt->second);
+      pi::ai::Json models = pi::ai::Json::array();
+      for (const auto& model : provider.models) {
+        if (model.raw.isObject()) {
+          models.push(model.raw);
+          continue;
+        }
+        pi::ai::Json item = pi::ai::Json::object();
+        item.set("id", model.id);
+        item.set("name", model.name.empty() ? model.id : model.name);
+        item.set("api", model.api);
+        item.set("provider", model.provider.empty() ? provider.id : model.provider);
+        item.set("baseUrl", model.baseUrl.empty() ? provider.baseUrl : model.baseUrl);
+        item.set("reasoning", model.reasoning);
+        item.set("contextWindow", model.contextWindow);
+        item.set("maxTokens", model.maxTokens);
+        item.set("type", model.type);
+        pi::ai::Json input = pi::ai::Json::array();
+        for (const auto& part : model.input) input.push(pi::ai::Json(part));
+        item.set("input", std::move(input));
+        pi::ai::Json cost = pi::ai::Json::object();
+        cost.set("input", model.cost.input);
+        cost.set("output", model.cost.output);
+        cost.set("cacheRead", model.cost.cacheRead);
+        cost.set("cacheWrite", model.cost.cacheWrite);
+        item.set("cost", std::move(cost));
+        models.push(std::move(item));
+      }
+      entry.set("models", std::move(models));
+      providers.set(provider.id, std::move(entry));
+    }
+    root.set("providers", std::move(providers));
+    return root;
+  }();
+  return snapshot;
+}
+
 }  // namespace pi::runtime::detail

@@ -41,6 +41,8 @@
   `--no-extensions`/`--no-skills`/`--no-prompt-templates`；project packages 仅在项目受信任时加载。
 - CLI：`pi-cpp packages install <source> [-l|--local] [-a|--approve] [-na|--no-approve] [--json]`、
   `remove|uninstall`、`update [source]`、`list`（支持 `--scope`/`--local`/`--json`）；
+  顶层 `pi-cpp install|remove|uninstall|list` 与 `pi-cpp update <source>` 为上游同名别名，等价于
+  对应的 `packages` 子命令（`pi-cpp update` 自身仍是 `self|models|packages|all` 动作）；
   `-l` 写入 `<cwd>/.pi/settings.json`，项目作用域变更要求 `--approve` 或已保存 trust。旧
   `pi-package.json` 的 `add/info/enable/disable/validate` 子命令保留兼容，`remove/update/list`
   在存在旧 native 记录且不匹配新配置时回退旧语义。

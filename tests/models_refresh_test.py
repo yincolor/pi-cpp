@@ -210,6 +210,15 @@ def main() -> int:
         check(store2["openai"]["checkedAt"] >= openai_entry["checkedAt"],
               "checkedAt advanced on 304")
         check(store2["openai"]["etag"] == '"openai-v1"', "etag preserved on 304")
+
+        # `--offline` maps to PI_OFFLINE=1: no catalog request leaves the process.
+        before_offline = len(server.requests)  # type: ignore[attr-defined]
+        offline = run("update", "models", "--json", "--offline")
+        check(offline.returncode == 0, f"offline update models rc={offline.returncode} {offline.stderr!r}")
+        offline_data = json.loads(offline.stdout) if offline.stdout.strip().startswith("{") else {}
+        check(offline_data.get("refreshed") == 0, f"offline update models json {offline_data!r}")
+        check(len(server.requests) == before_offline,  # type: ignore[attr-defined]
+              f"offline update models sent requests {server.requests[before_offline:]!r}")  # type: ignore[attr-defined]
     finally:
         server.shutdown()
         server.server_close()

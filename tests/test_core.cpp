@@ -294,6 +294,7 @@ int main() {
   ok = ok && pi::ai::createProtocolAdapter("google-interactions") != nullptr;
   ok = ok && pi::ai::createProtocolAdapter("azure-openai-responses") != nullptr;
   ok = ok && pi::ai::createProtocolAdapter("mistral-conversations") != nullptr;
+  ok = ok && pi::ai::createProtocolAdapter("pi-messages") != nullptr;
   ok = ok && pi::ai::createProtocolAdapter("bedrock-converse-stream") != nullptr;
   {
     pi::ai::ProviderConfig provider;

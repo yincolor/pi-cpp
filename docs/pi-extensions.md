@@ -20,8 +20,12 @@ pi-cpp 使用内嵌 QuickJS（`cmake/quickjs.cmake` 通过 FetchContent 获取�
    - 项目未 trusted（`--approve`/settings/trust 解析后）时整目录跳过，stderr 输出
      `pi-cpp: extension: project .pi/extensions ignored because project is not trusted`
 2. 用户：`<agentDir>/extensions/`（规则同上，始终受信任）
-3. 显式路径：`--extension` / settings `extensions` 指定的文件或目录（受信任）
-4. 排除：`excludedPaths` 前缀/精确匹配、`excludePatterns` glob（对文件名/路径）
+3. 设置路径：settings `extensions` 指定的文件或目录（受信任，受排除项控制）
+4. 显式路径：`-e/--extension <path|builtin:name>`（可重复；相对路径按 cwd 解析；scope 为
+   `temporary`，不受排除项控制，`--no-extensions` 下仍加载）。`builtin:<name>` 只接受
+   `mcp` / `llama.cpp` / `codemode` / `tool-search`，未知名字输出
+   `pi-cpp: extensions: Unknown built-in extension: builtin:<name>`。
+5. 排除：`excludedPaths` 前缀/精确匹配、`excludePatterns` glob（对文件名/路径；显式 `-e` 路径豁免）
 
 `package.json` 中 `pi.native` 仅解析并输出「不支持」诊断（用户已确定不做 pi-rust native 协议）。
 `<cwd>/.pi-cpp/extensions` 旧目录不再扫描；检测到该目录时 stderr 输出一次性移除提示。
@@ -336,7 +340,19 @@ Agent/RPC），拦截型钩子通过同步桥接往返。已接入：
   并在 direct/local 扩展 API 与 SessionManager 接入 `appendUsage`。
 - `@earendil-works/pi-ai`（及别名）：`Type`、`StringEnum`、`uuidv7`/`uuidv4`/`randomUUID`、
   内容判断辅助，宿主桥接的 `stream`/`streamSimple`/`complete`/`completeSimple`；`/compat` 提供
-  `completeSimple`/`normalizeContext`/system prompt 辅助，`/providers/all` 最小实现，`/oauth` 空模块。
+  `completeSimple`/`normalizeContext`/system prompt 辅助，`/oauth` 空模块。
+  `/providers/all` 从宿主内置目录（`builtin_catalog_data.inc`，44 provider / 1964 模型）提供
+  `getBuiltinModel(s)`/`getBuiltinImageModel(s)`/`getBuiltinClassifierModel(s)`/`getAllBuiltinModels`/
+  `getBuiltinProviders`/`getBuiltinModelDataGeneratedAt` 以及 `builtinModels(options)`（函数，返回
+  已注册 43 个 provider 的 registry）与 `builtinProviders()`；每个 `providers/<id>` 工厂模块与
+  `providers/<id>.models` 目录模块按需生成（后者导出 `<ID>_MODELS`/`<ID>_IMAGE_MODELS`/
+  `<ID>_CLASSIFIER_MODELS`，按 id 键控，`<ID>` 为 provider id 大写并把 `-` 换成 `_`）；
+  `createModels()` 的 `stream`/`streamSimple`/`complete`/`completeSimple` 转发宿主模型运行时。
+  `api/llama-cpp-classify.lazy`/`api/typesafe-system-one.lazy` 的 `classify()` 经宿主
+  `models.classify` 调用 C++ 分类器，`bedrock-provider` 别名模块返回内置 `amazon-bedrock` 工厂。
+  `*-ai-gateway`/`cloudflare-workers-ai` 保持上游 `AIGateway`/`WorkersAI` 命名。
+  `scripts/audit_pi_ext_exports.py` 除缺失导出外还会列出「只抛错/声明不支持」的 stub 导出
+  （`--stubs` 显示干净结果，`--fail-on-stubs` 让其变为失败）。
 - `@earendil-works/pi-agent-core`：实现 `Agent` 状态机（system prompt/工具声明、消息队列、
   subscribe 事件、prompt/continue/abort/waitForIdle/reset、steering/followUp、convertToLlm/
   transformContext、prepareRequest/prepareNextTurn/finishTurn、before/afterToolCall、工具校验与
@@ -461,7 +477,7 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   compaction 工具写回 session，`bindExtensions` 应用 `extensionFactories`；技能加载/compaction/
   trust 持久化/`tool_search` 扩展可用；`codemode` 扩展工具可执行并注入工具/模型/搜索 API；
   `DefaultPackageManager.resolve` 支持解析与 `onMissing`；`createMcpExtension` 提供资源 3 工具与
-  `/mcp` 状态/重连/启停/exposure/配置回写管理；`AgentSession` reload/extension bindings 已补齐（`session_shutdown`/`session_start`、settings/resource reload 与事件处理重挂载）；宿主内建工具 cwd 已支持按会话/上下文传递；`pi-durable` `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 适配与 `pi-schema`/`pi-telemetry`/`pi-mcp` 扩展导出、`CombinedAutocompleteProvider` 已补齐；SDK 子路径模块与 `@mariozechner` 别名及 `isModelType`/pi-ai utils/durable 全子路径/pi-codemode/pi-mcp 值导出已补齐；阶段1 又补 pi-codemode 全导出、`MemoryStorage`/`UsageDoc`/`addUsage`/`recordUsage`/`createSession`、pi-ai `EventStream`/`InMemory*Store`/`ModelsError`/`providers/*`/`compat`/utils、pi-images wasm 与 `InteractiveMode`/`physicalDependency`；type-only 导出仍由 ts-strip 剥离；pi-agent provider
+  `/mcp` 状态/重连/启停/exposure/配置回写管理；`AgentSession` reload/extension bindings 已补齐（`session_shutdown`/`session_start`、settings/resource reload 与事件处理重挂载）；宿主内建工具 cwd 已支持按会话/上下文传递；`pi-durable` `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 适配与 `pi-schema`/`pi-telemetry`/`pi-mcp` 扩展导出、`CombinedAutocompleteProvider` 已补齐；图像缩放不再是恒等/抛错：`@earendil-works/pi-images` 与 `pi-durable/images*`（含 `images/fit`、`*PhotonImages`、`*PiImages` 处理器与 `openImageJob`）经宿主 `images.fit` 调用 `src/ai/src/image.cpp`（解码、EXIF 方向、按框缩放、PNG/JPEG 编码），无编码器构建时返回明确的 omitted/undefined；SDK 子路径模块与 `@mariozechner` 别名及 `isModelType`/pi-ai utils/durable 全子路径/pi-codemode/pi-mcp 值导出已补齐；阶段1 又补 pi-codemode 全导出、`MemoryStorage`/`UsageDoc`/`addUsage`/`recordUsage`/`createSession`、pi-ai `EventStream`/`InMemory*Store`/`ModelsError`/`providers/*`/`compat`/utils、pi-images wasm 与 `InteractiveMode`/`physicalDependency`；type-only 导出仍由 ts-strip 剥离；pi-agent provider
   选项已转发到 streamFn 且 `onProviderStreamEvent` 在宿主流事件读取时回调，`onPayload` 改写真实
   HTTP 请求体与 `onResponse` 真实 HTTP 状态/头经 `sdk.streamContinue` 双向等待桥接透传到 C++ 适配器，
   `samplingParams`/`cacheRetention`/`metadata`/`timeoutMs` 已被宿主消费；`openai-codex-responses` 的

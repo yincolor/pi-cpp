@@ -2,6 +2,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,10 @@
 
 namespace pi::runtime::detail {
 
+// `quietStartup` (upstream: `boolean | "header"`): `Off` = start-up header and
+// details are printed, `Header` = only the header, `All` = no start-up output.
+enum class QuietStartup { Off, Header, All };
+
 struct CliOptions {
   std::string mode = "text";
   std::string provider;
@@ -23,6 +28,10 @@ struct CliOptions {
   bool noSession = false;
   bool noExtensions = false;
   bool noMcp = false;
+  // `--offline`: same as PI_OFFLINE=1 (startup network operations disabled).
+  bool offline = false;
+  // `--verbose`: print startup details (overrides quietStartup upstream).
+  bool verbose = false;
   std::string extensionRuntime;
   std::optional<bool> projectTrustOverride;
   bool print = false;
@@ -53,6 +62,8 @@ struct CliOptions {
   std::vector<std::string> modelPatterns;
   std::vector<std::string> promptTemplatePaths;
   std::vector<std::string> skillPaths;
+  // `-e/--extension` values: extension files/directories or `builtin:<name>`.
+  std::vector<std::string> extensionPaths;
   bool help = false;
   bool version = false;
   std::vector<std::string> positional;
@@ -99,6 +110,16 @@ struct RuntimeConfig {
   std::string transport = "auto";
   int64_t websocketConnectTimeoutMs = 15000;
   std::vector<std::string> extensionPaths;
+  // Explicit `-e/--extension` paths: temporary scope, loaded even under
+  // --no-extensions, and exempt from `extensions` exclude patterns.
+  std::vector<std::string> cliExtensionPaths;
+  // Built-in extensions named explicitly with `-e builtin:<name>`; they stay
+  // enabled even when `--no-extensions` is passed.
+  std::set<std::string> explicitBuiltinExtensions;
+  // Diagnostics for CLI extension resources (unknown builtin, missing path).
+  std::vector<std::string> extensionDiagnostics;
+  // Diagnostics for settings values that are invalid and fall back to defaults.
+  std::vector<std::string> settingsDiagnostics;
   std::vector<std::string> skillExcludePaths;
   std::vector<std::string> skillExcludePatterns;
   std::vector<std::string> promptExcludePaths;
@@ -134,6 +155,15 @@ struct RuntimeConfig {
   bool noSession = false;
   bool noExtensions = false;
   bool noMcp = false;
+  bool verbose = false;
+  // `quietStartup`: how much start-up output the TUI shows (see QuietStartup).
+  QuietStartup quietStartup = QuietStartup::Off;
+  // `hideThinkingBlock`: never render thinking blocks (upstream default false).
+  bool hideThinkingBlock = false;
+  // `enableSkillCommands`: list skills as `/skill:<name>` commands (default true).
+  bool enableSkillCommands = true;
+  // `externalEditor`: command for Ctrl+G; empty falls back to $VISUAL/$EDITOR.
+  std::string externalEditor;
   std::string extensionRuntime = "auto";
   bool noSkills = false;
   bool noPromptTemplates = false;
@@ -173,6 +203,10 @@ std::vector<const pi::ai::Model*> availableModels(const RuntimeConfig& config);
 std::vector<const pi::ai::Model*> availableAllModels(const RuntimeConfig& config);
 bool isBuiltinToolName(const std::string& name);
 bool builtinExtensionEnabled(const RuntimeConfig& config, const std::string& name);
+// Whether a built-in extension actually runs: enabled by settings and not
+// disabled by --no-extensions, or named explicitly with `-e builtin:<name>`.
+// `--no-mcp` still disables the mcp built-in.
+bool builtinExtensionActive(const RuntimeConfig& config, const std::string& name);
 bool toolPatternMatches(const std::string& pattern, const std::string& name);
 std::vector<std::string> filterToolNames(const RuntimeConfig& config,
                                          const std::vector<std::string>& availableNames);

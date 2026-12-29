@@ -2,12 +2,17 @@
 """Audit imports from pi SDK virtual modules against pi-cpp's export table.
 
 Usage:
-  python3 scripts/audit_pi_ext_exports.py [--json] PATH [PATH ...]
+  python3 scripts/audit_pi_ext_exports.py [--json] [--stubs] [--fail-on-stubs] PATH [PATH ...]
 
 PATH may be a JS/TS file, an extension directory, or an installed package.
 The export tables are parsed from src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp
 so the audit stays in sync with the embedded shims used by both the QuickJS
 and Node extension runtimes.
+
+Besides missing export names, the audit reports stub exports: modules whose
+exported symbol only throws (e.g. "... is not supported in pi-cpp") or mentions
+an unsupported capability. Stubs are informational by default; pass
+--fail-on-stubs to make them fail the run.
 """
 from __future__ import annotations
 
@@ -20,8 +25,44 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VIRTUAL_SOURCE = ROOT / "src" / "runtime" / "src" / "pi_ext" / "pi_ext_virtual_modules.cpp"
+CATALOG_DATA = ROOT / "src" / "runtime" / "src" / "builtin_catalog_data.inc"
 SDK_PREFIXES = ("@earendil-works/pi-", "@mariozechner/pi-")
 SCAN_EXTS = {".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"}
+# Provider factory modules with dedicated shims (they export extra values).
+DEDICATED_PROVIDER_MODULES = {"anthropic", "openai", "openrouter"}
+
+
+def provider_export_name(provider_id: str) -> str:
+    """Mirror providerFactoryExportName() in pi_ext_virtual_modules.cpp."""
+    special = {
+        "cloudflare-ai-gateway": "cloudflareAIGatewayProvider",
+        "cloudflare-workers-ai": "cloudflareWorkersAIProvider",
+        "vercel-ai-gateway": "vercelAIGatewayProvider",
+    }
+    if provider_id in special:
+        return special[provider_id]
+    head, *rest = provider_id.split("-")
+    return head + "".join(part[:1].upper() + part[1:] for part in rest) + "Provider"
+
+
+def generated_provider_modules() -> dict[str, str]:
+    """`providers/<id>` modules are generated from the model catalog at runtime."""
+    if not CATALOG_DATA.exists():
+        return {}
+    match = re.search(r'R"PI_CATALOG\((.*)\)PI_CATALOG"', CATALOG_DATA.read_text(encoding="utf-8"), re.S)
+    if not match:
+        return {}
+    catalog = json.loads(match.group(1))
+    modules: dict[str, str] = {}
+    for provider_id in (catalog.get("providers") or {}):
+        if provider_id in DEDICATED_PROVIDER_MODULES:
+            continue
+        export_name = provider_export_name(provider_id)
+        modules[f"@earendil-works/pi-ai/providers/{provider_id}"] = (
+            f"export function {export_name}() {{ return undefined; }}\n"
+            f"export default {{ {export_name} }};\n"
+        )
+    return modules
 
 
 def parse_cpp_string_literals(text: str, start: int) -> tuple[str, int]:
@@ -104,6 +145,12 @@ def load_virtual_modules(cpp_path: Path = VIRTUAL_SOURCE):
             sources[mod] = ""
     for m in re.finditer(r'modules\.addAlias\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)', text):
         aliases[m.group(1)] = m.group(2)
+    for module_name, source in generated_provider_modules().items():
+        sources.setdefault(module_name, source)
+        aliases.setdefault(
+            module_name.replace("@earendil-works/pi-ai/", "@mariozechner/pi-ai/"),
+            module_name,
+        )
     return sources, aliases
 
 
@@ -289,8 +336,6 @@ def scan_file(path: Path, sources: dict[str, str], aliases: dict[str, str],
 def is_declaration_file(path: Path) -> bool:
     name = path.name.lower()
     return name.endswith(".d.ts") or name.endswith(".d.mts") or name.endswith(".d.cts")
-
-
 def gather_files(paths):
     files: list[Path] = []
     for raw in paths:
@@ -318,11 +363,100 @@ def gather_files(paths):
     return out
 
 
+EXPORT_FUNC_BODY_RE = re.compile(
+    r"^[ \t]*export[ \t]+(?:async[ \t]+)?function[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(", re.MULTILINE
+)
+UNSUPPORTED_MARKER_RE = re.compile(
+    r"not supported|not available in pi-cpp|ERR_PI_UNSUPPORTED|not_supported|not implemented",
+    re.IGNORECASE,
+)
+
+
+def _function_body(source: str, open_paren: int) -> str:
+    """Return the `{...}` body text that follows a function parameter list."""
+    depth = 0
+    start = -1
+    i = open_paren
+    while i < len(source):
+        ch = source[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                start = i
+                break
+        i += 1
+    if start < 0:
+        return ""
+    brace = source.find("{", start)
+    if brace < 0:
+        return ""
+    depth = 0
+    i = brace
+    while i < len(source):
+        ch = source[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace + 1:i]
+        i += 1
+    return source[brace + 1:]
+
+
+def _strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def stub_report(sources: dict[str, str], aliases: dict[str, str]) -> list[dict]:
+    """Find modules whose exports exist but only throw / are marked unsupported.
+
+    The name-level audit cannot see these: the export is present, but calling it
+    fails (e.g. `throw new Error("... is not supported in pi-cpp")`).
+    """
+    stubs: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for module, source in sources.items():
+        for m in EXPORT_FUNC_BODY_RE.finditer(source):
+            name = m.group(1)
+            body = _strip_comments(_function_body(source, m.end() - 1)).strip()
+            if not body:
+                continue
+            # Unambiguous stub: the body does nothing but throw.
+            only_throws = re.sub(r"throw[^;]*;?", "", body).strip() == ""
+            if only_throws:
+                key = (module, name, "stub")
+                if key not in seen:
+                    seen.add(key)
+                    stubs.append({
+                        "module": module, "export": name, "kind": "stub",
+                        "reason": " ".join(body.split())[:160],
+                    })
+                continue
+            # Partial stub: the export advertises an unsupported capability.
+            marker = UNSUPPORTED_MARKER_RE.search(body)
+            if marker:
+                key = (module, name, "partial")
+                if key not in seen:
+                    seen.add(key)
+                    stubs.append({
+                        "module": module, "export": name, "kind": "partial",
+                        "reason": "mentions " + repr(marker.group(0)),
+                    })
+    return sorted(stubs, key=lambda s: (s["module"], s["export"], s["kind"]))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", help="files or directories to scan")
     parser.add_argument("--json", action="store_true", help="emit JSON")
     parser.add_argument("--virtual-source", default=str(VIRTUAL_SOURCE))
+    parser.add_argument("--fail-on-stubs", action="store_true",
+                        help="exit non-zero when an exported symbol only throws / is unsupported")
+    parser.add_argument("--stubs", action="store_true", help="list stub exports even when clean")
     args = parser.parse_args()
     paths = args.paths or [str(ROOT / "examples")]
     sources, aliases = load_virtual_modules(Path(args.virtual_source))
@@ -347,11 +481,14 @@ def main() -> int:
         g["count"] += 1
         if len(g["examples"]) < 3:
             g["examples"].append(f"{item['file']}:{item['line']}")
+    stubs = stub_report(sources, aliases)
     report = {
         "files_scanned": len(files),
         "modules": len(sources),
         "findings": sorted(grouped.values(), key=lambda g: (g["module"], g["missing"][0])),
         "ok": not grouped,
+        "stubs": stubs,
+        "stubs_ok": not stubs,
     }
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -364,7 +501,19 @@ def main() -> int:
                 print(f"MISSING {g['module']}: {', '.join(g['missing'])} ({g['kind']}, {g['count']}x)")
                 for ex in g["examples"]:
                     print(f"  {ex}")
-    return 0 if not grouped else 1
+        if stubs:
+            hard = sum(1 for s in stubs if s["kind"] == "stub")
+            print(f"STUBS: {len(stubs)} exported symbol(s) throw or are unsupported "
+                  f"({hard} hard stub(s))")
+            for s in stubs:
+                print(f"  {s['kind'].upper()} {s['module']}: {s['export']} — {s['reason']}")
+        elif args.stubs:
+            print("OK: no throw-only / unsupported exports")
+    if grouped:
+        return 1
+    if args.fail_on_stubs and stubs:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

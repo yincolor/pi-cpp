@@ -50,7 +50,8 @@ class PiExtHost {
             const std::vector<std::string>& excludedPaths = {},
             const std::vector<std::string>& excludePatterns = {},
             bool projectTrusted = true,
-            const std::string& extensionRuntime = "auto");
+            const std::string& extensionRuntime = "auto",
+            const std::vector<std::string>& cliPaths = {});
   ~PiExtHost();
 
   PiExtHost(const PiExtHost&) = delete;
@@ -157,6 +158,9 @@ class PiExtHost {
   std::string cwd_;
   std::string agentDir_;
   bool enabled_ = true;
+  // Explicit `-e/--extension` paths (temporary scope): loaded even when
+  // discovery is disabled and exempt from exclude patterns.
+  std::vector<std::string> cliPaths_;
   std::shared_ptr<Core> core_;
   std::unique_ptr<js::JsLoop> loop_;
   std::unique_ptr<NodeBackend> nodeBackend_;

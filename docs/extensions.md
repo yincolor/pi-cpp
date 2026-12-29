@@ -13,8 +13,10 @@ pi-cpp 使用内嵌 QuickJS 直接加载 pi-agent 风格的 TypeScript/JavaScrip
 
 1. 项目：`<cwd>/.pi/extensions/`（仅项目受信任时加载；`--approve` 可覆盖）
 2. 用户：`<agentDir>/extensions/`
-3. 额外路径：`--extension` / settings `extensions`（受 `excludedPaths`/`excludePatterns` 控制）
-4. packages：settings `packages` 解析的原版 pi-agent 扩展 package（`package.json` `pi.extensions` 路径）
+3. 额外路径：settings `extensions`（受 `excludedPaths`/`excludePatterns` 控制）
+4. 显式路径：`-e/--extension <path|builtin:name>`（可重复；相对路径按 cwd 解析；临时 scope，
+   不受 `extensions` 排除项影响，且在 `--no-extensions` 下仍加载）
+5. packages：settings `packages` 解析的原版 pi-agent 扩展 package（`package.json` `pi.extensions` 路径）
 
 每个条目可以是 `*.ts`/`*.js`/`*.mts`/`*.cts`/`*.mjs`/`*.cjs` 文件，或目录：
 - 目录含 `package.json` 且 `pi.extensions` 为数组时，加载其中声明的相对路径；
@@ -29,6 +31,15 @@ settings `extensionRuntime`，优先级 CLI > env > settings）。默认自包�
 扩展声明 `pi.runtime == "node"` 或包含 `.node` addon 时直接用系统 Node，否则 QuickJS 加载失败
 （如不支持的 Node 模块/导出）时自动用系统 Node 重新加载；Node 不可用则保留 QuickJS 诊断。
 `quickjs`/`node` 为严格模式，不互相回退。详见 [`pi-extensions.md`](pi-extensions.md)。
+
+## 启动网络与诊断
+
+- `--offline`：等同 `PI_OFFLINE=1`（并设 `PI_SKIP_VERSION_CHECK=1`），在任何子命令/网络操作之前生效：
+  内置目录刷新（`update models`）、packages 安装/更新等启动期网络动作全部跳过。
+- `--verbose`：打印一行启动详情（provider/model/thinking/cwd/agent-dir/session/扩展数）到 stderr；
+  TUI 会把它转发给 RPC 子进程。settings 的 `quietStartup`（`false` / `"header"` / `true`）控制
+  TUI 启动输出，`--verbose` 覆盖该设置（始终显示头部与明细），语义与上游一致；
+  详见 [`tui.md`](tui.md)。
 
 ## CLI
 

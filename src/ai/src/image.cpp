@@ -1067,6 +1067,98 @@ ProcessedImage processImage(const std::string& bytes, const std::string& mimeTyp
   return result;
 }
 
+std::string detectImageMimeType(const std::string& bytes) {
+  if (bytes.size() >= 8 && static_cast<unsigned char>(bytes[0]) == 0x89 && bytes.compare(1, 3, "PNG") == 0) {
+    return "image/png";
+  }
+  if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xFF &&
+      static_cast<unsigned char>(bytes[1]) == 0xD8 && static_cast<unsigned char>(bytes[2]) == 0xFF) {
+    return "image/jpeg";
+  }
+  if (bytes.size() >= 6 && (bytes.compare(0, 6, "GIF87a") == 0 || bytes.compare(0, 6, "GIF89a") == 0)) {
+    return "image/gif";
+  }
+  if (bytes.size() >= 12 && bytes.compare(0, 4, "RIFF") == 0 && bytes.compare(8, 4, "WEBP") == 0) {
+    return "image/webp";
+  }
+  if (bytes.size() >= 2 && bytes.compare(0, 2, "BM") == 0) {
+    return "image/bmp";
+  }
+  return "";
+}
+
+ProcessedImage processImageAs(const std::string& bytes, const std::string& mimeType,
+                              const ImageResizeOptions& options, const std::string& format,
+                              int jpegQuality) {
+  ProcessedImage result;
+  const std::string mime = baseMime(mimeType);
+
+  RgbaImage image;
+  std::string decodeError;
+  bool decoded = false;
+  if (mime == "image/png") {
+    decoded = decodePng(bytes, &image, &decodeError);
+  } else if (mime == "image/jpeg" || mime == "image/jpg") {
+    decoded = decodeJpeg(bytes, &image, &decodeError);
+    if (decoded) applyOrientation(&image, readJpegOrientation(bytes));
+  } else if (mime == "image/webp") {
+    decoded = decodeWebp(bytes, &image, &decodeError);
+  } else if (mime == "image/gif") {
+    decoded = decodeGif(bytes, &image, &decodeError);
+  } else if (mime == "image/bmp") {
+    decoded = decodeBmp(bytes, &image, &decodeError);
+  }
+  if (!decoded || !image.valid()) {
+    result.ok = false;
+    result.message = "[Image omitted: could not decode the image.]";
+    return result;
+  }
+
+  const ImageSize original{image.width, image.height};
+  int targetWidth = original.width;
+  int targetHeight = original.height;
+  if (options.maxWidth > 0 && targetWidth > options.maxWidth) {
+    targetHeight = static_cast<int>(
+        std::lround(static_cast<double>(targetHeight) * options.maxWidth / targetWidth));
+    targetWidth = options.maxWidth;
+  }
+  if (options.maxHeight > 0 && targetHeight > options.maxHeight) {
+    targetWidth = static_cast<int>(
+        std::lround(static_cast<double>(targetWidth) * options.maxHeight / targetHeight));
+    targetHeight = options.maxHeight;
+  }
+  targetWidth = std::max(1, targetWidth);
+  targetHeight = std::max(1, targetHeight);
+
+  const RgbaImage fitted = (targetWidth == original.width && targetHeight == original.height)
+                               ? image
+                               : resizeRgba(image, targetWidth, targetHeight);
+  if (!fitted.valid()) {
+    result.ok = false;
+    result.message = "[Image omitted: could not be resized.]";
+    return result;
+  }
+
+  const bool wantJpeg = format == "jpg" || format == "jpeg" || format == "image/jpeg";
+  std::string encoded;
+  const int quality = jpegQuality > 0 ? jpegQuality : options.jpegQuality;
+  const bool encodedOk = wantJpeg ? encodeJpeg(fitted, quality, &encoded) : encodePng(fitted, &encoded);
+  if (!encodedOk || encoded.empty()) {
+    result.ok = false;
+    result.message = "[Image omitted: could not be encoded.]";
+    return result;
+  }
+  result.ok = true;
+  result.data = imageBase64Encode(encoded);
+  result.mimeType = wantJpeg ? "image/jpeg" : "image/png";
+  result.originalWidth = original.width;
+  result.originalHeight = original.height;
+  result.width = targetWidth;
+  result.height = targetHeight;
+  result.wasResized = targetWidth != original.width || targetHeight != original.height;
+  return result;
+}
+
 RasterImage resizeImageRgba(const RasterImage& image, int width, int height) {
   RasterImage out;
   if (!image.valid() || width <= 0 || height <= 0) return out;

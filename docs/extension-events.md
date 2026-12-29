@@ -15,7 +15,12 @@ QuickJS 扩展通过 `pi.on(event, handler)` 订阅事件；宿主机按事件�
   `tool_execution_start`/`tool_execution_update`/`tool_execution_end`
 - `message_end` 与 `turn_end` 为同步钩子（见下），不再走异步观察投递
 - `tool_execution_*` 等 payload 与 RPC 事件同构
-- `model_changed`、`thinking_level_changed`
+- `model_select`（`model`/`previousModel` 为完整模型对象，`source` 为 `set`/`cycle`/`restore`；
+  与上游同名同形状）与 `thinking_level_select`（`level`/`previousLevel`）；
+  `model_changed`/`thinking_level_changed` 保留为 RPC/兼容别名
+- `project_trust`（`cwd`；启动/reload 时在 `session_start` 前异步投递一次）。
+  注意：pi-cpp 在加载扩展前已解析项目信任，该事件的返回值不会回溯放行本轮资源，
+  仅作观察用途
 - `provider_stream_event`（`provider`/`api`/`model`/`data`；data 为归一化后的流事件 JSON）
 - `after_provider_response`（`status`；当前 status 为 200/0 近似值，headers 为空）
 - 任意自定义事件（`PiExtHost::emitEvent`）

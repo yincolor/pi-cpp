@@ -139,6 +139,7 @@
         "shape": {
           "command": "string",
           "data": {
+            "enabledModels": [],
             "models": [
               {
                 "api": "string",

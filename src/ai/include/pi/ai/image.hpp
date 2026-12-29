@@ -42,6 +42,16 @@ ProcessedImage processImage(const std::string& bytes, const std::string& mimeTyp
                             const ImageResizeOptions& options = {},
                             bool autoResize = true);
 
+// Fit an image inside maxWidth/maxHeight and encode it in `format` ("png" or
+// "jpeg", empty means the input's inline format) without the byte-size ladder.
+// Extension image jobs encode at sizes they pick themselves.
+ProcessedImage processImageAs(const std::string& bytes, const std::string& mimeType,
+                              const ImageResizeOptions& options, const std::string& format,
+                              int jpegQuality = 0);
+
+// Sniff a supported image mime type from its header bytes ("" when unknown).
+std::string detectImageMimeType(const std::string& bytes);
+
 std::string imageBase64Encode(const std::string& bytes);
 bool imageBase64Decode(const std::string& input, std::string* out);
 

@@ -20,8 +20,15 @@
 - **渲染**：
   - 顶栏：`pi-cpp`、`provider/model`、thinking 级别、session 名/ID、运行状态
     （idle/streaming/compacting/rpc-exited）。
+    - `quietStartup`（settings，`boolean | "header"`）控制启动输出：`false`（默认）显示
+      徽标 + 模型/thinking/session + 欢迎提示；`"header"` 保留徽标与欢迎提示、隐藏
+      模型/thinking/session 明细；`true` 只保留右侧运行状态。`--verbose` 覆盖该设置
+      （始终显示全部），与上游 `shouldShowStartupHeader`/`shouldShowStartupDetails` 一致。
+      非法值回退 `false` 并在 stderr 输出 `pi-cpp: settings: ...` 诊断（TUI 显示为通知）。
+      首帧前会同步拉取 `get_ui_settings`，避免 `quietStartup: true` 闪烁一次顶栏。
   - 对话区：按时间顺序显示 user / assistant / tool / error 条目，自动滚动到底部
-    （`vscroll_indicator | yframe | flex`）；assistant 文本流式更新、thinking 折叠提示、
+    （`vscroll_indicator | yframe | flex`）；assistant 文本流式更新、thinking 折叠提示
+    （settings `hideThinkingBlock: true` 时完全隐藏，见 `get_ui_settings`／`/settings`）、
     tool call 摘要与工具结果。工具结果解析 `content` 文本/图片块（修复 tool_execution_end
     对结构化 result 的展示）。
   - **图片/分类器展示**：
@@ -67,15 +74,24 @@
       （自定义输入通过本地模态提交）；摘要结果展示为 `Navigated with branch summary.`。
     - `/settings`：可编辑设置菜单（标题 `Effective Settings`）。可编辑项：Model（打开模型选择器）、
       Thinking level（打开思考级别选择器）、Auto-compact、Auto-retry、Steering mode、Follow-up mode、
-      Transport、Show images、Image width，以及 codemode、compaction、branchSummary、retry、
-      images、httpIdleTimeoutMs、websocketConnectTimeoutMs 等运行项；其余为只读信息行。修改经 RPC
-      `update_settings` 原子合并写入 `<agent-dir>/settings.json` 并即时应用到当前会话，响应后菜单
-      保持选中项并刷新值。
+      Transport、Show images、Hide thinking block、Skill commands（`enableSkillCommands`：控制
+      `/skill:<name>` 是否出现在命令列表/帮助/补全）、Image width，以及 codemode、compaction、
+      branchSummary、retry、images、httpIdleTimeoutMs、websocketConnectTimeoutMs 等运行项；
+      其余为只读信息行。修改经 RPC `update_settings` 原子合并写入 `<agent-dir>/settings.json` 并即时
+      应用到当前会话（切换 Skill commands 后自动重新拉取 `get_commands`），响应后菜单保持选中项并刷新值。
     - `/mcp`：通过 RPC `get_mcp_status` 展示已连接 MCP 服务器与工具。
     - `/copy`：调用 `get_last_assistant_text` 并通过 OSC 52 写入终端剪贴板。
     - `/fork`：列出用户消息，选择后调用 RPC `fork` 创建分支会话并刷新。
     - `/clone`：调用 RPC `clone` 复制当前分支并刷新。
     - `/export [html|md|jsonl] [path]`：经 RPC 内建命令导出并显示 `Exported <format>: <path>`。
+    - `/import <session.jsonl>`：确认后经 RPC `import_session`（与 `pi-cpp import` 共用
+      `importSessionFile`）导入，再 `switch_session` 载入并提示 `Session imported.`；
+      重复 id / 文件缺失显示 RPC 错误。
+    - `/scoped-models`：打开 `Enable Models for Cycling` 多选列表（`[x]`/`[ ]`，Enter 切换）；
+      Esc 保存为 settings `enabledModels`（全选等价于不限定，写入空数组），Ctrl+P 循环随之收窄。
+    - `/changelog`：读取可执行文件目录或 cwd 的 `CHANGELOG.md`，按 `## [x.y.z]` 解析并倒序显示
+      （`What's New`）；无文件/无版本条目显示 `No changelog entries found.`。
+    - `/hotkeys`：按 `keybindingDefinitions()` 展示生效键位（含用户覆盖）与扩展快捷键。
     - `/share [--gist] [--output <file>]`：经 RPC `share_session` 导出当前活动会话为自包含 HTML
       （默认 cwd `pi-cpp-share-<id>.html`，显示 `Session HTML exported: <path>`）；`--gist` 调
       `gh gist create --public=false` 上传私有 gist 并显示 `Share URL: <url>`，失败返回错误通知。
@@ -97,6 +113,13 @@
   - **Ctrl+R**：打开 prompt history 选择器（倒序列表，Enter 填回输入框，Esc 取消）；输入框非空时按
     当前内容作前缀过滤，标题显示 `Prompt History [<prefix>]`，无匹配时提示
     `No prompt history matches prefix.`。
+  - **Ctrl+G**（`app.editor.external`）：把当前输入写入临时文件并打开外部编辑器
+    （settings `externalEditor` > `$VISUAL` > `$EDITOR` > `nano`/`notepad`），退出后去 BOM/
+    单个尾换行写回输入框。启动失败、非零退出、内容未变更分别提示且不修改输入；
+    编辑器期间通过 `WithRestoredIO` 交还终端，返回后自动重绘。
+  - **Ctrl+T**（`app.thinking.toggle`）：切换 thinking 块显示并持久化 settings
+    `hideThinkingBlock`（上游 `toggleThinkingBlockVisibility` 语义），状态栏提示
+    `Thinking blocks: hidden|visible`；与 `/settings` 的 `Hide thinking block` 行一致。
   - Up/Down 导航 prompt history；Esc/Ctrl-C 在流式/压缩中发送 `abort`，空闲时清空输入或退出。
   - 图片内容在 `terminal.showImages`（默认 true）且可解码时显示半块字符缩略图，并在文本中保留
     `[image: <mime> WxH]` 占位；`terminal.imageWidthCells` 控制缩略图宽度。
@@ -131,7 +154,19 @@
 - `/login` provider 选择器、OpenAI Codex OAuth 选择 `device_code` 完成登录并写入凭据、
   `/login mock --api-key` 秘密输入登录；
 - Ctrl-C 退出码 0；
-- 第二个 untrusted TUI 进程验证子进程 stderr（trust 诊断）被捕获为 `stderr:` 通知。
+- 第二个 untrusted TUI 进程验证子进程 stderr（trust 诊断）被捕获为 `stderr:` 通知；
+- `/settings` 出现 `Hide thinking block`/`Skill commands` 行；`Ctrl+T` 提示
+  `Thinking blocks: hidden|visible` 并写入 `settings.json`；
+- `tests/rpc_test.py::test_quiet_startup` 校验 `quietStartup` 三态（`get_ui_settings` 返回
+  `false` / `"header"` / `true`）、非法值回退与诊断、`--verbose` 覆盖优先级；
+- `tests/rpc_test.py::test_hide_thinking_and_skill_commands` 校验默认值、`get_ui_settings`/
+  `get_commands` 联动、`update_settings` 即时生效、非法 patch 拒绝、settings.json 直接配置、
+  废弃 `skills.enableSkillCommands` 回退与非法值诊断；
+- `tests/rpc_test.py::test_tui_external_editor_and_commands` 校验 `Ctrl+G`（settings /
+  `$VISUAL` 优先级、写回输入框、非零退出、内容未变）与 `/changelog`、`/hotkeys`、`/import`
+  usage、`/scoped-models` 选择器；
+- `tests/rpc_test.py::test_import_session_rpc_and_scoped_models` 校验 `import_session`
+  （成功/重复/缺失/空路径）、`enabledModels` 过滤与 `externalEditor` 读写。
 
 ## 已知限制 / 后续
 
@@ -153,7 +188,7 @@
   敏感资源且没有已保存决定时自动弹选择器；已有决定时只显示提示。
 - `/settings` 编辑覆盖当前支持的主要运行时项（含 codemode、compaction、branchSummary、retry、http/images）
   并持久化到 `settings.json`（不含完整上游 settings 分类子菜单、warnings/notices 等全部 TUI 设置）；
-  `/scoped-models`、`/export` 等仍走 CLI/RPC；
+  `/scoped-models` 已本地实现（写 `enabledModels`），`/export` 仍经 RPC；
   `/login` 的 provider 选择器为普通本地列表，不含搜索过滤。
 - 未对 Windows/macOS 终端实机验收；FTXUI 7 行为差异可能存在。
 

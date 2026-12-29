@@ -25,12 +25,22 @@
 | `/share [--gist] [--output <file>\|-o <file>]` | 可选 gist 上传与输出路径 | 与 RPC `share_session` 共用 `shareSessionStore`：导出当前活动会话为自包含 HTML（默认 cwd `pi-cpp-share-<id>.html`）；`--gist` 通过 `gh gist create --public=false` 上传；返回 `path`、可选 `url`、`sessionId`；无会话/运行中/参数错误返回错误 |
 | `/bug [message] [--json] [--output <file>\|-o <file>]` | 可选提示文本与输出选项 | 与 `pi-cpp bug` 共用 `buildBugReport` 生成脱敏本地报告（不上传）；未给 `--output` 时写 cwd `pi-cpp-bug-report-<ms>.md\|.json`；返回 `path`、`format`、`bytes` |
 | `/trust` | 无 | 只读返回 `get_trust_status` 同构数据：`cwd`、`projectTrusted`、`hasTrustRequiringProjectResources`、`savedDecision` 与 `options`（label/trusted/savedPath/updates）；参数非空报 Usage |
+| `/scoped-models` | 无 | TUI 本地：`Enable Models for Cycling` 多选列表（`[x]`/`[ ]`，Enter 切换，Esc 保存到 settings `enabledModels`；全选等价于不限定，写空数组）。RPC 侧等价于 `update_settings {"enabledModels": [...]}` + `get_available_models` |
+| `/import <session.jsonl>` | JSONL 路径（可带引号） | TUI 本地：确认后调用 RPC `import_session`（与 `pi-cpp import` 共用 `importSessionFile`，保留 id/cwd/timestamp/entries），再 `switch_session` 载入；重复 id / 文件缺失返回 RPC 错误 |
+| `/changelog` | 无 | TUI 本地：读取可执行文件目录或 cwd 的 `CHANGELOG.md`，按 `## [x.y.z]` 解析并倒序显示；无文件/无版本条目显示 `No changelog entries found.` |
+| `/hotkeys` | 无 | TUI 本地：按 `keybindingDefinitions()` 展示生效键位（含用户覆盖）与扩展快捷键 |
 
 分发顺序：
 1. 内建斜杠命令
 2. 扩展命令（manifest `commands[]`）
 3. prompt templates / `/skill:<name>`
 4. 其余文本正常发给模型
+
+`/skill:<name> [args]` 会把 skill 正文展开为 `<skill name="..." location="...">…</skill>`
+块（frontmatter 已剥离，`args` 追加在后面）。settings `enableSkillCommands`（默认 `true`）
+只控制该命令是否出现在**命令发现面**（RPC `get_commands` → TUI `/help`、Tab 补全、命令列表）；
+与上游 `docs/skills.md` 一致，关闭后手动输入 `/skill:<name>` 仍然展开。旧版
+`skills: { enableSkillCommands }` 对象形式也会被读取（顶层键优先）。
 
 示例：
 

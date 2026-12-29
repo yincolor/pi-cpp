@@ -719,6 +719,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"message": "bad input"})
         elif path == "/mistral/v1/chat/completions":
             self._handle_mistral(data)
+        elif path == "/pi-messages/messages":
+            self._handle_pi_messages(data)
+        elif path == "/pi-messages-error/messages":
+            if self.headers.get("Authorization") != "Bearer test-pi-messages-key":
+                fail(f"pi-messages error: bad auth {self.headers.get('Authorization')!r}")
+            self._send_sse([
+                'data: {"type":"start"}\n\n',
+                'data: {"type":"text_start","contentIndex":0}\n\n',
+                'data: {"type":"text_delta","contentIndex":0,"delta":"partial"}\n\n',
+                'data: {"type":"text_end","contentIndex":0,"content":"partial"}\n\n',
+                'data: {"type":"error","reason":"error","errorMessage":"boom","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2}}\n\n',
+            ])
+        elif path == "/pi-messages-http-error/messages":
+            if self.headers.get("Authorization") != "Bearer test-pi-messages-key":
+                fail(f"pi-messages http error: bad auth {self.headers.get('Authorization')!r}")
+            self._send_json(400, {"error": {"message": "bad request body", "code": "invalid_request"}})
+        elif path == "/pi-messages-no-terminal/messages":
+            if self.headers.get("Authorization") != "Bearer test-pi-messages-key":
+                fail(f"pi-messages no terminal: bad auth {self.headers.get('Authorization')!r}")
+            self._send_sse([
+                'data: {"type":"start"}\n\n',
+                'data: {"type":"text_start","contentIndex":0}\n\n',
+                'data: {"type":"text_delta","contentIndex":0,"delta":"half"}\n\n',
+            ])
         elif path == "/mistral-error/v1/chat/completions":
             if self.headers.get("Authorization") != "Bearer test-mistral-key":
                 fail(f"mistral error: bad auth {self.headers.get('Authorization')!r}")
@@ -935,6 +959,76 @@ class Handler(http.server.BaseHTTPRequestHandler):
             'data: {"id":"mistral-response-id","choices":[{"index":0,"finish_reason":null,"delta":{"content":"","tool_calls":[{"id":"stream123","index":0,"function":{"name":"lookup","arguments":"{\\"query\\":"}}]}}]}\n\n',
             'data: {"id":"mistral-response-id","choices":[{"index":0,"finish_reason":null,"delta":{"tool_calls":[{"index":0,"function":{"name":"","arguments":"\\"pi\\"}"}}]}}]}\n\n',
             'data: {"id":"mistral-response-id","choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14,"prompt_tokens_details":{"cached_tokens":3}}}\n\n',
+            "data: [DONE]\n\n",
+        ]
+        self._send_sse(events)
+
+    def _handle_pi_messages(self, data):
+        if self.headers.get("Authorization") != "Bearer test-pi-messages-key":
+            fail(f"pi-messages: bad auth {self.headers.get('Authorization')!r}")
+        if self.headers.get("accept") != "text/event-stream":
+            fail(f"pi-messages: bad accept {self.headers.get('accept')!r}")
+        if self.headers.get("content-type") != "application/json":
+            fail(f"pi-messages: bad content-type {self.headers.get('content-type')!r}")
+        if not self.headers.get("user-agent", "").startswith("pi/1.11.0 ("):
+            fail(f"pi-messages: bad user-agent {self.headers.get('user-agent')!r}")
+        if self.headers.get("X-Custom") != "value":
+            fail(f"pi-messages: bad custom header {self.headers.get('X-Custom')!r}")
+        if data.get("model") != "clef-chat":
+            fail(f"pi-messages: bad model {data.get('model')!r}")
+        options = data.get("options") or {}
+        if options.get("temperature") != 0.2:
+            fail(f"pi-messages: bad temperature {options.get('temperature')!r}")
+        if options.get("maxTokens") != 256:
+            fail(f"pi-messages: bad maxTokens {options.get('maxTokens')!r}")
+        if options.get("reasoning") != "high":
+            fail(f"pi-messages: bad reasoning {options.get('reasoning')!r}")
+        if options.get("sessionId") != "session-pm":
+            fail(f"pi-messages: bad sessionId {options.get('sessionId')!r}")
+        expected_choice = {"type": "function", "function": {"name": "lookup"}}
+        if options.get("toolChoice") != expected_choice:
+            fail(f"pi-messages: bad toolChoice {options.get('toolChoice')!r}")
+        context = data.get("context") or {}
+        messages = context.get("messages")
+        if not isinstance(messages, list) or len(messages) != 4:
+            fail(f"pi-messages: messages {messages!r}")
+            return
+        system, user, assistant, tool_result = messages
+        if system.get("role") != "system" or system.get("content") != "Be precise":
+            fail(f"pi-messages: system message {system!r}")
+        tools_added = system.get("toolsAdded")
+        if not isinstance(tools_added, list) or len(tools_added) != 1:
+            fail(f"pi-messages: toolsAdded {tools_added!r}")
+        elif tools_added[0].get("name") != "lookup" or tools_added[0].get("parameters", {}).get("required") != ["query"]:
+            fail(f"pi-messages: tool declaration {tools_added[0]!r}")
+        expected_user = {"role": "user", "content": [{"type": "text", "text": "describe"}], "timestamp": 111}
+        if user != expected_user:
+            fail(f"pi-messages: user message {user!r} != {expected_user!r}")
+        if assistant.get("role") != "assistant" or assistant.get("stopReason") != "stop":
+            fail(f"pi-messages: assistant message {assistant!r}")
+        assistant_content = assistant.get("content") or []
+        if [block.get("type") for block in assistant_content] != ["thinking", "text", "toolCall"]:
+            fail(f"pi-messages: assistant content {assistant_content!r}")
+        elif assistant_content[2].get("id") != "prev-call" or assistant_content[2].get("arguments") != {"query": "pi"}:
+            fail(f"pi-messages: assistant tool call {assistant_content[2]!r}")
+        if tool_result.get("role") != "toolResult" or tool_result.get("toolCallId") != "prev-call" or \
+                tool_result.get("toolName") != "lookup" or tool_result.get("isError") is not False:
+            fail(f"pi-messages: tool result {tool_result!r}")
+
+        events = [
+            'data: {"type":"start"}\n\n',
+            'data: {"type":"thinking_start","contentIndex":0}\n\n',
+            'data: {"type":"thinking_delta","contentIndex":0,"delta":"think"}\n\n',
+            'data: {"type":"thinking_end","contentIndex":0,"content":"think","contentSignature":"sig-1"}\n\n',
+            'data: {"type":"text_start","contentIndex":1}\n\n',
+            'data: {"type":"text_delta","contentIndex":1,"delta":"Hello "}\n\n',
+            'data: {"type":"text_delta","contentIndex":1,"delta":"radius"}\n\n',
+            'data: {"type":"text_end","contentIndex":1,"content":"Hello radius"}\n\n',
+            'data: {"type":"toolcall_start","contentIndex":2,"id":"call-1","toolName":"lookup"}\n\n',
+            'data: {"type":"toolcall_delta","contentIndex":2,"delta":"{\\"query\\":"}\n\n',
+            'data: {"type":"toolcall_delta","contentIndex":2,"delta":"\\"pi\\"}"}\n\n',
+            'data: {"type":"toolcall_end","contentIndex":2,"toolCall":{"type":"toolCall","id":"call-1","name":"lookup","arguments":{"query":"pi"}}}\n\n',
+            'data: {"type":"done","reason":"toolUse","usage":{"input":11,"output":7,"cacheRead":2,"cacheWrite":1,"totalTokens":21,"cost":{"input":0.001,"output":0.002,"cacheRead":0.0005,"cacheWrite":0,"total":0.0035}},"responseId":"resp-1","responseModel":"clef-chat-2026","providerThinkingLevel":"high","rewrite":{"policyId":"p1","policyVersion":2,"changed":true,"tokenCountChange":-5,"messageCountChange":0,"systemPromptChanged":false}}\n\n',
             "data: [DONE]\n\n",
         ]
         self._send_sse(events)

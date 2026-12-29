@@ -385,11 +385,17 @@ class RpcServer {
       : config_(std::move(config)), cliOptions_(std::move(cliOptions)) {
     schemaResolver_ = pi::ai::createHttpSchemaResolver();
     applyHttpSettings(config_);
+    for (const auto& diagnostic : config_.settingsDiagnostics) {
+      std::cerr << "pi-cpp: settings: " << diagnostic << "\n";
+    }
     for (const auto& diagnostic : config_.packageDiagnostics) {
       std::cerr << "pi-cpp: packages: " << diagnostic << "\n";
     }
     for (const auto& diagnostic : config_.trustDiagnostics) {
       std::cerr << "pi-cpp: trust: " << diagnostic << "\n";
+    }
+    for (const auto& diagnostic : config_.extensionDiagnostics) {
+      std::cerr << "pi-cpp: extensions: " << diagnostic << "\n";
     }
     loadResources();
     if (!config_.noSession) initSession();
@@ -403,6 +409,18 @@ class RpcServer {
     toolCatalog_ = std::move(built.allTools);
     if (built.pendingActiveTools) pendingActiveTools_ = std::move(built.pendingActiveTools);
     captureMcpToolNames();
+
+    if (config_.verbose) {
+      std::ostringstream details;
+      details << "pi-cpp: startup: provider="
+              << (config_.hasModel ? config_.provider.id : "none")
+              << " model=" << (config_.hasModel ? config_.model.id : "none")
+              << " thinking=" << pi::agent::toString(config_.thinkingLevel)
+              << " cwd=" << config_.cwd << " agent-dir=" << config_.agentDir
+              << " session=" << (sessionFile_.empty() ? "ephemeral" : sessionFile_)
+              << " extensions=" << (piExtensions_ ? piExtensions_->loadedCount() : 0);
+      std::cerr << details.str() << "\n";
+    }
 
     AgentOptions options;
     options.systemPrompt = config_.systemPrompt;
@@ -456,6 +474,7 @@ class RpcServer {
     }
     rebuildPromptHistory();
     refreshPiExtSnapshot();
+    emitProjectTrustEvent();
     emitSessionLifecycle("session_start", "startup");
     extendResourcesFromExtensions("startup");
     refreshPiExtSnapshot();
@@ -1416,15 +1435,14 @@ class RpcServer {
                const pi::agent::ToolUpdateCallback& onUpdate) {
           return executeCoreCodemodeScript(toolCallId, args, cancel, onUpdate);
         });
-    const bool codemodeBuiltinEnabled =
-        !cfg.noExtensions && detail::builtinExtensionEnabled(cfg, "codemode");
+    const bool codemodeBuiltinEnabled = detail::builtinExtensionActive(cfg, "codemode");
     if (codemodeBuiltinEnabled) defaultTools.push_back(codemodeTool);
     const std::string extensionAgentDir =
         cfg.sessionConfigDir.empty() ? cfg.piCppDir : cfg.sessionConfigDir;
     built.piExtensions = std::make_unique<detail::PiExtHost>(
         cfg.cwd, extensionAgentDir, !cfg.noExtensions, reservedToolNames,
         cfg.extensionPaths, cfg.extensionExcludePaths, cfg.extensionExcludePatterns,
-        cfg.projectTrusted, cfg.extensionRuntime);
+        cfg.projectTrusted, cfg.extensionRuntime, cfg.cliExtensionPaths);
     built.piExtensions->setUiHandler([this](const std::string& method, const Json& params) {
       return handleExtensionUiRequest(method, params);
     });
@@ -1445,8 +1463,7 @@ class RpcServer {
       const pi::ai::ProviderConfig* provider = cfg.registry.findProvider(providerId);
       return provider ? provider->apiKey : std::string();
     };
-    const bool mcpBuiltinEnabled =
-        !cfg.noExtensions && detail::builtinExtensionEnabled(cfg, "mcp");
+    const bool mcpBuiltinEnabled = detail::builtinExtensionActive(cfg, "mcp");
     built.mcp = std::make_unique<detail::McpHost>(
         cfg.cwd, extensionAgentDir, cfg.agentDir, !cfg.noMcp && mcpBuiltinEnabled,
         cfg.projectTrusted, mcpReservedToolNames, mcpAuthResolver,
@@ -1558,8 +1575,7 @@ class RpcServer {
       }
       defaultTools = std::move(directTools);
     }
-    const bool toolSearchBuiltinEnabled =
-        !cfg.noExtensions && detail::builtinExtensionEnabled(cfg, "tool-search");
+    const bool toolSearchBuiltinEnabled = detail::builtinExtensionActive(cfg, "tool-search");
     pi::agent::ToolPtr toolSearchTool = detail::createToolSearchTool(
         built.deferred, [this](const pi::agent::ToolPtr& tool) {
           if (agent_ && tool) {
@@ -1915,6 +1931,9 @@ class RpcServer {
     config_.httpIdleTimeoutMs = reloaded.httpIdleTimeoutMs;
     config_.transport = reloaded.transport;
     config_.extensionPaths = reloaded.extensionPaths;
+    config_.cliExtensionPaths = reloaded.cliExtensionPaths;
+    config_.explicitBuiltinExtensions = reloaded.explicitBuiltinExtensions;
+    config_.extensionDiagnostics = reloaded.extensionDiagnostics;
     config_.extensionExcludePaths = reloaded.extensionExcludePaths;
     config_.extensionExcludePatterns = reloaded.extensionExcludePatterns;
     config_.themes = reloaded.themes;
@@ -2046,6 +2065,7 @@ class RpcServer {
         sessionSystemPersisted_ = true;
       }
       refreshPiExtSnapshot();
+      emitProjectTrustEvent();
       emitSessionLifecycle("session_start", "reload");
     }
     (void)previousConfig;
@@ -2122,6 +2142,19 @@ class RpcServer {
 
   void emitExtensionEvent(const std::string& eventName, const Json& payload) {
     if (piExtensions_) piExtensions_->emitEvent(eventName, payload);
+  }
+
+  // Pi-agent parity: user-scope extensions can observe project trust resolution.
+  // pi-cpp resolves trust before extensions load, so handlers are observation
+  // only; their answer cannot retroactively gate resources already loaded here.
+  void emitProjectTrustEvent() {
+    if (projectTrustEventSent_) return;
+    if (!piExtensions_ || piExtensions_->loadedCount() == 0) return;
+    projectTrustEventSent_ = true;
+    if (!pi::runtime::hasTrustRequiringProjectResources(config_.cwd)) return;
+    Json payload = Json::object();
+    payload.set("cwd", config_.cwd);
+    emitExtensionEvent("project_trust", payload);
   }
 
   pi::agent::AgentMessage runMessageEndHook(const pi::agent::AgentMessage& message) {
@@ -3316,6 +3349,8 @@ class RpcServer {
       handleSetModel(id, command);
     } else if (type == "switch_session") {
       handleSwitchSession(id, command);
+    } else if (type == "import_session") {
+      handleImportSession(id, command);
     } else if (type == "compact") {
       handleCompact(id, command);
     } else if (type == "clear_queue") {
@@ -4956,7 +4991,7 @@ class RpcServer {
           if (sessionActive_) {
             persistEntry(session_->appendThinkingLevelChange(pi::agent::toString(effective)));
           }
-          emitThinkingLevelChanged(effective);
+          emitThinkingLevelChanged(effective, previous);
         }
         refreshPiExtSnapshot();
         return Json(true);
@@ -5220,6 +5255,25 @@ class RpcServer {
     Json data = Json::object();
     data.set("showImages", config_.showImages);
     data.set("imageWidthCells", config_.imageWidthCells);
+    data.set("hideThinkingBlock", config_.hideThinkingBlock);
+    data.set("externalEditor", config_.externalEditor);
+    {
+      Json enabled = Json::array();
+      for (const auto& pattern : config_.enabledModels) enabled.push(pattern);
+      data.set("enabledModels", std::move(enabled));
+    }
+    // Mirrors the upstream settings value shape: false | "header" | true.
+    switch (config_.quietStartup) {
+      case detail::QuietStartup::All:
+        data.set("quietStartup", true);
+        break;
+      case detail::QuietStartup::Header:
+        data.set("quietStartup", "header");
+        break;
+      case detail::QuietStartup::Off:
+        data.set("quietStartup", false);
+        break;
+    }
     detail::KeybindingsManager keybindings(config_.keybindings);
     Json keybindingDiagnostics = Json::array();
     for (const auto& diagnostic : config_.keybindingDiagnostics) {
@@ -5405,6 +5459,9 @@ class RpcServer {
     data.set("httpIdleTimeoutMs", config_.httpIdleTimeoutMs);
     data.set("showImages", config_.showImages);
     data.set("imageWidthCells", config_.imageWidthCells);
+    data.set("hideThinkingBlock", config_.hideThinkingBlock);
+    data.set("enableSkillCommands", config_.enableSkillCommands);
+    data.set("externalEditor", config_.externalEditor);
     data.set("httpProxy", config_.httpProxy);
     data.set("shellPath", config_.shellPath);
     data.set("shellCommandPrefix", config_.shellCommandPrefix);
@@ -5489,9 +5546,7 @@ class RpcServer {
     {
       Json builtins = Json::object();
       for (const char* name : {"mcp", "llama.cpp", "codemode", "tool-search"}) {
-        bool enabled = detail::builtinExtensionEnabled(config_, name);
-        if (config_.noExtensions) enabled = false;
-        builtins.set(name, enabled);
+        builtins.set(name, detail::builtinExtensionActive(config_, name));
       }
       data.set("builtinExtensions", std::move(builtins));
     }
@@ -5655,7 +5710,7 @@ class RpcServer {
         if (sessionActive_) {
           persistEntry(session_->appendThinkingLevelChange(pi::agent::toString(effective)));
         }
-        emitThinkingLevelChanged(effective);
+        emitThinkingLevelChanged(effective, previous);
       }
       data.set("thinkingLevel", pi::agent::toString(effective));
       handled(std::move(data));
@@ -6008,8 +6063,10 @@ class RpcServer {
             emitCompactionFailure("threshold", error.what());
           }
         }
-        emitAgentSettled(aborted);
+        // pi marks the session idle before emitting agent_settled, so clients may
+        // start the next prompt/compact from the settled handler.
         finishRun();
+        emitAgentSettled(aborted);
       });
     } catch (const std::exception& error) {
       emitError(id, "prompt", error.what());
@@ -6083,8 +6140,8 @@ class RpcServer {
                 emitCompactionFailure("threshold", error.what());
               }
             }
-            emitAgentSettled(aborted);
             finishRun();
+            emitAgentSettled(aborted);
           }
         }
       } catch (const std::exception& error) {
@@ -6210,6 +6267,7 @@ class RpcServer {
   void applyLoadedContext(const pi::session::SessionContext& ctx) {
     agent_->setMessages(ctx.messages);
     if (!ctx.systemPrompt.empty()) agent_->setSystemPrompt(ctx.systemPrompt);
+    const auto previousModel = agent_->model();
     if (ctx.provider && ctx.modelId) {
       const pi::ai::ProviderConfig* provider = config_.registry.findProvider(*ctx.provider);
       const pi::ai::Model* model = config_.registry.findModel(*ctx.provider, *ctx.modelId);
@@ -6218,15 +6276,42 @@ class RpcServer {
         config_.provider = *provider;
         config_.model = *model;
         config_.hasModel = true;
+        emitModelSelectEvent(*model, previousModel, "restore");
       }
     }
+    const auto previousLevel = agent_->thinkingLevel();
     if (ctx.thinkingLevel) {
       pi::agent::ThinkingLevel level = pi::agent::ThinkingLevel::Off;
       if (pi::agent::parseThinkingLevel(*ctx.thinkingLevel, level)) {
         agent_->setThinkingLevel(level);
         config_.thinkingLevel = level;
+        emitThinkingSelectEvent(level, previousLevel);
       }
     }
+  }
+
+  // Import a session JSONL into the store (shared logic with `pi-cpp import`).
+  // The TUI follows up with `switch_session` when the user confirms.
+  void handleImportSession(const std::optional<Json>& id, const Json& command) {
+    const std::string path = command.stringOr("path");
+    if (path.empty()) {
+      emitError(id, "import_session", "Invalid arguments: 'path' must be a string");
+      return;
+    }
+    const detail::ImportSessionResult result =
+        detail::importSessionFile(path, config_.agentDir, std::string(),
+                                  command.stringOr("sessionId"));
+    if (!result.ok) {
+      emitError(id, "import_session", result.error);
+      return;
+    }
+    Json data = Json::object();
+    data.set("id", result.id);
+    data.set("path", result.path);
+    data.set("cwd", result.cwd);
+    data.set("timestamp", result.timestamp);
+    data.set("entries", result.entries);
+    emitSuccess(id, "import_session", &data);
   }
 
   void handleSwitchSession(const std::optional<Json>& id, const Json& command) {
@@ -6341,8 +6426,31 @@ class RpcServer {
     emitSuccess(id, "clear_queue", &data);
   }
 
+  void emitModelSelectEvent(const pi::ai::Model& model, const pi::ai::Model& previous,
+                            const std::string& source) {
+    // Pi-agent parity: model_select carries full model objects and the selection
+    // source ("set" | "cycle" | "restore"); equal selections are not emitted.
+    if (previous.id == model.id && previous.provider == model.provider) return;
+    Json payload = Json::object();
+    payload.set("model", detail::modelToJson(model));
+    if (!previous.id.empty() || !previous.provider.empty()) {
+      payload.set("previousModel", detail::modelToJson(previous));
+    }
+    payload.set("source", source);
+    emitExtensionEvent("model_select", payload);
+  }
+
+  void emitThinkingSelectEvent(pi::agent::ThinkingLevel level,
+                               pi::agent::ThinkingLevel previous) {
+    if (level == previous) return;
+    Json payload = Json::object();
+    payload.set("level", pi::agent::toString(level));
+    payload.set("previousLevel", pi::agent::toString(previous));
+    emitExtensionEvent("thinking_level_select", payload);
+  }
+
   bool setModelInternal(const std::string& providerId, const std::string& modelId,
-                        std::string* error) {
+                        std::string* error, const std::string& source = "set") {
     const pi::ai::ProviderConfig* provider = config_.registry.findProvider(providerId);
     const pi::ai::Model* model = config_.registry.findModel(providerId, modelId);
     if (!provider || !model) {
@@ -6362,6 +6470,7 @@ class RpcServer {
       payload.set("previousModel", previousModel.id);
       emitExtensionEvent("model_changed", payload);
     }
+    emitModelSelectEvent(*model, previousModel, source);
     if (sessionActive_) {
       persistEntry(session_->appendModelChange(providerId, modelId));
     }
@@ -6373,13 +6482,14 @@ class RpcServer {
       if (sessionActive_) {
         persistEntry(session_->appendThinkingLevelChange(pi::agent::toString(level)));
       }
-      emitThinkingLevelChanged(level);
+      emitThinkingLevelChanged(level, previousLevel);
     }
     refreshPiExtSnapshot();
     return true;
   }
 
-  void emitThinkingLevelChanged(pi::agent::ThinkingLevel level) {
+  void emitThinkingLevelChanged(pi::agent::ThinkingLevel level,
+                                pi::agent::ThinkingLevel previous) {
     Json event = Json::object();
     event.set("type", "thinking_level_changed");
     event.set("level", pi::agent::toString(level));
@@ -6387,6 +6497,7 @@ class RpcServer {
     Json payload = Json::object();
     payload.set("level", pi::agent::toString(level));
     emitExtensionEvent("thinking_level_changed", payload);
+    emitThinkingSelectEvent(level, previous);
   }
 
   void handleCycleModel(const std::optional<Json>& id, bool backward = false) {
@@ -6412,7 +6523,7 @@ class RpcServer {
                                   : (index + 1) % models.size());
     const pi::ai::Model* selected = models[next];
     std::string error;
-    if (!setModelInternal(selected->provider, selected->id, &error)) {
+    if (!setModelInternal(selected->provider, selected->id, &error, "cycle")) {
       emitError(id, "cycle_model", error);
       return;
     }
@@ -6430,6 +6541,9 @@ class RpcServer {
     }
     Json data = Json::object();
     data.set("models", std::move(models));
+    Json enabled = Json::array();
+    for (const auto& pattern : config_.enabledModels) enabled.push(pattern);
+    data.set("enabledModels", std::move(enabled));
     emitSuccess(id, "get_available_models", &data);
   }
 
@@ -6454,7 +6568,7 @@ class RpcServer {
       if (sessionActive_) {
         persistEntry(session_->appendThinkingLevelChange(pi::agent::toString(effective)));
       }
-      emitThinkingLevelChanged(effective);
+      emitThinkingLevelChanged(effective, previous);
     }
     emitSuccess(id, "set_thinking_level");
   }
@@ -6484,7 +6598,7 @@ class RpcServer {
       if (sessionActive_) {
         persistEntry(session_->appendThinkingLevelChange(pi::agent::toString(next)));
       }
-      emitThinkingLevelChanged(next);
+      emitThinkingLevelChanged(next, current);
     }
     Json data = Json::object();
     data.set("level", pi::agent::toString(next));
@@ -6650,6 +6764,21 @@ class RpcServer {
     if (const Json* value = patch->find("shellCommandPrefix"); value && !value->isString()) {
       return fail("Invalid shellCommandPrefix setting");
     }
+    if (const Json* value = patch->find("hideThinkingBlock"); value && !value->isBool()) {
+      return fail("Invalid hideThinkingBlock setting");
+    }
+    if (const Json* value = patch->find("enableSkillCommands"); value && !value->isBool()) {
+      return fail("Invalid enableSkillCommands setting");
+    }
+    if (const Json* value = patch->find("externalEditor"); value && !value->isString()) {
+      return fail("Invalid externalEditor setting");
+    }
+    if (const Json* value = patch->find("enabledModels")) {
+      if (!value->isArray()) return fail("Invalid enabledModels setting");
+      for (const auto& item : value->asArray()) {
+        if (!item.isString()) return fail("Invalid enabledModels setting");
+      }
+    }
     if (const Json* value = patch->find("httpProxy"); value && !value->isString()) {
       return fail("Invalid httpProxy setting");
     }
@@ -6786,6 +6915,23 @@ class RpcServer {
     }
     if (const Json* value = patch->find("shellCommandPrefix"); value && value->isString()) {
       config_.shellCommandPrefix = value->asString();
+    }
+    if (const Json* value = patch->find("hideThinkingBlock"); value && value->isBool()) {
+      config_.hideThinkingBlock = value->asBool();
+    }
+    if (const Json* value = patch->find("enableSkillCommands"); value && value->isBool()) {
+      config_.enableSkillCommands = value->asBool();
+    }
+    if (const Json* value = patch->find("externalEditor"); value && value->isString()) {
+      config_.externalEditor = value->asString();
+    }
+    if (const Json* value = patch->find("enabledModels"); value && value->isArray()) {
+      config_.enabledModels.clear();
+      for (const auto& item : value->asArray()) {
+        if (item.isString() && !item.asString().empty()) {
+          config_.enabledModels.push_back(item.asString());
+        }
+      }
     }
     if (const Json* value = patch->find("httpProxy"); value && value->isString()) {
       config_.httpProxy = value->asString();
@@ -7936,27 +8082,31 @@ class RpcServer {
       item.set("sourceInfo", std::move(info));
       commands.push(std::move(item));
     }
-    const std::filesystem::path cwdAbs =
-        std::filesystem::absolute(std::filesystem::path(config_.cwd)).lexically_normal();
-    for (const auto& skill : skills_.skills()) {
-      Json item = Json::object();
-      item.set("name", "skill:" + skill.name);
-      if (!skill.description.empty()) item.set("description", skill.description);
-      item.set("source", "skill");
-      Json info = Json::object();
-      info.set("path", skill.filePath);
-      info.set("source", "local");
-      std::string scope = "user";
-      std::error_code ec;
-      const std::filesystem::path skillAbs =
-          std::filesystem::absolute(std::filesystem::path(skill.filePath), ec).lexically_normal();
-      const std::string cwdPrefix = cwdAbs.string() + "/";
-      if (!ec && skillAbs.string().rfind(cwdPrefix, 0) == 0) scope = "project";
-      info.set("scope", scope);
-      info.set("origin", "top-level");
-      if (!skill.baseDir.empty()) info.set("baseDir", skill.baseDir);
-      item.set("sourceInfo", std::move(info));
-      commands.push(std::move(item));
+    // `enableSkillCommands` gates discovery only; typing `/skill:<name>` still
+    // expands (upstream `_expandSkillCommand` ignores the setting).
+    if (config_.enableSkillCommands) {
+      const std::filesystem::path cwdAbs =
+          std::filesystem::absolute(std::filesystem::path(config_.cwd)).lexically_normal();
+      for (const auto& skill : skills_.skills()) {
+        Json item = Json::object();
+        item.set("name", "skill:" + skill.name);
+        if (!skill.description.empty()) item.set("description", skill.description);
+        item.set("source", "skill");
+        Json info = Json::object();
+        info.set("path", skill.filePath);
+        info.set("source", "local");
+        std::string scope = "user";
+        std::error_code ec;
+        const std::filesystem::path skillAbs =
+            std::filesystem::absolute(std::filesystem::path(skill.filePath), ec).lexically_normal();
+        const std::string cwdPrefix = cwdAbs.string() + "/";
+        if (!ec && skillAbs.string().rfind(cwdPrefix, 0) == 0) scope = "project";
+        info.set("scope", scope);
+        info.set("origin", "top-level");
+        if (!skill.baseDir.empty()) info.set("baseDir", skill.baseDir);
+        item.set("sourceInfo", std::move(info));
+        commands.push(std::move(item));
+      }
     }
     Json data = Json::object();
     data.set("commands", std::move(commands));
@@ -8760,6 +8910,7 @@ class RpcServer {
   std::string sessionFile_;
   std::string sessionName_;
   bool sessionActive_ = false;
+  bool projectTrustEventSent_ = false;
   bool sessionLoadedFromFile_ = false;
   bool sessionSystemPersisted_ = false;
   std::unique_ptr<Agent> agent_;
@@ -8947,6 +9098,22 @@ int runListModelsCli(const detail::CliOptions& options) {
 }  // namespace
 
 int runCli(int argc, char** argv) {
+  // `--offline` is taken in every mode before anything can start a network
+  // operation (upstream main() does the same): it is the PI_OFFLINE switch plus
+  // the version-check opt-out.
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--") break;
+    if (arg != "--offline") continue;
+#ifdef _WIN32
+    _putenv_s("PI_OFFLINE", "1");
+    _putenv_s("PI_SKIP_VERSION_CHECK", "1");
+#else
+    setenv("PI_OFFLINE", "1", 1);
+    setenv("PI_SKIP_VERSION_CHECK", "1", 1);
+#endif
+    break;
+  }
   if (argc >= 2 && std::string(argv[1]) == "auth") {
     return detail::runAuthCli(argc, argv);
   }
@@ -8964,6 +9131,37 @@ int runCli(int argc, char** argv) {
   }
   if (argc >= 2 && std::string(argv[1]) == "completion") {
     return detail::runCompletionCli(argc, argv);
+  }
+  // Upstream exposes the package commands at the top level: map
+  // `install|remove|uninstall|list` onto `packages <command>` (and
+  // `update <source>` onto `packages update <source>`; pi-cpp keeps its own
+  // `update [self|models|packages|all]` actions).
+  if (argc >= 2) {
+    static const std::map<std::string, std::string> kPackageAliases = {
+        {"install", "install"}, {"remove", "remove"}, {"uninstall", "remove"},
+        {"list", "list"}};
+    std::string mapped;
+    const auto alias = kPackageAliases.find(argv[1]);
+    if (alias != kPackageAliases.end()) {
+      mapped = alias->second;
+    } else if (std::string(argv[1]) == "update" && argc >= 3) {
+      const std::string action = argv[2];
+      if (action != "self" && action != "models" && action != "packages" && action != "all") {
+        mapped = "update";
+      }
+    }
+    if (!mapped.empty()) {
+      std::vector<std::string> rewritten;
+      rewritten.reserve(static_cast<size_t>(argc) + 1);
+      rewritten.emplace_back(argv[0]);
+      rewritten.emplace_back("packages");
+      rewritten.emplace_back(mapped);
+      for (int i = 2; i < argc; ++i) rewritten.emplace_back(argv[i]);
+      std::vector<char*> raw;
+      raw.reserve(rewritten.size());
+      for (auto& item : rewritten) raw.push_back(item.data());
+      return detail::runPackagesCli(static_cast<int>(raw.size()), raw.data());
+    }
   }
   if (argc >= 2 && std::string(argv[1]) == "packages") {
     return detail::runPackagesCli(argc, argv);
@@ -8998,6 +9196,9 @@ int runCli(int argc, char** argv) {
               << "  -r, --resume               pick a session to resume (interactive)\n"
               << "  --fork <path|id>            fork a session into the current directory\n"
               << "  -n, --name <name> --no-session --no-extensions --no-mcp\n"
+              << "  -e, --extension <path|builtin:name>  load an extension explicitly (repeatable)\n"
+              << "  --offline                   disable startup network operations (same as PI_OFFLINE=1)\n"
+              << "  --verbose                   print startup details (overrides quietStartup)\n"
               << "  --extension-runtime quickjs|node|auto  extension engine (default: auto: QuickJS first, Node fallback)\n"
               << "  @path                       include a text file or image in the first prompt\n"
               << "  --no-skills --no-prompt-templates --skill <path> --prompt-template <path>\n"
@@ -9010,6 +9211,7 @@ int runCli(int argc, char** argv) {
               << "  doctor [--json]              check configuration, credentials, and MCP commands\n"
               << "  completion bash|zsh|fish|powershell  print a shell completion script\n"
               << "  packages add|remove|list|info|enable|disable|update|validate ...\n"
+              << "  install|remove|uninstall|update|list ...  aliases for the package commands\n"
               << "  extensions list|info|validate ...\n"
               << "  import <session.jsonl>       import a session JSONL file\n"
               << "  share [session] [--gist]     export session to shareable HTML (optional gist)\n"

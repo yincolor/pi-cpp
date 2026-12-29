@@ -197,6 +197,7 @@ add_library(pi-cpp-ai STATIC
   src/ai/src/config_value.cpp
   src/ai/src/p256.cpp
   src/ai/src/mistral.cpp
+  src/ai/src/pi_messages.cpp
   src/ai/src/image_generation.cpp
   src/ai/src/classifier.cpp
   src/ai/src/llama_cpp.cpp

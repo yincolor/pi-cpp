@@ -20,4 +20,9 @@ const std::vector<pi::ai::ProviderConfig>& builtinCatalogProviders();
 const pi::ai::ProviderConfig* findBuiltinCatalogProvider(const std::string& id);
 const std::map<std::string, std::string>& defaultModelPerProvider();
 
+// Built-in catalog in pi-ai `MODELS`/`IMAGE_MODELS`/`CLASSIFIER_MODELS` shape:
+// { generatedAtMs, providers: { id: { name, baseUrl, defaultModel, models: [...] } } }
+// Model entries are the generated catalog objects (id/name/api/provider/.../type).
+const pi::ai::Json& builtinCatalogSnapshot();
+
 }  // namespace pi::runtime::detail

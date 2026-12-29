@@ -362,6 +362,33 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
   `Mistral stream ended without a finish reason`。
 - HTTP 错误格式：`Mistral API error (<status>): <body trimmed，最多 4000 字符>`。
 
+### pi-messages 适配器（`pi-messages`）
+
+对应上游 `api/pi-messages.ts`：Radius 网关与任何实现该协议的 `models.json` provider
+（`"api": "pi-messages"`）。
+
+- 请求：`POST <baseUrl 去尾斜杠>/messages`，要求 API key，否则报
+  `No API key for provider: <provider>`。
+- 请求头：`content-type: application/json`、`accept: text/event-stream`、
+  `authorization: Bearer <key>`，统一 `identity` 头随后可被 provider/model/request headers 覆盖。
+- 请求体：`{model, context, options}`：
+  - `context.messages` 为 pi 原生消息（`TranscriptContext`）：`systemPrompt` 与 `tools` 折叠为
+    首个 `{role:"system", content, toolsAdded?, timestamp:0}`；user/assistant/toolResult 的
+    content 用 `text`/`thinking`/`image`/`toolCall` 块（assistant 带 api/provider/model、
+    零 usage 与 `stopReason:"stop"` 以保证形状完整，toolResult 带
+    `toolCallId`/`toolName`/`isError`）。
+  - `options`：`temperature`、`maxTokens`、`reasoning`、`cacheRetention`（未设置时按
+    `PI_CACHE_RETENTION=long` 映射）、`sessionId`、`toolChoice`（`auto|none|required` 或
+    `{type:"function",function:{name}}`）。
+- SSE 解码：`start`、`text_*`/`thinking_*`（`contentIndex` 由线上给出并索引 content 数组，
+  越界即报错）、`toolcall_*`（delta 累积 JSON，`toolcall_end.toolCall` 为权威值）、
+  `done`（`reason`: `stop|length|toolUse`，usage/responseId/responseModel/providerThinkingLevel）
+  与 `error`（`aborted|error` + `errorMessage`）。`rewrite` 影响记录为
+  `pi_messages_rewrite` 诊断；流结束仍无终止事件时报
+  `<provider> stream ended without a terminal event`。
+- HTTP 错误格式：`HTTP <status>: <error.message> (<error.code>)`（无 envelope 时退回 body，
+  最多 4000 字符）。
+
 ### OpenRouter（provider id `openrouter`）
 
 对应上游 `oauth/openrouter.ts`：
@@ -552,11 +579,12 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
 - 已内置 flow：`openai`、`openai-codex`、`anthropic`、`github-copilot`、`google-ai-ultra`、
   `openrouter`、`kimi-coding`、`meta`、`xai`、`radius`；均以 mock 端点覆盖登录/刷新/applyAuth。
 - `openai-codex-responses`、`google-interactions`、`azure-openai-responses`、
-  `mistral-conversations`、Cloudflare（AI Gateway / Workers AI）与 llama.cpp 本地 provider
+  `mistral-conversations`、`pi-messages`、Cloudflare（AI Gateway / Workers AI）与 llama.cpp 本地 provider
   集成已实现；图像/分类模型 API 与工具/RPC 已实现；完整内置模型目录（44 provider / 1964 模型）
   已内嵌，支持 models.json overrides 与 `models-store.json`/`pi-cpp update models` 刷新。
   Mistral 使用内置目录回退并保留 models.json 覆盖；strict tool 采样 opt-in、
   toolChoice/responseFormat/randomSeed/topP 等 Mistral 选项未暴露在 StreamRequest；
+  `pi-messages` 的 `debug=1`（rewrite 调试元数据）与请求级 `onPayload` 改写未暴露在 StreamRequest；
   请求级重试已由 StreamClient 统一提供（可配置 `retry.provider.*`）。
 - Anthropic OAuth 已支持 Bearer/beta/system identity 与 Claude Code tool-name casing 归一化/回写
   （`compat.claudeCodeToolNames=false` 可关闭）。

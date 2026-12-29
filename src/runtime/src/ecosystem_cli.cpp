@@ -968,6 +968,87 @@ int runStatsCli(int argc, char** argv) {
   return 0;
 }
 
+ImportSessionResult importSessionFile(const std::string& inputPath, const std::string& agentDir,
+                                      const std::string& sessionDir,
+                                      const std::string& sessionIdOverride) {
+  ImportSessionResult result;
+  fs::path source(inputPath);
+  if (source.is_relative()) {
+    std::error_code ec;
+    source = fs::current_path(ec) / source;
+  }
+  std::error_code ec;
+  if (!fs::is_regular_file(source, ec)) {
+    result.error = "file not found: " + source.string();
+    return result;
+  }
+  pi::session::SessionStore store;
+  std::string error;
+  if (!pi::session::SessionStore::loadFromFile(source, store, &error)) {
+    result.error = "cannot load session: " + error;
+    return result;
+  }
+  std::string targetId = sessionIdOverride.empty() ? store.header().id : sessionIdOverride;
+  if (!validateSessionId(targetId, &error)) {
+    result.usageError = true;
+    result.error = "invalid session id: " + error;
+    return result;
+  }
+  std::string cwd = store.header().cwd;
+  if (cwd.empty()) {
+    std::error_code cwdEc;
+    cwd = fs::current_path(cwdEc).string();
+  }
+  fs::path targetDir;
+  if (!sessionDir.empty()) {
+    fs::path dir(sessionDir);
+    if (dir.is_relative()) {
+      std::error_code cwdEc;
+      dir = fs::current_path(cwdEc) / dir;
+    }
+    targetDir = dir;
+  } else if (!getEnv("PI_CODING_AGENT_SESSION_DIR").empty()) {
+    fs::path dir(getEnv("PI_CODING_AGENT_SESSION_DIR"));
+    if (dir.is_relative()) {
+      std::error_code cwdEc;
+      dir = fs::current_path(cwdEc) / dir;
+    }
+    targetDir = dir;
+  } else {
+    const fs::path configDir = agentDir.empty() ? defaultPiCppDirPath() : fs::path(agentDir);
+    targetDir = pi::session::defaultSessionDir(fs::path(cwd), configDir);
+  }
+  for (const auto& existing : listSessionsInDir(targetDir)) {
+    if (existing.id == targetId) {
+      result.error = "session '" + targetId + "' already exists at " + existing.path.string() +
+                     "\nUse --session-id <new-id> to import under a different id.";
+      return result;
+    }
+  }
+  const std::string timestamp = store.header().timestamp.empty() ? pi::session::nowIso8601()
+                                                                  : store.header().timestamp;
+  const fs::path destination =
+      targetDir / (sanitizeSessionTimestamp(timestamp) + "_" + targetId + ".jsonl");
+  std::vector<Json> records;
+  Json header = store.header().toJson();
+  header.set("id", targetId);
+  header.set("cwd", cwd);
+  if (!store.header().timestamp.empty()) header.set("timestamp", store.header().timestamp);
+  records.push_back(std::move(header));
+  for (const auto& entry : store.entries()) records.push_back(entry.raw);
+  if (!pi::session::writeJsonlFile(destination, records, &error)) {
+    result.error = "cannot write session: " + error;
+    return result;
+  }
+  result.ok = true;
+  result.id = targetId;
+  result.path = destination.string();
+  result.cwd = cwd;
+  result.timestamp = timestamp;
+  result.entries = static_cast<int64_t>(store.entries().size());
+  return result;
+}
+
 int runImportCli(int argc, char** argv) {
   std::string agentDir;
   std::string sessionDir;
@@ -1014,85 +1095,22 @@ int runImportCli(int argc, char** argv) {
     std::cerr << "pi-cpp: import requires a session JSONL file\n";
     return 2;
   }
-  fs::path source(input);
-  if (source.is_relative()) {
-    std::error_code ec;
-    source = fs::current_path(ec) / source;
-  }
-  std::error_code ec;
-  if (!fs::is_regular_file(source, ec)) {
-    std::cerr << "pi-cpp: import: file not found: " << source.string() << "\n";
-    return 1;
-  }
-  pi::session::SessionStore store;
-  std::string error;
-  if (!pi::session::SessionStore::loadFromFile(source, store, &error)) {
-    std::cerr << "pi-cpp: import: cannot load session: " << error << "\n";
-    return 1;
-  }
-  std::string targetId = sessionIdOverride.empty() ? store.header().id : sessionIdOverride;
-  if (!validateSessionId(targetId, &error)) {
-    std::cerr << "pi-cpp: import: invalid session id: " << error << "\n";
-    return 2;
-  }
-  std::string cwd = store.header().cwd;
-  if (cwd.empty()) {
-    std::error_code cwdEc;
-    cwd = fs::current_path(cwdEc).string();
-  }
-  fs::path targetDir;
-  if (!sessionDir.empty()) {
-    fs::path dir(sessionDir);
-    if (dir.is_relative()) {
-      std::error_code cwdEc;
-      dir = fs::current_path(cwdEc) / dir;
-    }
-    targetDir = dir;
-  } else if (!getEnv("PI_CODING_AGENT_SESSION_DIR").empty()) {
-    fs::path dir(getEnv("PI_CODING_AGENT_SESSION_DIR"));
-    if (dir.is_relative()) {
-      std::error_code cwdEc;
-      dir = fs::current_path(cwdEc) / dir;
-    }
-    targetDir = dir;
-  } else {
-    const fs::path configDir = agentDir.empty() ? defaultPiCppDirPath() : fs::path(agentDir);
-    targetDir = pi::session::defaultSessionDir(fs::path(cwd), configDir);
-  }
-  for (const auto& existing : listSessionsInDir(targetDir)) {
-    if (existing.id == targetId) {
-      std::cerr << "pi-cpp: import: session '" << targetId << "' already exists at "
-                << existing.path.string()
-                << "\nUse --session-id <new-id> to import under a different id.\n";
-      return 1;
-    }
-  }
-  const std::string timestamp = store.header().timestamp.empty() ? pi::session::nowIso8601()
-                                                                  : store.header().timestamp;
-  const fs::path destination =
-      targetDir / (sanitizeSessionTimestamp(timestamp) + "_" + targetId + ".jsonl");
-  std::vector<Json> records;
-  Json header = store.header().toJson();
-  header.set("id", targetId);
-  header.set("cwd", cwd);
-  if (!store.header().timestamp.empty()) header.set("timestamp", store.header().timestamp);
-  records.push_back(std::move(header));
-  for (const auto& entry : store.entries()) records.push_back(entry.raw);
-  if (!pi::session::writeJsonlFile(destination, records, &error)) {
-    std::cerr << "pi-cpp: import: cannot write session: " << error << "\n";
-    return 1;
+  const ImportSessionResult result = importSessionFile(input, agentDir, sessionDir, sessionIdOverride);
+  if (!result.ok) {
+    std::cerr << "pi-cpp: import: " << result.error << "\n";
+    return result.usageError ? 2 : 1;
   }
   if (json) {
     Json out = Json::object();
-    out.set("id", targetId);
-    out.set("path", destination.string());
-    out.set("cwd", cwd);
-    out.set("timestamp", timestamp);
-    out.set("entries", static_cast<int64_t>(store.entries().size()));
+    out.set("id", result.id);
+    out.set("path", result.path);
+    out.set("cwd", result.cwd);
+    out.set("timestamp", result.timestamp);
+    out.set("entries", result.entries);
     std::cout << out.dump() << "\n";
   } else {
-    std::cout << "Imported " << targetId << " -> " << destination.string() << " ("
-              << store.entries().size() << " entries)\n";
+    std::cout << "Imported " << result.id << " -> " << result.path << " (" << result.entries
+              << " entries)\n";
   }
   return 0;
 }

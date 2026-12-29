@@ -29,6 +29,21 @@ def check(cond: bool, message: str) -> None:
         print(f"CHECK FAILED: {message}", file=sys.stderr)
 
 
+def node_runtime_available() -> bool:
+    """The Node extension backend needs module.registerHooks (Node >= 22.15)."""
+    node = shutil.which("node")
+    if not node:
+        return False
+    try:
+        result = subprocess.run(
+            [node, "-p", "typeof require('node:module').registerHooks"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except Exception:
+        return False
+    return result.returncode == 0 and result.stdout.strip() == "function"
+
+
 def content_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -154,6 +169,9 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/cfgprov/v1/chat/completions":
             self.handle_cfgprov(body)
+            return
+        if self.path == "/pi-messages/messages":
+            self.handle_pi_messages(body)
             return
         if self.path == "/azure-chat/v1/chat/completions":
             self.handle_azure_chat(body)
@@ -3181,6 +3199,42 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
         send_json({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}})
 
 
+    def handle_pi_messages(self, body: dict[str, Any]) -> None:
+        if self.headers.get("Authorization") != "Bearer test-pi-messages-key":
+            self.server.failures.append(
+                f"pi-messages bad auth: {self.headers.get('Authorization')!r}")
+        if self.headers.get("accept") != "text/event-stream":
+            self.server.failures.append(
+                f"pi-messages bad accept: {self.headers.get('accept')!r}")
+        if body.get("model") != "clef-chat":
+            self.server.failures.append(f"pi-messages bad model: {body.get('model')!r}")
+        options = body.get("options") or {}
+        if options.get("maxTokens") != 1000:
+            self.server.failures.append(
+                f"pi-messages bad maxTokens: {options.get('maxTokens')!r}")
+        messages = (body.get("context") or {}).get("messages") or []
+        if not messages or messages[0].get("role") != "system":
+            self.server.failures.append(f"pi-messages messages: {messages!r}")
+        elif not any(block.get("type") == "text" and "PIMESSAGES_E2E" in block.get("text", "")
+                     for block in messages[-1].get("content") or []):
+            self.server.failures.append(f"pi-messages user prompt: {messages[-1]!r}")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        usage = {"input": 3, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 5}
+        for event in (
+            {"type": "start"},
+            {"type": "text_start", "contentIndex": 0},
+            {"type": "text_delta", "contentIndex": 0, "delta": "hello "},
+            {"type": "text_delta", "contentIndex": 0, "delta": "radius"},
+            {"type": "text_end", "contentIndex": 0, "content": "hello radius"},
+            {"type": "done", "reason": "stop", "usage": usage, "responseId": "resp-e2e"},
+        ):
+            self.wfile.write(sse_chunk(event))
+            self.wfile.flush()
+
     def handle_cfgprov(self, body: dict[str, Any]) -> None:
         if self.headers.get("Authorization") != "Bearer cmd-key":
             self.server.failures.append(f"cfgprov bad auth: {self.headers.get('Authorization')!r}")
@@ -4500,6 +4554,504 @@ def test_extension_commands_and_ui(binary: str, server: MockServer) -> None:
               f"failcmd error text: {response.get('error')!r}")
     finally:
         rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+CLI_EXT_SCRIPT = r'''export default function (pi) {
+  pi.registerCommand("cli-ext-cmd", { description: "from -e", handler: async () => ({ text: "cli" }) });
+  pi.registerTool({
+    name: "cli_ext_tool",
+    label: "CLI Ext Tool",
+    description: "registered by -e",
+    parameters: { type: "object", properties: {} },
+    execute: async () => ({ content: [{ type: "text", text: "CLI_TOOL_OK" }] }),
+  });
+}'''
+
+
+def test_cli_extension_resources(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-cli-ext-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    ext_dir = os.path.join(work_dir, "cli-exts")
+    os.makedirs(ext_dir)
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(CLI_EXT_SCRIPT)
+
+    def command_names(rpc: RpcProc) -> list[str]:
+        r = response_for(rpc, {"id": "cliext-cmds", "type": "get_commands"})
+        data = r.get("data") or {}
+        commands = data.get("commands") if isinstance(data, dict) else data
+        return [c.get("name") for c in (commands or []) if isinstance(c, dict)]
+
+    def tool_names_in_request(body: dict[str, Any]) -> list[str]:
+        names: list[str] = []
+        for tool in body.get("tools") or []:
+            fn = tool.get("function") if isinstance(tool.get("function"), dict) else {}
+            name = fn.get("name") or tool.get("name")
+            if isinstance(name, str):
+                names.append(name)
+        return names
+
+    try:
+        # -e <relative dir> resolves against the cwd and registers its resources.
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--extension", "cli-exts"])
+        try:
+            check("cli-ext-cmd" in command_names(rpc), "cli extension command registered")
+            server.request_bodies.clear()
+            prompt_and_collect(rpc, "cliext-p1", "CLI_EXT_PROBE")
+            names = tool_names_in_request(server.request_bodies[-1])
+            check("cli_ext_tool" in names,
+                  f"cli extension tool exposed to the model {names!r}")
+        finally:
+            rpc.close()
+
+        # --no-extensions disables discovery but keeps explicit -e resources.
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--no-extensions", "--extension", ext_dir])
+        try:
+            check("cli-ext-cmd" in command_names(rpc),
+                  "cli extension still loads under --no-extensions")
+        finally:
+            rpc.close()
+
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--no-extensions"])
+        try:
+            check("cli-ext-cmd" not in command_names(rpc),
+                  "cli extension absent without -e under --no-extensions")
+        finally:
+            rpc.close()
+
+        # -e builtin:<name> turns a built-in on even with --no-extensions.
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--no-extensions", "--extension", "builtin:mcp"])
+        try:
+            r = response_for(rpc, {"id": "cliext-s1", "type": "prompt", "message": "/settings"})
+            builtins = (r.get("data") or {}).get("builtinExtensions") or {}
+            check(builtins.get("mcp") is True and builtins.get("codemode") is False,
+                  f"cli builtin:mcp forces mcp under --no-extensions {builtins!r}")
+        finally:
+            rpc.close()
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_verbose_startup_details(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-verbose-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    try:
+        result = subprocess.run(
+            [binary, "--mode", "rpc", "--agent-dir", agent_dir, "--no-session",
+             "--no-extensions", "--no-mcp", "--verbose"],
+            cwd=work_dir,
+            input="",
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=60,
+        )
+        check(result.returncode == 0,
+              f"verbose rpc rc={result.returncode} {result.stderr!r}")
+        startup = [line for line in result.stderr.splitlines()
+                   if line.startswith("pi-cpp: startup:")]
+        check(len(startup) == 1, f"verbose startup line {result.stderr!r}")
+        line = startup[0] if startup else ""
+        check("provider=" in line and "model=" in line and "session=" in line,
+              f"verbose startup details {line!r}")
+        check("extensions=0" in line, f"verbose startup extensions {line!r}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_quiet_startup(binary: str, server: MockServer) -> None:
+    """`quietStartup`: false | "header" | true, invalid values fall back with a diagnostic,
+    and `--verbose` overrides the setting (upstream semantics)."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-quiet-startup-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+
+    def write_quiet(value: Any) -> None:
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            json.dump({"quietStartup": value}, handle)
+
+    def ui_quiet() -> Any:
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--no-extensions", "--no-mcp"])
+        try:
+            response = response_for(rpc, {"id": "quiet-ui", "type": "get_ui_settings"})
+            check(response.get("success") is True, f"get_ui_settings {response!r}")
+            return response.get("data", {}).get("quietStartup")
+        finally:
+            rpc.close()
+
+    def startup_stderr(extra_args: list[str]) -> str:
+        result = subprocess.run(
+            [binary, "--mode", "rpc", "--agent-dir", agent_dir, "--no-session",
+             "--no-extensions", "--no-mcp", *extra_args],
+            cwd=work_dir,
+            input="",
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=60,
+        )
+        check(result.returncode == 0,
+              f"quietStartup rpc rc={result.returncode} {result.stderr!r}")
+        return result.stderr
+
+    try:
+        write_quiet(False)
+        check(ui_quiet() is False, "quietStartup=false should report false")
+        write_quiet("header")
+        check(ui_quiet() == "header", 'quietStartup="header" should report "header"')
+        write_quiet(True)
+        check(ui_quiet() is True, "quietStartup=true should report true")
+
+        # --verbose wins over quietStartup and still prints the startup details.
+        verbose_stderr = startup_stderr(["--verbose"])
+        check(any(line.startswith("pi-cpp: startup:") for line in verbose_stderr.splitlines()),
+              f"--verbose must print startup details despite quietStartup=true {verbose_stderr!r}")
+        check("quietStartup" not in verbose_stderr,
+              f"valid quietStartup must not warn {verbose_stderr!r}")
+        quiet_stderr = startup_stderr([])
+        check("pi-cpp: startup:" not in quiet_stderr,
+              f"quietStartup=true must stay silent without --verbose {quiet_stderr!r}")
+
+        # Invalid values fall back to the default (false) with a diagnostic.
+        write_quiet("yes")
+        invalid_stderr = startup_stderr([])
+        check("pi-cpp: settings:" in invalid_stderr and "quietStartup" in invalid_stderr,
+              f"invalid quietStartup diagnostic {invalid_stderr!r}")
+        check(ui_quiet() is False, "invalid quietStartup should fall back to false")
+
+        write_quiet(1)
+        numeric_stderr = startup_stderr([])
+        check("quietStartup" in numeric_stderr,
+              f"numeric quietStartup diagnostic {numeric_stderr!r}")
+        check(ui_quiet() is False, "numeric quietStartup should fall back to false")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_hide_thinking_and_skill_commands(binary: str, server: MockServer) -> None:
+    """`hideThinkingBlock` (default false) and `enableSkillCommands` (default true)."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-thinking-skills-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(os.path.join(work_dir, ".pi", "skills", "demo"))
+    write_config(agent_dir, server.port)
+    with open(os.path.join(work_dir, ".pi", "skills", "demo", "SKILL.md"), "w",
+              encoding="utf-8") as handle:
+        handle.write("---\nname: demo\ndescription: Demo skill for settings tests.\n---\n"
+                     "Follow these demo instructions.\n")
+    settings_path = os.path.join(agent_dir, "settings.json")
+
+    def write_settings(value: dict[str, Any]) -> None:
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            json.dump(value, handle)
+
+    def ui_data(rpc: RpcProc) -> dict[str, Any]:
+        response = response_for(rpc, {"id": "ts-ui", "type": "get_ui_settings"})
+        check(response.get("success") is True, f"get_ui_settings {response!r}")
+        return response.get("data", {})
+
+    def command_names(rpc: RpcProc) -> set[str]:
+        response = response_for(rpc, {"id": "ts-cmds", "type": "get_commands"})
+        check(response.get("success") is True, f"get_commands {response!r}")
+        return {command.get("name") for command in response.get("data", {}).get("commands", [])}
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                  extra_args=["--approve", "--no-extensions", "--no-mcp"])
+    try:
+        ui = ui_data(rpc)
+        check(ui.get("hideThinkingBlock") is False, f"default hideThinkingBlock {ui!r}")
+        names = command_names(rpc)
+        check("skill:demo" in names, f"default skill command missing {sorted(names)!r}")
+
+        # Live updates through the /settings path (update_settings).
+        response = response_for(rpc, {"id": "ts-set", "type": "update_settings",
+                                      "patch": {"hideThinkingBlock": True,
+                                                "enableSkillCommands": False}})
+        check(response.get("success") is True, f"update_settings {response!r}")
+        summary = response.get("data", {})
+        check(summary.get("hideThinkingBlock") is True and
+              summary.get("enableSkillCommands") is False,
+              f"update_settings summary {summary!r}")
+        check(ui_data(rpc).get("hideThinkingBlock") is True, "hideThinkingBlock applied live")
+        names = command_names(rpc)
+        check("skill:demo" not in names, f"skills hidden from discovery {sorted(names)!r}")
+
+        # Discovery off does not block manual `/skill:name` expansion (upstream parity).
+        rpc.send({"id": "ts-prompt", "type": "prompt", "message": "/skill:demo still works"})
+        response, _ = rpc.wait_response("ts-prompt")
+        check(response.get("success") is True, f"manual skill prompt {response!r}")
+        expanded = ""
+        while True:
+            record = rpc.next_record(8.0)
+            if record.get("type") == "message_start" and \
+                    record.get("message", {}).get("role") == "user":
+                expanded = content_text(record["message"].get("content"))
+            if record.get("type") == "agent_settled":
+                break
+        check('<skill name="demo"' in expanded and "still works" in expanded,
+              f"manual skill expansion while disabled {expanded!r}")
+
+        with open(settings_path, "r", encoding="utf-8") as handle:
+            persisted = json.load(handle)
+        check(persisted.get("hideThinkingBlock") is True and
+              persisted.get("enableSkillCommands") is False,
+              f"settings persisted {persisted!r}")
+
+        response = response_for(rpc, {"id": "ts-bad", "type": "update_settings",
+                                      "patch": {"hideThinkingBlock": "yes"}})
+        check(response.get("success") is False and "hideThinkingBlock" in response.get("error", ""),
+              f"invalid hideThinkingBlock patch {response!r}")
+        response = response_for(rpc, {"id": "ts-bad2", "type": "update_settings",
+                                      "patch": {"enableSkillCommands": 1}})
+        check(response.get("success") is False and "enableSkillCommands" in response.get("error", ""),
+              f"invalid enableSkillCommands patch {response!r}")
+
+        response_for(rpc, {"id": "ts-set2", "type": "update_settings",
+                           "patch": {"hideThinkingBlock": False, "enableSkillCommands": True}})
+        check(ui_data(rpc).get("hideThinkingBlock") is False, "hideThinkingBlock re-applied live")
+        check("skill:demo" in command_names(rpc), "skill commands restored")
+    finally:
+        rpc.close()
+
+    # settings.json paths: valid values, deprecated nested form, invalid diagnostics.
+    def config_ui() -> tuple[dict[str, Any], set[str]]:
+        probe = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                        extra_args=["--approve", "--no-extensions", "--no-mcp"])
+        try:
+            return ui_data(probe), command_names(probe)
+        finally:
+            probe.close()
+
+    def startup_stderr() -> str:
+        result = subprocess.run(
+            [binary, "--mode", "rpc", "--agent-dir", agent_dir, "--no-session", "--approve",
+             "--no-extensions", "--no-mcp"],
+            cwd=work_dir,
+            input="",
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=60,
+        )
+        check(result.returncode == 0, f"settings rpc rc={result.returncode} {result.stderr!r}")
+        return result.stderr
+
+    try:
+        write_settings({"hideThinkingBlock": True, "enableSkillCommands": False})
+        ui, names = config_ui()
+        check(ui.get("hideThinkingBlock") is True, "settings hideThinkingBlock=true")
+        check("skill:demo" not in names, "settings disable skill commands")
+
+        write_settings({"skills": {"enableSkillCommands": False}})
+        ui, names = config_ui()
+        check(ui.get("hideThinkingBlock") is False, "default hideThinkingBlock from settings")
+        check("skill:demo" not in names, "deprecated skills.enableSkillCommands honoured")
+
+        write_settings({"hideThinkingBlock": "yes"})
+        stderr = startup_stderr()
+        check("pi-cpp: settings:" in stderr and "hideThinkingBlock" in stderr,
+              f"invalid hideThinkingBlock diagnostic {stderr!r}")
+        check(config_ui()[0].get("hideThinkingBlock") is False,
+              "invalid hideThinkingBlock falls back to false")
+
+        write_settings({"enableSkillCommands": "yes"})
+        stderr = startup_stderr()
+        check("enableSkillCommands" in stderr,
+              f"invalid enableSkillCommands diagnostic {stderr!r}")
+        check("skill:demo" in config_ui()[1],
+              "invalid enableSkillCommands falls back to true")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_import_session_rpc_and_scoped_models(binary: str, server: MockServer) -> None:
+    """`import_session` RPC (shared with `pi-cpp import`) and `enabledModels` scope."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-import-scope-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    models_path = os.path.join(agent_dir, "models.json")
+    with open(models_path, "r", encoding="utf-8") as handle:
+        models = json.load(handle)
+    extra_model = dict(models["providers"]["mock"]["models"][0])
+    extra_model["id"] = "mock-model-2"
+    extra_model["name"] = "Mock Model 2"
+    models["providers"]["mock"]["models"].append(extra_model)
+    with open(models_path, "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+
+    source = os.path.join(temp, "source-session.jsonl")
+    records = [
+        {"type": "session", "version": 3, "id": "rpc-import-0001",
+         "timestamp": "2026-03-04T05:06:07.000Z", "cwd": work_dir},
+        {"type": "message", "id": "u1", "parentId": None,
+         "timestamp": "2026-03-04T05:06:08.000Z",
+         "message": {"role": "user", "content": [{"type": "text", "text": "RPC import"}],
+                     "timestamp": 1770000000000}},
+    ]
+    with open(source, "w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                  extra_args=["--no-extensions", "--no-mcp"])
+    try:
+        response = response_for(rpc, {"id": "imp-1", "type": "import_session", "path": source})
+        check(response.get("success") is True, f"import_session {response!r}")
+        data = response.get("data", {})
+        check(data.get("id") == "rpc-import-0001" and data.get("cwd") == work_dir and
+              data.get("entries") == 1, f"import_session data {data!r}")
+        check(os.path.isfile(data.get("path", "")), f"imported file {data.get('path')!r}")
+
+        response = response_for(rpc, {"id": "imp-2", "type": "import_session", "path": source})
+        check(response.get("success") is False and "already exists" in response.get("error", ""),
+              f"duplicate import {response!r}")
+        response = response_for(rpc, {"id": "imp-3", "type": "import_session",
+                                      "path": os.path.join(temp, "missing.jsonl")})
+        check(response.get("success") is False and "file not found" in response.get("error", ""),
+              f"missing import {response!r}")
+        response = response_for(rpc, {"id": "imp-4", "type": "import_session", "path": ""})
+        check(response.get("success") is False, f"empty import path {response!r}")
+
+        # enabledModels scopes the model list (Ctrl+P cycling source).
+        response = response_for(rpc, {"id": "scope-1", "type": "update_settings",
+                                      "patch": {"enabledModels": ["mock/mock-model"]}})
+        check(response.get("success") is True, f"enabledModels patch {response!r}")
+        check(response.get("data", {}).get("enabledModels") == ["mock/mock-model"],
+              f"enabledModels summary {response.get('data')!r}")
+        available = response_for(rpc, {"id": "scope-2", "type": "get_available_models"})
+        scoped = available.get("data", {}).get("models", [])
+        check(len(scoped) == 1 and scoped[0].get("id") == "mock-model",
+              f"scoped models {scoped!r}")
+
+        response = response_for(rpc, {"id": "scope-3", "type": "update_settings",
+                                      "patch": {"enabledModels": []}})
+        check(response.get("success") is True and
+              response.get("data", {}).get("enabledModels") == [],
+              f"clear enabledModels {response!r}")
+        available = response_for(rpc, {"id": "scope-4", "type": "get_available_models"})
+        check(len(available.get("data", {}).get("models", [])) == 2,
+              f"unscoped models {available.get('data')!r}")
+
+        response = response_for(rpc, {"id": "scope-5", "type": "update_settings",
+                                      "patch": {"enabledModels": "mock/mock-model"}})
+        check(response.get("success") is False and
+              "enabledModels" in response.get("error", ""), f"invalid scope {response!r}")
+
+        response = response_for(rpc, {"id": "ed-1", "type": "update_settings",
+                                      "patch": {"externalEditor": "vim -n"}})
+        check(response.get("success") is True and
+              response.get("data", {}).get("externalEditor") == "vim -n",
+              f"externalEditor patch {response!r}")
+        settings = response_for(rpc, {"id": "ed-2", "type": "get_ui_settings"})
+        check(settings.get("data", {}).get("externalEditor") == "vim -n",
+              f"externalEditor ui settings {settings!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_pi_messages_provider(binary: str, server: MockServer) -> None:
+    """`--provider radius` (api pi-messages) streams end to end."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-pi-messages-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    models = {
+        "providers": {
+            "radius": {
+                "name": "Radius",
+                "baseUrl": f"http://127.0.0.1:{server.port}/pi-messages",
+                "api": "pi-messages",
+                "authScheme": "bearer",
+                "models": [
+                    {
+                        "id": "clef-chat",
+                        "name": "Clef Chat",
+                        "api": "pi-messages",
+                        "reasoning": False,
+                        "contextWindow": 200000,
+                        "maxTokens": 1000,
+                        "input": ["text"],
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                        "type": "chat",
+                    }
+                ],
+            }
+        }
+    }
+    with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+    with open(os.path.join(agent_dir, "auth.json"), "w", encoding="utf-8") as handle:
+        json.dump({"radius": {"type": "api_key", "key": "test-pi-messages-key"}}, handle)
+    with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as handle:
+        json.dump({"defaultProvider": "radius", "defaultModel": "clef-chat"}, handle)
+    try:
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--provider", "radius", "--model", "clef-chat",
+                                  "--no-extensions", "--no-mcp"])
+        try:
+            events = prompt_and_collect(rpc, "pm-e2e", "PIMESSAGES_E2E probe")
+            text = "".join(
+                content_text(message.get("content"))
+                for event in events
+                for message in [event.get("message") or {}]
+                if event.get("type") == "message_end" and message.get("role") == "assistant"
+            )
+            check("hello radius" in text, f"pi-messages assistant text {text!r} {events[-3:]!r}")
+            settled = events[-1] if events else {}
+            check(settled.get("type") == "agent_settled" and settled.get("aborted") is False,
+                  f"pi-messages settled {settled!r}")
+        finally:
+            rpc.close()
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_package_command_aliases(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-pkg-alias-")
+    agent_dir = os.path.join(temp, "agent")
+    os.makedirs(agent_dir)
+    try:
+        def run(args: list[str]) -> subprocess.CompletedProcess:
+            return subprocess.run([binary, *args, "--agent-dir", agent_dir],
+                                  cwd=temp, input="", capture_output=True, text=True,
+                                  env=dict(os.environ), timeout=60)
+
+        top_list = run(["list"])
+        nested_list = run(["packages", "list"])
+        check(top_list.returncode == 0, f"pi-cpp list rc={top_list.returncode} {top_list.stderr!r}")
+        check(nested_list.returncode == 0,
+              f"pi-cpp packages list rc={nested_list.returncode} {nested_list.stderr!r}")
+        check(top_list.stdout == nested_list.stdout,
+              f"top-level list output matches packages list {top_list.stdout!r} vs {nested_list.stdout!r}")
+        for alias in ("install", "remove", "uninstall", "update"):
+            result = run([alias, "--help"])
+            check(result.returncode == 0 and "packages" in result.stdout.lower(),
+                  f"pi-cpp {alias} --help rc={result.returncode} out={result.stdout[:120]!r}")
+    finally:
         shutil.rmtree(temp, ignore_errors=True)
 
 
@@ -10141,6 +10693,168 @@ def test_agent_packages_manager(binary: str, server: MockServer) -> None:
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def test_tui_external_editor_and_commands(binary: str, server: MockServer) -> None:
+    """Ctrl+G external editor (settings > $VISUAL > $EDITOR) and the new builtin commands."""
+    import pty
+
+    temp = tempfile.mkdtemp(prefix="pi-cpp-tui-editor-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    with open(settings_path, encoding="utf-8") as handle:
+        base_settings = json.load(handle)
+
+    edit_script = os.path.join(temp, "edit.sh")
+    with open(edit_script, "w", encoding="utf-8") as handle:
+        handle.write("#!/bin/sh\nprintf 'EDITED' >> \"$1\"\n")
+    os.chmod(edit_script, 0o755)
+    fail_script = os.path.join(temp, "fail.sh")
+    with open(fail_script, "w", encoding="utf-8") as handle:
+        handle.write("#!/bin/sh\nexit 7\n")
+    os.chmod(fail_script, 0o755)
+    keep_script = os.path.join(temp, "keep.sh")
+    with open(keep_script, "w", encoding="utf-8") as handle:
+        handle.write("#!/bin/sh\nexit 0\n")
+    os.chmod(keep_script, 0o755)
+
+    def spawn(settings: dict[str, Any] | None, extra_env: dict[str, str] | None = None):
+        if settings is None:
+            if os.path.exists(settings_path):
+                os.remove(settings_path)
+        else:
+            with open(settings_path, "w", encoding="utf-8") as handle:
+                json.dump({**base_settings, **settings}, handle)
+        master, slave = pty.openpty()
+        env = dict(os.environ, TERM="xterm-256color")
+        env.pop("VISUAL", None)
+        env.pop("EDITOR", None)
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.Popen(
+            [binary, "--agent-dir", agent_dir, "--no-session", "--no-extensions", "--no-mcp"],
+            cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+        os.close(slave)
+        output = bytearray()
+
+        def drain(seconds: float = 0.15) -> None:
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.05)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                output.extend(chunk)
+
+        def wait_for(text: str, timeout: float = 10.0) -> bool:
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                drain(0.1)
+                if text in output.decode("utf-8", "replace"):
+                    return True
+            return False
+
+        return master, proc, output, drain, wait_for
+
+    def quit_tui(master, proc, drain) -> None:
+        try:
+            os.write(master, b"\x1b")
+            drain(0.2)
+            os.write(master, b"\x03")
+            drain(0.2)
+            os.write(master, b"\x03")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            check(False, "TUI did not exit after Ctrl+C")
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        check(proc.returncode == 0, f"TUI exit code {proc.returncode}")
+
+    try:
+        # settings `externalEditor` wins; edited text is loaded back into the prompt.
+        master, proc, output, drain, wait_for = spawn({"externalEditor": edit_script})
+        try:
+            check(wait_for("pi-cpp"), f"TUI start {bytes(output)[-500:]!r}")
+            os.write(master, b"hello")
+            drain(0.2)
+            os.write(master, b"\x07")  # Ctrl+G
+            check(wait_for("Launching external editor:"),
+                  f"external editor launch {bytes(output)[-800:]!r}")
+            check(wait_for("helloEDITED"), f"edited prompt loaded {bytes(output)[-800:]!r}")
+
+            # /changelog without a CHANGELOG.md matches upstream's empty result.
+            os.write(master, b"\x03")
+            drain(0.3)
+            os.write(master, b"/changelog\r")
+            check(wait_for("No changelog entries found."),
+                  f"/changelog {bytes(output)[-800:]!r}")
+            os.write(master, b"/hotkeys\r")
+            check(wait_for("Keyboard Shortcuts") and wait_for("ctrl+g"),
+                  f"/hotkeys {bytes(output)[-1200:]!r}")
+            os.write(master, b"/import\r")
+            check(wait_for("Usage: /import <session.jsonl>"),
+                  f"/import usage {bytes(output)[-800:]!r}")
+            os.write(master, b"/scoped-models\r")
+            check(wait_for("Enable Models for Cycling"),
+                  f"/scoped-models selector {bytes(output)[-800:]!r}")
+            os.write(master, b"\x1b")
+            drain(0.3)
+        finally:
+            quit_tui(master, proc, drain)
+
+        # Non-zero editor exit keeps the prompt unchanged.
+        master, proc, output, drain, wait_for = spawn({"externalEditor": fail_script})
+        try:
+            check(wait_for("pi-cpp"), f"TUI start {bytes(output)[-500:]!r}")
+            os.write(master, b"keep-me")
+            drain(0.2)
+            os.write(master, b"\x07")
+            check(wait_for("External editor exited with code 7"),
+                  f"editor failure notice {bytes(output)[-800:]!r}")
+            check(wait_for("keep-me"), f"prompt kept after failure {bytes(output)[-800:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+
+        # Successful editor that changed nothing reports "Prompt unchanged.".
+        master, proc, output, drain, wait_for = spawn({"externalEditor": keep_script})
+        try:
+            check(wait_for("pi-cpp"), f"TUI start {bytes(output)[-500:]!r}")
+            os.write(master, b"same")
+            drain(0.2)
+            os.write(master, b"\x07")
+            check(wait_for("Prompt unchanged."), f"unchanged notice {bytes(output)[-800:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+
+        # Without `externalEditor`, $VISUAL is used before $EDITOR.
+        master, proc, output, drain, wait_for = spawn(
+            None, {"VISUAL": edit_script, "EDITOR": fail_script})
+        try:
+            check(wait_for("pi-cpp"), f"TUI start {bytes(output)[-500:]!r}")
+            os.write(master, b"env")
+            drain(0.2)
+            os.write(master, b"\x07")
+            check(wait_for("envEDITED"), f"$VISUAL fallback {bytes(output)[-800:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def test_tui_bridge(binary: str, server: MockServer) -> None:
     import fcntl
     import pty
@@ -10299,6 +11013,10 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
         os.write(master, b"/settings\r")
         check(wait_for("Effective Settings", 10.0), f"TUI /settings panel: {bytes(output)[-800:]!r}")
         check(wait_for("Auto-compact:", 10.0), f"TUI /settings editable rows: {bytes(output)[-800:]!r}")
+        check(wait_for("Hide thinking block:", 10.0),
+              f"TUI /settings hideThinkingBlock row: {bytes(output)[-800:]!r}")
+        check(wait_for("Skill commands:", 10.0),
+              f"TUI /settings enableSkillCommands row: {bytes(output)[-800:]!r}")
         # Edit Auto-compact (third editable row): toggle false, then true (persisted).
         settings_path = os.path.join(agent_dir, "settings.json")
         os.write(master, b"\x1b[B\x1b[B\r")
@@ -10588,6 +11306,27 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
             stored = json.load(handle)
         check(stored.get("mock") == {"type": "api_key", "key": "tui-login-key"},
               f"TUI login API key credential: {stored.get('mock')!r}")
+        drain(0.3)
+
+        # hideThinkingBlock: Ctrl+T toggles and persists it (upstream app.thinking.toggle).
+        os.write(master, b"\x14")
+        check(wait_for("Thinking blocks: hidden", 10.0),
+              f"TUI thinking toggle notice: {bytes(output)[-800:]!r}")
+        deadline = time.time() + 5
+        hidden_value = None
+        while time.time() < deadline:
+            try:
+                with open(settings_path, encoding="utf-8") as handle:
+                    hidden_value = json.load(handle).get("hideThinkingBlock")
+            except Exception:
+                hidden_value = None
+            if hidden_value is True:
+                break
+            drain(0.1)
+        check(hidden_value is True, f"TUI thinking toggle persisted: {hidden_value!r}")
+        os.write(master, b"\x14")
+        check(wait_for("Thinking blocks: visible", 10.0),
+              f"TUI thinking toggle back: {bytes(output)[-800:]!r}")
         drain(0.3)
 
         os.write(master, b"\x03")
@@ -11152,7 +11891,8 @@ function record(name, event) {
 export default function (pi) {
   for (const name of ["session_start", "session_shutdown", "agent_start", "agent_end",
     "turn_start", "turn_end", "message_start", "message_end",
-    "model_changed", "thinking_level_changed"]) {
+    "model_changed", "thinking_level_changed",
+    "model_select", "thinking_level_select", "project_trust"]) {
     pi.on(name, async (event) => { record(name, event); });
   }
   pi.registerTool({
@@ -11213,6 +11953,10 @@ def test_extension_event_api(binary: str, server: MockServer) -> None:
                 check(params.get("reason") == "startup" and
                       params.get("cwd") == work_dir and
                       params.get("sessionId"), f"session_start payload {startup!r}")
+            trust_event = wait_event(lambda r: r.get("event") == "project_trust")
+            check(trust_event is not None and
+                  trust_event.get("params", {}).get("cwd") == work_dir,
+                  f"project_trust event {trust_event!r}")
 
             prompt_and_collect(rpc, "ev-1", "EVENT_PROBE_ONE")
             agent_start = wait_event(lambda r: r.get("event") == "agent_start")
@@ -11235,12 +11979,22 @@ def test_extension_event_api(binary: str, server: MockServer) -> None:
                   model_event.get("params", {}).get("model") == "reason-model" and
                   model_event.get("params", {}).get("provider") == "mock",
                   f"model_changed event {model_event!r}")
+            select_event = wait_event(lambda r: r.get("event") == "model_select")
+            select_params = (select_event or {}).get("params", {})
+            check((select_params.get("model") or {}).get("id") == "reason-model" and
+                  (select_params.get("previousModel") or {}).get("id") == "mock-model" and
+                  select_params.get("source") == "set",
+                  f"model_select event {select_event!r}")
             r = response_for(rpc, {"id": "ev-t1", "type": "set_thinking_level", "level": "high"})
             check(r.get("success") is True, f"set_thinking event trigger {r!r}")
             thinking_event = wait_event(lambda r: r.get("event") == "thinking_level_changed")
             check(thinking_event is not None and
                   thinking_event.get("params", {}).get("level") == "high",
                   f"thinking_level_changed event {thinking_event!r}")
+            level_select = wait_event(lambda r: r.get("event") == "thinking_level_select")
+            check((level_select or {}).get("params", {}).get("level") == "high" and
+                  (level_select.get("params", {}) or {}).get("previousLevel") is not None,
+                  f"thinking_level_select event {level_select!r}")
 
             r = response_for(rpc, {"id": "ev-r1", "type": "reload"})
             check(r.get("success") is True, f"reload event trigger {r!r}")
@@ -13177,7 +13931,7 @@ export default function (pi) {
 
     try:
         run_checks(["--extension-runtime", "quickjs"], False)
-        if shutil.which("node"):
+        if node_runtime_available():
             run_checks(["--extension-runtime", "node"], True)
             run_checks(["--extension-runtime", "auto"], True)
             run_checks([], True)  # default auto honors pi.runtime == "node"
@@ -13209,7 +13963,7 @@ export default function (pi) {
 """)
     try:
         # Default auto: QuickJS fails on node:http2, then system Node fallback loads it.
-        if shutil.which("node"):
+        if node_runtime_available():
             rpc = RpcProc(binary, agent_dir, work_dir, no_session=False,
                           extra_args=["--approve"])
             try:
@@ -14974,6 +15728,14 @@ def main() -> int:
         test_llm_compaction_and_overflow(binary, server)
         test_extension_host(binary, server)
         test_extension_commands_and_ui(binary, server)
+        test_cli_extension_resources(binary, server)
+        test_verbose_startup_details(binary, server)
+        test_quiet_startup(binary, server)
+        test_hide_thinking_and_skill_commands(binary, server)
+        test_import_session_rpc_and_scoped_models(binary, server)
+        test_tui_external_editor_and_commands(binary, server)
+        test_pi_messages_provider(binary, server)
+        test_package_command_aliases(binary, server)
         test_pi_ext_quickjs(binary, server)
         test_pi_ext_advanced(binary, server)
         test_pi_ext_flags_shortcuts_active_labels(binary, server)

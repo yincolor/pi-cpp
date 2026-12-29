@@ -29,8 +29,23 @@ const char* kMainScript = R"NODEJS("use strict";
 const fs = require("node:fs");
 const path = require("node:path");
 const { Worker, MessageChannel } = require("node:worker_threads");
+const nodeModule = require("node:module");
 const configPath = process.argv[2];
 function sendJson(frame) { process.stdout.write(JSON.stringify(frame) + "\n"); }
+// The worker installs synchronous module resolve/load hooks, which exist only in
+// Node >= 22.15. Refuse early with a readable diagnostic instead of failing with
+// "registerHooks is not a function" inside the worker.
+if (typeof nodeModule.registerHooks !== "function") {
+  sendJson({
+    t: "fatal",
+    error: {
+      message:
+        "Node extension runtime requires Node >= 22.15 (module.registerHooks is unavailable in " +
+        process.version + "); use --extension-runtime quickjs or upgrade Node",
+    },
+  });
+  process.exit(1);
+}
 const ctl = new Int32Array(new SharedArrayBuffer(4));
 const replies = new MessageChannel();
 const worker = new Worker(path.join(__dirname, "worker.cjs"), {
@@ -100,7 +115,17 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { parentPort, workerData, receiveMessageOnPort } = require("node:worker_threads");
 const nodeModule = require("node:module");
-const { registerHooks, isBuiltin } = nodeModule;
+const registerHooks = typeof nodeModule.registerHooks === "function" ? nodeModule.registerHooks : null;
+const isBuiltin =
+  typeof nodeModule.isBuiltin === "function"
+    ? nodeModule.isBuiltin
+    : (name) => typeof name === "string" && name.startsWith("node:");
+if (!registerHooks) {
+  throw new Error(
+    "Node extension runtime requires Node >= 22.15 (module.registerHooks is unavailable in " +
+      process.version + ")",
+  );
+}
 const { fileURLToPath } = require("node:url");
 const config = JSON.parse(fs.readFileSync(workerData.configPath, "utf8"));
 const ctl = workerData.ctl;

@@ -520,10 +520,16 @@ CliOptions parseCli(int argc, char** argv) {
       options.extensionRuntime = argv[++i];
     } else if (arg == "--extension-runtime") {
       options.extensionRuntime = "invalid";
+    } else if ((arg == "--extension" || arg == "-e") && i + 1 < argc) {
+      options.extensionPaths.push_back(argv[++i]);
     } else if (arg == "--no-extensions" || arg == "-ne") {
       options.noExtensions = true;
     } else if (arg == "--no-mcp") {
       options.noMcp = true;
+    } else if (arg == "--offline") {
+      options.offline = true;
+    } else if (arg == "--verbose") {
+      options.verbose = true;
     } else if (arg == "--approve" || arg == "-a") {
       options.projectTrustOverride = true;
     } else if (arg == "--no-approve" || arg == "-na") {
@@ -1163,6 +1169,7 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
   config.noSession = options.noSession;
   config.noExtensions = options.noExtensions;
   config.noMcp = options.noMcp;
+  config.verbose = options.verbose;
   config.noSkills = options.noSkills;
   config.noPromptTemplates = options.noPromptTemplates;
   config.noContextFiles = options.noContextFiles;
@@ -1659,6 +1666,62 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     if (const std::string runtime = settings.stringOr("extensionRuntime"); !runtime.empty()) {
       config.extensionRuntime = runtime;
     }
+    if (const Json* hide = settings.find("hideThinkingBlock")) {
+      if (hide->isBool()) {
+        config.hideThinkingBlock = hide->asBool();
+      } else {
+        std::string rendered = hide->dump();
+        if (rendered.size() > 60) rendered = rendered.substr(0, 60) + "...";
+        config.hideThinkingBlock = false;
+        config.settingsDiagnostics.push_back(
+            std::string("hideThinkingBlock: expected a boolean, got ") + rendered + " in " +
+            (isProject ? "project settings.json" : "settings.json") + "; using false");
+      }
+    }
+    const Json* enableSkills = settings.find("enableSkillCommands");
+    if (!enableSkills) {
+      // Deprecated object form `skills: { enableSkillCommands }` (upstream migrates it).
+      if (const Json* legacy = settings.find("skills"); legacy && legacy->isObject()) {
+        enableSkills = legacy->find("enableSkillCommands");
+      }
+    }
+    if (enableSkills) {
+      if (enableSkills->isBool()) {
+        config.enableSkillCommands = enableSkills->asBool();
+      } else {
+        std::string rendered = enableSkills->dump();
+        if (rendered.size() > 60) rendered = rendered.substr(0, 60) + "...";
+        config.enableSkillCommands = true;
+        config.settingsDiagnostics.push_back(
+            std::string("enableSkillCommands: expected a boolean, got ") + rendered + " in " +
+            (isProject ? "project settings.json" : "settings.json") + "; using true");
+      }
+    }
+    if (const Json* editor = settings.find("externalEditor"); editor && editor->isString()) {
+      const std::string value = editor->asString();
+      size_t begin = 0;
+      while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin]))) ++begin;
+      size_t end = value.size();
+      while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) --end;
+      config.externalEditor = value.substr(begin, end - begin);
+    }
+    if (const Json* quiet = settings.find("quietStartup")) {
+      if (quiet->isBool()) {
+        config.quietStartup = quiet->asBool() ? QuietStartup::All : QuietStartup::Off;
+      } else if (quiet->isString() && quiet->asString() == "header") {
+        config.quietStartup = QuietStartup::Header;
+      } else {
+        // Upstream (`SettingsManager.getQuietStartup`) falls back to the default
+        // `false` for every other value; report it so the typo is diagnosable.
+        std::string rendered = quiet->dump();
+        if (rendered.size() > 60) rendered = rendered.substr(0, 60) + "...";
+        config.quietStartup = QuietStartup::Off;
+        config.settingsDiagnostics.push_back(
+            std::string("quietStartup: expected true, false, or \"header\", got ") + rendered +
+            " in " + (isProject ? "project settings.json" : "settings.json") +
+            "; using false");
+      }
+    }
     std::string steering = settings.stringOr("steeringMode");
     if (steering == "all") config.steeringMode = pi::agent::QueueMode::All;
     else if (steering == "one-at-a-time") config.steeringMode = pi::agent::QueueMode::OneAtATime;
@@ -1916,6 +1979,31 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
   };
   if (userSettingsLoaded) applySettings(userSettings, false);
   if (config.projectTrusted && projectSettingsLoaded) applySettings(projectSettings, true);
+
+  // `-e/--extension` resources: pi treats them as temporary-scope sources.
+  // Relative paths resolve against the cwd (not `.pi`), `builtin:<name>` names
+  // a built-in extension, and explicit resources load even with --no-extensions.
+  for (const auto& rawEntry : options.extensionPaths) {
+    const std::string entry = trimValue(rawEntry);
+    if (entry.empty()) continue;
+    if (entry.rfind("builtin:", 0) == 0) {
+      const std::string name = entry.substr(8);
+      if (name == "mcp" || name == "llama.cpp" || name == "codemode" || name == "tool-search") {
+        config.explicitBuiltinExtensions.insert(name);
+      } else {
+        config.extensionDiagnostics.push_back("Unknown built-in extension: " + entry);
+      }
+      continue;
+    }
+    fs::path path(expandHomeValue(entry));
+    if (path.is_relative()) path = fs::path(config.cwd) / path;
+    path = path.lexically_normal();
+    std::error_code pathEc;
+    if (!fs::exists(path, pathEc)) {
+      config.extensionDiagnostics.push_back("Extension path does not exist: " + path.string());
+    }
+    config.cliExtensionPaths.push_back(path.string());
+  }
   {
     const fs::path keybindingsPath = fs::path(config.agentDir) / "keybindings.json";
     if (fs::exists(keybindingsPath)) {
@@ -2531,6 +2619,15 @@ bool builtinExtensionEnabled(const RuntimeConfig& config, const std::string& nam
   const auto it = config.builtinExtensionToggles.find(name);
   if (it != config.builtinExtensionToggles.end()) return it->second;
   return true;
+}
+
+bool builtinExtensionActive(const RuntimeConfig& config, const std::string& name) {
+  // --no-mcp disables the mcp built-in even when it is named explicitly, matching
+  // pi's disabledBuiltinExtensions filter.
+  if (name == "mcp" && config.noMcp) return false;
+  if (config.explicitBuiltinExtensions.count(name)) return true;
+  if (config.noExtensions) return false;
+  return builtinExtensionEnabled(config, name);
 }
 
 bool isBuiltinToolName(const std::string& name) {

@@ -282,6 +282,8 @@ import * as aiProvidersFaux from "@earendil-works/pi-ai/providers/faux";
 import * as aiProvidersAnthropic from "@earendil-works/pi-ai/providers/anthropic";
 import * as aiProvidersOpenAI from "@earendil-works/pi-ai/providers/openai";
 import * as aiProvidersOpenRouter from "@earendil-works/pi-ai/providers/openrouter";
+import * as aiProvidersGroq from "@earendil-works/pi-ai/providers/groq";
+import * as aiProvidersModelData from "@earendil-works/pi-ai/providers/model-data-generated-at";
 import * as aiProvidersRadius from "@earendil-works/pi-ai/providers/radius-config";
 import * as aiProvidersCompatSchema from "@earendil-works/pi-ai/providers/compat-schema";
 import * as aiProvidersModelSchema from "@earendil-works/pi-ai/providers/model-schema";
@@ -290,7 +292,13 @@ import * as aiBunOAuth from "@earendil-works/pi-ai/bun-oauth";
 import * as aiLlamaClassify from "@earendil-works/pi-ai/api/llama-cpp-classify.lazy";
 import * as aiTypesafeSystemOne from "@earendil-works/pi-ai/api/typesafe-system-one.lazy";
 import * as piImages from "@earendil-works/pi-images";
-import { Agent, AgentHarness, InMemorySessionRepo, runToolCall, wrapToolDefinition, streamProxy } from "@earendil-works/pi-agent-core";
+import * as durableImages from "@earendil-works/pi-durable/images";
+import * as durableImagesNode from "@earendil-works/pi-durable/images/node";
+import * as durableImagesCloudflare from "@earendil-works/pi-durable/images/cloudflare";
+import * as durablePiImages from "@earendil-works/pi-durable/images/pi-images";
+import * as durablePiImagesNode from "@earendil-works/pi-durable/images/pi-images/node";
+import * as durablePiImagesCloudflare from "@earendil-works/pi-durable/images/pi-images/cloudflare";
+import { Agent, AgentHarness, InMemorySessionRepo, runToolCall, wrapToolDefinition, streamProxy, streamSimple as agentCoreStreamSimple } from "@earendil-works/pi-agent-core";
 import { Theme, buildSessionProjection, convertToLlm, estimateTokens, shouldCompact, formatDimensionNote, parseSessionEntries, resizeImage, convertToPng, AgentSession, createAgentSession, SessionManager, ModelRuntime, DefaultResourceLoader, SettingsManager, createReadTool, loadSkills, loadSkillsFromDir, formatSkillsForPrompt, parseSkillBlock, prepareCompaction, compact, DEFAULT_COMPACTION_SETTINGS, calculateContextTokens, getLastAssistantUsage, generateSummary, generateSummaryWithUsage, generateBranchSummary, prepareBranchEntries, collectEntriesForBranchSummary, serializeConversation, ProjectTrustStore, createToolSearchExtension, createCodemodeExtension, createMcpExtension, loadMcpConfig, DefaultPackageManager, isOfflineModeEnabled, getAgentDir, createExtensionRuntime, ExtensionRunner, discoverAndLoadExtensions, loadExtensions, wrapRegisteredTool, wrapRegisteredTools, ModelRegistry, resolveCliModel, resolveModelScopeWithDiagnostics, AgentSessionRuntime, createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, generateDiffString, generateUnifiedPatch, detectSupportedImageMimeTypeFromFile, detectSupportedImageMimeType, InteractiveMode, physicalDependency } from "@earendil-works/pi-coding-agent";
 import { defineDoc, defineTask, defineSignal, SubmissionSettled, ROOT_CONVERSATION_ID, configure, Harness, createFileStorage, createRegistry, registryReader, ConversationTranscript, deliverSignal, readSignal } from "@earendil-works/pi-durable";
 import { IndexedDbStorage } from "@earendil-works/pi-durable/storage/indexeddb";
@@ -302,6 +310,12 @@ import { MemoryStorage, createMemoryStorage } from "@earendil-works/pi-durable/s
 import { JsonlStorage, JsonlCorruptionError } from "@earendil-works/pi-durable/storage/jsonl";
 import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
 import * as aiModels from "@earendil-works/pi-ai/models";
+import * as groqProviderModels from "@earendil-works/pi-ai/providers/groq.models";
+import * as radiusProviderModels from "@earendil-works/pi-ai/providers/radius.models";
+import * as anthropicProviderModels from "@earendil-works/pi-ai/providers/anthropic.models";
+import * as bedrockLegacyModule from "@earendil-works/pi-ai/bedrock-provider";
+import * as llamaClassifyLazyModule from "@earendil-works/pi-ai/api/llama-cpp-classify.lazy";
+import * as typesafeClassifyLazyModule from "@earendil-works/pi-ai/api/typesafe-system-one.lazy";
 import * as aiAbort from "@earendil-works/pi-ai/utils/abort";
 import * as aiStreamingJson from "@earendil-works/pi-ai/utils/streaming-json";
 import * as aiRetry from "@earendil-works/pi-ai/utils/retry";
@@ -1168,6 +1182,74 @@ export default function m3Extension(pi) {
         const p0FitUnchanged = await durableImagesFit.fitImages([{ type: "image", data: Buffer.from(p0FitBytes).toString("base64"), mimeType: "image/png" }], {}, p0FitProcessor);
         const p0FitChanged = await durableImagesFit.fitImages([{ type: "image", data: "AQID", mimeType: "image/jpeg" }, { type: "text", text: "t" }], {}, p0FitProcessor);
         const p0FitExtension = durableImagesFit.createFitImagesExtension(p0FitProcessor);
+        // ⑤ pi-images / pi-durable images*: scaling runs in the host image code.
+        const p0ImagePng16 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGM4ISdHEmIY1TCqYfhqAADkYgQQ60fIxgAAAABJRU5ErkJggg==";
+        const p0ImageBytes = new Uint8Array(Buffer.from(p0ImagePng16, "base64"));
+        const p0ImageLimits = { maxWidth: 8, maxHeight: 8, maxBytes: 4 * 1024 * 1024 };
+        const p0ImagePhoton = durableImages.createPhotonImages(new Uint8Array(0));
+        const p0ImagePhotonPrepared = await p0ImagePhoton.prepare(p0ImageBytes, "image/png", p0ImageLimits);
+        const p0ImageNodeProcessor = await durableImagesNode.createNodePhotonImages();
+        const p0ImageNodePrepared = await p0ImageNodeProcessor.prepare(p0ImageBytes, "image/png", p0ImageLimits);
+        const p0ImageCfPrepared = await durableImagesCloudflare.createCloudflarePhotonImages().prepare(p0ImageBytes, "image/png", p0ImageLimits);
+        const p0ImagePiPrepared = await durablePiImages.createPiImages({}, {}).prepare(p0ImageBytes, "image/png", p0ImageLimits);
+        const p0ImagePiNodePrepared = await (await durablePiImagesNode.createNodePiImages({ worker: false })).prepare(p0ImageBytes, "image/png", p0ImageLimits);
+        const p0ImagePiCfPrepared = await durablePiImagesCloudflare.createCloudflarePiImages().prepare(p0ImageBytes, "image/png", p0ImageLimits);
+        const p0ImageJobModule = await piImages.compileImages(p0ImageBytes);
+        const p0ImageJob = await piImages.openImageJob(p0ImageJobModule);
+        const p0ImageJobCheck = p0ImageJob.check(p0ImageBytes);
+        const p0ImageJobFit = p0ImageJob.fit(p0ImageBytes, 8, 8, 1);
+        p0ImageJob.shrink({ width: 4, height: 4 });
+        const p0ImageJobPng = p0ImageJob.png();
+        const p0ImageJobJpeg = p0ImageJob.jpeg(70);
+        p0ImageJob.close();
+        const p0ImageFitted = await durableImagesFit.fitImages(
+          [{ type: "image", data: p0ImagePng16, mimeType: "image/png" }], p0ImageLimits, p0ImagePhoton);
+        const p0ImageResizedOk = p0ImagePhotonPrepared && p0ImagePhotonPrepared.data !== p0ImagePng16 &&
+          p0ImagePhotonPrepared.resized && p0ImagePhotonPrepared.resized.to.width === 8 &&
+          p0ImagePhotonPrepared.resized.to.height === 8;
+        const p0ImageProcessorsOk = [p0ImageNodePrepared, p0ImageCfPrepared, p0ImagePiPrepared, p0ImagePiNodePrepared, p0ImagePiCfPrepared]
+          .every((prepared) => prepared && prepared.data && prepared.data !== p0ImagePng16 && prepared.resized && prepared.resized.to.width === 8);
+        const p0ImageJobOk = p0ImageJobCheck && p0ImageJobCheck.width === 16 && p0ImageJobCheck.height === 16 &&
+          p0ImageJobFit && p0ImageJobFit.width === 8 && p0ImageJobFit.height === 8 &&
+          p0ImageJobPng instanceof Uint8Array && p0ImageJobPng.length > 0 &&
+          p0ImageJobJpeg instanceof Uint8Array && p0ImageJobJpeg.length > 0 &&
+          p0ImageJobPng.length !== p0ImageBytes.length;
+        const p0ImageFitOk = p0ImageFitted && p0ImageFitted.kind === "fitted" &&
+          p0ImageFitted.content[0] && p0ImageFitted.content[0].data !== p0ImagePng16 && p0ImageFitted.notes.length > 0;
+        // X1: `createModels()` streams through the host model runtime.
+        const p0Registry = aiModels.createModels();
+        const p0RegistryModel = { id: "missing", provider: "missing", api: "openai-completions" };
+        const p0RegistryContext = { messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] };
+        const p0RegistryMessage = await p0Registry.streamSimple(p0RegistryModel, p0RegistryContext, {}).result();
+        const p0RegistryComplete = await p0Registry.complete(p0RegistryModel, p0RegistryContext, {});
+        const p0RegistryOk = p0RegistryMessage && p0RegistryMessage.role === "assistant" &&
+          contentText(p0RegistryMessage.content) === "bridge-reply" &&
+          p0RegistryComplete && p0RegistryComplete.role === "assistant" &&
+          contentText(p0RegistryComplete.content) === "bridge-reply";
+        // X2: Bedrock legacy module and lazy classifier APIs delegate to the host.
+        const p0Bedrock = bedrockLegacyModule.bedrockProvider();
+        const p0LlamaClassifier = llamaClassifyLazyModule.llamaCppClassifyApi();
+        const p0TypesafeClassifier = typesafeClassifyLazyModule.typesafeSystemOneApi();
+        const p0LlamaAnswer = await p0LlamaClassifier.classify({ id: "x", provider: "missing", api: "llama-cpp-classify" }, { messages: [] }, {});
+        const p0BedrockOk = !!(p0Bedrock && p0Bedrock.id === "amazon-bedrock" && Array.isArray(p0Bedrock.models) &&
+          p0Bedrock.models.length > 0 && p0Bedrock.api && typeof p0Bedrock.api.streamSimple === "function");
+        const p0ClassifyOk = typeof p0LlamaClassifier.classify === "function" &&
+          typeof p0TypesafeClassifier.classify === "function" &&
+          p0LlamaAnswer && typeof p0LlamaAnswer === "object" && typeof p0LlamaAnswer.stopReason === "string";
+        // X3: generated `providers/<id>.models` catalogs.
+        const p0GroqModels = groqProviderModels.GROQ_MODELS || {};
+        const p0GroqIds = Object.keys(p0GroqModels);
+        // pi-agent-core `streamSimple()` delegates to the host model runtime too.
+        const p0AgentCoreMessage = await agentCoreStreamSimple(p0RegistryModel, p0RegistryContext, {}).result();
+        const p0AgentCoreOk = p0AgentCoreMessage && p0AgentCoreMessage.role === "assistant" &&
+          contentText(p0AgentCoreMessage.content) === "bridge-reply";
+        const p0ModelsOk = p0GroqIds.length > 0 &&
+          p0GroqIds.every((id) => p0GroqModels[id] && p0GroqModels[id].provider === "groq" &&
+            (p0GroqModels[id].type || "chat") === "chat") &&
+          Object.keys(anthropicProviderModels.ANTHROPIC_MODELS || {}).length > 0 &&
+          Object.keys(radiusProviderModels.RADIUS_MODELS || {}).length === 41 &&
+          Object.keys(radiusProviderModels.RADIUS_IMAGE_MODELS || {}).length === 11 &&
+          Object.keys(radiusProviderModels.RADIUS_CLASSIFIER_MODELS || {}).length === 8;
         const p0CfNative = new DatabaseSync(":memory:");
         const p0CfCursor = (rows) => { let idx = 0; return { next() { return idx < rows.length ? { done: false, value: rows[idx++] } : { done: true, value: undefined }; }, toArray() { return rows.slice(idx); } }; };
         const p0CfWrap = {
@@ -1442,6 +1524,8 @@ export default function m3Extension(pi) {
           aiRetry.DEFAULT_MAX_AGENT_RETRY_DELAY_MS === 60000 && aiRetry.retryDelayMs({ baseDelayMs: 1000 }, 2) === 2000 && aiRetryDelayMs({ baseDelayMs: 1000, maxAgentDelayMs: 5000 }, 3) === 4000,
           typeof aiCompat.fauxAssistantMessage === "function" && typeof aiCompat.fauxText === "function" && typeof aiCompat.fauxThinking === "function" && typeof aiCompat.fauxToolCall === "function",
           typeof aiProvidersAll.builtinProviders === "function" && Array.isArray(aiProvidersAll.builtinProviders()),
+          aiProvidersAll.getBuiltinProviders().length >= 40 && aiProvidersAll.getBuiltinModels("openai").length > 0 && aiProvidersAll.getBuiltinModels("openai").every((m) => (m.type || "chat") === "chat") && aiProvidersAll.getBuiltinImageModels("openrouter").length > 0 && aiProvidersAll.getBuiltinClassifierModels("openai").length > 0 && aiProvidersAll.getAllBuiltinModels("openai").length > aiProvidersAll.getBuiltinModels("openai").length && aiProvidersAll.getBuiltinModel("openai", aiProvidersAll.getBuiltinModels("openai")[0].id).id === aiProvidersAll.getBuiltinModels("openai")[0].id && typeof aiProvidersAll.getBuiltinModelDataGeneratedAt() === "number" && typeof aiProvidersAll.builtinModels === "function" && aiProvidersAll.builtinModels().getProviders().length === aiProvidersAll.builtinProviders().length,
+          aiProvidersGroq.groqProvider().id === "groq" && aiProvidersGroq.groqProvider().models.length > 0 && typeof aiProvidersModelData.getBuiltinModelDataGeneratedAt === "function",
           aiProvidersFaux.fauxText("x").type === "text" && typeof aiProvidersFaux.fauxProvider === "function",
           aiProvidersAnthropic.anthropicProvider().id === "anthropic" && aiProvidersOpenAI.openaiProvider().id === "openai" && typeof aiProvidersOpenRouter.personalizeOpenRouterCatalog === "function" && aiProvidersOpenRouter.openrouterProvider().id === "openrouter",
           aiProvidersRadius.DEFAULT_RADIUS_GATEWAY === "https://radius.pi.dev" && aiProvidersRadius.normalizeRadiusGatewayUrl("https://x/") === "https://x" && aiProvidersRadius.getRadiusAllModelsFromConfig("radius", { models: [{ id: "m" }], decision: [{ id: "d" }], images: [{ id: "i" }] }).length === 3,
@@ -1468,6 +1552,15 @@ export default function m3Extension(pi) {
           p0SchemaOk,
           p0TelOk,
           p0Mcp8Ok,
+          p0ImageResizedOk,
+          p0ImageProcessorsOk,
+          p0ImageJobOk,
+          p0ImageFitOk,
+          p0RegistryOk,
+          p0BedrockOk,
+          p0ClassifyOk,
+          p0AgentCoreOk,
+          p0ModelsOk,
         ];
         out.p0 = [
           p0DirLoaded.skills.length, p0DirLoaded.skills[0] && p0DirLoaded.skills[0].name,
@@ -2115,7 +2208,7 @@ export default function m3Extension(pi) {
                   ah[2].asString() == "call:ctx_tool,result:ctx_tool" && ah[3].asBool(),
               "pi-agent-core AgentHarness/InMemorySessionRepo hooks");
         const auto& p0x = parsed.at("p0_extra").asArray();
-        bool p0ExtraAllTrue = p0x.size() == 98;
+        bool p0ExtraAllTrue = p0x.size() == 109;
         for (size_t i = 0; i < p0x.size(); ++i) {
           const auto& item = p0x[i];
           if (!item.isBool() || !item.asBool()) {

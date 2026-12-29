@@ -1,5 +1,6 @@
 #include "pi_ext_host.hpp"
 #include "pi_ext_codemode_worker.hpp"
+#include "builtin_catalog.hpp"
 
 #include "pi/ai/image.hpp"
 
@@ -3316,6 +3317,56 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
     return out;
   }
   if (op == "host.snapshot") return snapshotCopy();
+  // Built-in model catalog for the pi-ai `providers/all` shim.
+  if (op == "models.catalog") return builtinCatalogSnapshot();
+  // Real image scaling for the pi-images / pi-durable image shims.
+  if (op == "images.fit") {
+    const std::string data = jsonString(params, "data");
+    std::string bytes;
+    if (data.empty() || !pi::ai::imageBase64Decode(data, &bytes)) {
+      throw std::runtime_error("images.fit: 'data' must be base64 image bytes");
+    }
+    std::string mimeType = jsonString(params, "mimeType");
+    if (mimeType.empty()) mimeType = pi::ai::detectImageMimeType(bytes);
+    const pi::ai::ImageSize declared = pi::ai::probeImageSize(bytes, mimeType);
+    Json out = Json::object();
+    if (jsonBool(params, "probe")) {
+      out.set("ok", !mimeType.empty() && declared.valid());
+      out.set("mimeType", mimeType);
+      out.set("width", declared.width);
+      out.set("height", declared.height);
+      if (mimeType.empty()) out.set("message", "Unsupported image type");
+      return out;
+    }
+    pi::ai::ImageResizeOptions options;
+    options.maxWidth = static_cast<int>(jsonInt(params, "maxWidth", options.maxWidth));
+    options.maxHeight = static_cast<int>(jsonInt(params, "maxHeight", options.maxHeight));
+    const int64_t maxBytes = jsonInt(params, "maxBytes", options.maxBytes);
+    if (maxBytes > 0) options.maxBytes = maxBytes;
+    const int64_t jpegQuality = jsonInt(params, "jpegQuality", 0);
+    if (jpegQuality > 0) options.jpegQuality = static_cast<int>(jpegQuality);
+    const std::string format = jsonString(params, "format");
+    const pi::ai::ProcessedImage result =
+        format.empty() ? pi::ai::processImage(bytes, mimeType, options)
+                       : pi::ai::processImageAs(bytes, mimeType, options, format,
+                                                static_cast<int>(jpegQuality));
+    out.set("ok", result.ok);
+    if (result.ok) {
+      out.set("data", result.data);
+      out.set("mimeType", result.mimeType);
+      out.set("width", result.width);
+      out.set("height", result.height);
+      out.set("originalWidth", result.originalWidth);
+      out.set("originalHeight", result.originalHeight);
+      out.set("resized", result.wasResized);
+      Json hints = Json::array();
+      for (const auto& hint : result.hints) hints.push(hint);
+      out.set("hints", std::move(hints));
+    } else {
+      out.set("message", result.message);
+    }
+    return out;
+  }
   if (op == "host.getAgentDir") return Json(agentDir);
   if (op == "host.getSystemPrompt") {
     const Json snapshot = snapshotCopy();
@@ -3809,9 +3860,14 @@ PiExtHost::PiExtHost(std::string cwd, std::string agentDir, bool enabled,
                      const std::vector<std::string>& excludedPaths,
                      const std::vector<std::string>& excludePatterns,
                      bool projectTrusted,
-                     const std::string& extensionRuntime)
-    : cwd_(std::move(cwd)), agentDir_(std::move(agentDir)), enabled_(enabled) {
-  if (!enabled_) return;
+                     const std::string& extensionRuntime,
+                     const std::vector<std::string>& cliPaths)
+    : cwd_(std::move(cwd)),
+      agentDir_(std::move(agentDir)),
+      enabled_(enabled),
+      cliPaths_(cliPaths) {
+  // Explicit CLI paths keep loading under --no-extensions, as in pi.
+  if (!enabled_ && cliPaths_.empty()) return;
   auto makeCore = [&]() {
     auto core = std::make_shared<Core>();
     core->cwd = cwd_;
@@ -4002,9 +4058,30 @@ std::vector<PiExtHost::Entry> PiExtHost::discoverEntries(
     const std::vector<std::string>& excludePatterns, bool projectTrusted) const {
   std::vector<Entry> entries;
   std::set<std::string> seen;
+  // Explicit `-e` paths are exempt from `extensions` exclude entries, including
+  // files discovered inside a CLI directory.
+  auto withinCliPaths = [&](const fs::path& path) {
+    if (cliPaths_.empty()) return false;
+    std::error_code absEc;
+    const fs::path abs = fs::absolute(path, absEc).lexically_normal();
+    for (const auto& root : cliPaths_) {
+      std::error_code rootEc;
+      const fs::path rootAbs = fs::absolute(fs::path(root), rootEc).lexically_normal();
+      if (abs == rootAbs) return true;
+      const fs::path rel = abs.lexically_relative(rootAbs);
+      if (!rel.empty() && rel != ".." && rel.native().rfind("..", 0) != 0 && !rel.is_absolute()) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto excludePath = [&](const fs::path& path) {
+    if (withinCliPaths(path)) return false;
+    return pathExcluded(path, excludedPaths, excludePatterns);
+  };
   auto addEntry = [&](const fs::path& rawPath, const std::string& scope, bool project) {
     if (rawPath.empty()) return;
-    if (pathExcluded(rawPath, excludedPaths, excludePatterns)) return;
+    if (excludePath(rawPath)) return;
     fs::path path = rawPath;
     std::error_code ec;
     if (fs::is_directory(path, ec)) {
@@ -4041,7 +4118,7 @@ std::vector<PiExtHost::Entry> PiExtHost::discoverEntries(
     });
     for (const auto& item : items) {
       const fs::path child = item.path();
-      if (pathExcluded(child, excludedPaths, excludePatterns)) continue;
+      if (excludePath(child)) continue;
       std::error_code cec;
       if (item.is_regular_file(cec)) {
         if (isExtensionSource(child)) addEntry(child, scope, project);
@@ -4083,7 +4160,7 @@ std::vector<PiExtHost::Entry> PiExtHost::discoverEntries(
     });
     for (const auto& item : items) {
       const fs::path path = item.path();
-      if (pathExcluded(path, excludedPaths, excludePatterns)) continue;
+      if (excludePath(path)) continue;
       std::error_code ec2;
       if (item.is_regular_file(ec2)) {
         if (isExtensionSource(path)) addEntry(path, scope, project);
@@ -4143,21 +4220,35 @@ std::vector<PiExtHost::Entry> PiExtHost::discoverEntries(
                    "migrate to .pi/extensions\n";
     }
   }
-  if (fs::is_directory(projectDir, projectEc)) {
-    if (projectTrusted) scanDirectory(projectDir, "project", true);
-    else {
-      std::cerr << "pi-cpp: extension: project .pi/extensions ignored because project is not trusted\n";
+  if (enabled_) {
+    if (fs::is_directory(projectDir, projectEc)) {
+      if (projectTrusted) scanDirectory(projectDir, "project", true);
+      else {
+        std::cerr << "pi-cpp: extension: project .pi/extensions ignored because project is not trusted\n";
+      }
+    }
+    scanDirectory(fs::path(agentDir_) / "extensions", "user", false);
+    for (const auto& extra : extraPaths) {
+      if (extra.empty()) continue;
+      fs::path path(extra);
+      std::error_code ec;
+      if (fs::is_regular_file(path, ec)) {
+        if (isExtensionSource(path)) addEntry(path, "user", false);
+      } else if (fs::is_directory(path, ec)) {
+        scanDirectory(path, "user", false);
+      }
     }
   }
-  scanDirectory(fs::path(agentDir_) / "extensions", "user", false);
-  for (const auto& extra : extraPaths) {
-    if (extra.empty()) continue;
-    fs::path path(extra);
+  // `-e/--extension` resources are temporary scope and keep loading under
+  // --no-extensions.
+  for (const auto& cliPath : cliPaths_) {
+    if (cliPath.empty()) continue;
+    fs::path path(cliPath);
     std::error_code ec;
     if (fs::is_regular_file(path, ec)) {
-      if (isExtensionSource(path)) addEntry(path, "user", false);
+      if (isExtensionSource(path)) addEntry(path, "temporary", false);
     } else if (fs::is_directory(path, ec)) {
-      scanDirectory(path, "user", false);
+      scanDirectory(path, "temporary", false);
     }
   }
   return entries;

@@ -1,7 +1,10 @@
 #include "pi_ext_virtual_modules.hpp"
 
+#include <cctype>
+#include <map>
 #include <string>
 
+#include "builtin_catalog.hpp"
 #include "pi_ext_unsupported_js.hpp"
 #include "pi_ext_node_vendor_js.hpp"
 
@@ -3696,6 +3699,30 @@ export function streamSimple(model, context, options) {
 export function stream(model, context, options) { return streamSimple(model, context, options); }
 export function completeSimple(model, context, options) { return streamSimple(model, context, options).result(); }
 export function complete(model, context, options) { return stream(model, context, options).result(); }
+// Classifier protocols (llama-cpp-classify, typesafe-system-one) run in the host:
+// the request is handed to the C++ classifier through models.classify.
+export async function classifyModelViaHost(model, context, options) {
+  if (!model || typeof model !== "object" || typeof model.provider !== "string" || typeof model.id !== "string") {
+    throw new Error("classify() expects a classifier model as its first argument");
+  }
+  const opts = options && typeof options === "object" ? options : {};
+  const command = Object.assign({}, opts, {
+    provider: model.provider,
+    model: model.id,
+    context: context && typeof context === "object" ? context : {},
+  });
+  const errorResult = (message) => ({ api: String(model.api || ""), provider: model.provider, model: model.id, answers: {}, stopReason: "error", errorMessage: message, timestamp: Date.now() });
+  try {
+    const out = typeof piHost.callAsync === "function"
+      ? await piHost.callAsync("ext.sync", "models.classify", command)
+      : piHost.call("ext.sync", "models.classify", command);
+    if (out && typeof out === "object" && out.error) return errorResult(String(out.error));
+    if (!out || typeof out !== "object") return errorResult("No response from host classifier runtime");
+    return out;
+  } catch (error) {
+    return errorResult(error && error.message ? error.message : String(error));
+  }
+}
 export const PI_AI_VERSION = "1.11.0";
 export const PI_ATTRIBUTION = { name: "pi", url: "https://pi.dev", categories: ["cli-agent"] };
 export function mergeClientIdentity(...sources) {
@@ -3820,7 +3847,7 @@ export class InMemoryModelsStore {
 }
 export class ModelsError extends Error { constructor(message, code, cause) { super(String(message)); this.name = "ModelsError"; if (code !== undefined) this.code = code; if (cause !== undefined) this.cause = cause; } }
 export function createInitialSystemMessage(prompt) { return { role: "system", content: [{ type: "text", text: String(prompt || "") }], timestamp: Date.now() }; }
-export function createModels(options) { const providers = new Map(); const models = []; const api = { providers, models, getProviders() { return Array.from(providers.values()); }, getProvider(id) { return providers.get(id); }, getModels() { return models.slice(); }, getModel(provider, id) { return models.find((m) => m.provider === provider && m.id === id); }, registerProvider(p) { providers.set(p.id, p); }, registerModel(m) { models.push(m); }, stream() { throw new Error("Model runtime is not attached to this registry"); }, streamSimple() { throw new Error("Model runtime is not attached to this registry"); }, complete() { throw new Error("Model runtime is not attached to this registry"); }, completeSimple() { throw new Error("Model runtime is not attached to this registry"); } }; if (options && options.providers) for (const p of options.providers) api.registerProvider(p); if (options && options.models) for (const m of options.models) api.registerModel(m); return api; }
+export function createModels(options) { const providers = new Map(); const models = []; const api = { providers, models, getProviders() { return Array.from(providers.values()); }, getProvider(id) { return providers.get(id); }, getModels() { return models.slice(); }, getModel(provider, id) { return models.find((m) => m.provider === provider && m.id === id); }, registerProvider(p) { providers.set(p.id, p); }, registerModel(m) { models.push(m); }, stream(model, context, options) { return stream(model, context, options); }, streamSimple(model, context, options) { return streamSimple(model, context, options); }, complete(model, context, options) { return complete(model, context, options); }, completeSimple(model, context, options) { return completeSimple(model, context, options); } }; if (options && options.providers) for (const p of options.providers) api.registerProvider(p); if (options && options.models) for (const m of options.models) api.registerModel(m); return api; }
 export function evaluateCacheWarming() { return { shouldWarm: false }; }
 export function getCacheWarmingDelayMs() { return 0; }
 export function getCacheWarmingRequestOptions() { return {}; }
@@ -3992,22 +4019,135 @@ export function adjustMaxTokensForThinking(baseMaxTokens, modelMaxTokens, reason
 }
 export const clampMaxTokens = clampMaxTokensToContext;
 )PIJS";
-const char* kPiAiProvidersAll = R"PIJS(export const builtinModels = {};
-export function getBuiltinModel(provider, id) {
-  if (provider && typeof provider === "object") return undefined;
-  const list = builtinModels[String(provider || "")];
-  return Array.isArray(list) ? list.find((m) => m && m.id === id) : undefined;
+// Internal helper behind the generated `providers/<id>` modules and
+// `providers/all`. The built-in catalog comes from the host (the shipped pi-ai
+// model data), so the JS view cannot drift from `--list-models`.
+const char* kPiAiProvidersCatalog = R"PIJS(import { createProvider } from "@earendil-works/pi-ai/models";
+import { stream as aiStream, streamSimple as aiStreamSimple } from "@earendil-works/pi-ai";
+
+const EMPTY_CATALOG = { generatedAtMs: 0, providers: {} };
+let state;
+function snapshot() {
+  if (state) return state;
+  state = EMPTY_CATALOG;
+  try {
+    if (typeof piHost !== "undefined" && typeof piHost.call === "function") {
+      const loaded = piHost.call("ext.sync", "models.catalog", {});
+      if (loaded && typeof loaded === "object" && loaded.providers && typeof loaded.providers === "object") {
+        state = loaded;
+      }
+    }
+  } catch (_) {
+    state = EMPTY_CATALOG;
+  }
+  return state;
 }
-export function getBuiltinModels(provider) {
-  const list = builtinModels[String(provider || "")];
-  return Array.isArray(list) ? list.slice() : [];
+export function builtinGeneratedAtMs() {
+  const value = snapshot().generatedAtMs;
+  return typeof value === "number" && value > 0 ? value : undefined;
 }
-export function getBuiltinProviders() { return Object.keys(builtinModels); }
-export function builtinProviders() { return []; }
-export default { builtinModels, getBuiltinModel, getBuiltinModels, getBuiltinProviders, builtinProviders };
+export function builtinProviderIds() { return Object.keys(snapshot().providers || {}); }
+export function builtinProviderEntry(provider) {
+  const providers = snapshot().providers || {};
+  return providers[String(provider || "")];
+}
+export function builtinProviderModels(provider, type) {
+  const entry = builtinProviderEntry(provider);
+  const models = entry && Array.isArray(entry.models) ? entry.models : [];
+  const wanted = type || "chat";
+  return models.filter((model) => model && (model.type || "chat") === wanted);
+}
+// pi provider factories: catalog models plus a streaming api bridged to the host.
+export function builtinProviderFactory(id) {
+  const entry = builtinProviderEntry(id);
+  if (!entry) return undefined;
+  const name = entry.name || String(id);
+  const models = [
+    ...builtinProviderModels(id, "chat"),
+    ...builtinProviderModels(id, "image"),
+    ...builtinProviderModels(id, "classifier"),
+  ];
+  return createProvider({
+    id: String(id),
+    name,
+    baseUrl: entry.baseUrl || "",
+    models,
+    auth: { apiKey: { name: name + " API key", login: async () => undefined, resolve: async () => undefined } },
+    api: { stream: aiStream, streamSimple: aiStreamSimple },
+  });
+}
+// Mirrors pi's builtinProviders(): every catalog provider except google-ai-ultra,
+// which upstream constructs with the host app's own Google client.
+export function builtinProviderFactories() {
+  const out = [];
+  for (const id of builtinProviderIds()) {
+    if (id === "google-ai-ultra") continue;
+    const provider = builtinProviderFactory(id);
+    if (provider) out.push(provider);
+  }
+  return out;
+}
+export default {
+  builtinGeneratedAtMs,
+  builtinProviderIds,
+  builtinProviderEntry,
+  builtinProviderModels,
+  builtinProviderFactory,
+  builtinProviderFactories,
+};
+)PIJS";
+
+const char* kPiAiProvidersAll = R"PIJS(import { createModels } from "@earendil-works/pi-ai/models";
+import { builtinGeneratedAtMs, builtinProviderEntry, builtinProviderFactories, builtinProviderIds, builtinProviderModels } from "@earendil-works/pi-ai/providers/_catalog";
+import { googleAiUltraProvider } from "@earendil-works/pi-ai/providers/google-ai-ultra";
+import { radiusProvider } from "@earendil-works/pi-ai/providers/radius";
+
+function lookup(provider, modelId, type) {
+  const entry = builtinProviderEntry(provider);
+  const models = entry && Array.isArray(entry.models) ? entry.models : [];
+  const wanted = type || "chat";
+  return models.find((model) => model && model.id === modelId && (model.type || "chat") === wanted);
+}
+export function getBuiltinModel(provider, modelId) { return lookup(provider, modelId, "chat"); }
+export function getBuiltinImageModel(provider, modelId) { return lookup(provider, modelId, "image"); }
+export function getBuiltinClassifierModel(provider, modelId) { return lookup(provider, modelId, "classifier"); }
+export function getBuiltinProviders() { return builtinProviderIds(); }
+export function getBuiltinModels(provider) { return builtinProviderModels(provider, "chat").slice(); }
+export function getBuiltinImageModels(provider) { return builtinProviderModels(provider, "image").slice(); }
+export function getBuiltinClassifierModels(provider) { return builtinProviderModels(provider, "classifier").slice(); }
+export function getAllBuiltinModels(provider) {
+  return [
+    ...getBuiltinModels(provider),
+    ...getBuiltinImageModels(provider),
+    ...getBuiltinClassifierModels(provider),
+  ];
+}
+export function getBuiltinModelDataGeneratedAt() { return builtinGeneratedAtMs(); }
+export function builtinProviders() { return builtinProviderFactories(); }
+export function builtinModels(options) {
+  const models = createModels(options);
+  for (const provider of builtinProviders()) models.setProvider(provider);
+  return models;
+}
+export { googleAiUltraProvider, radiusProvider };
+export default {
+  builtinModels,
+  builtinProviders,
+  getBuiltinModel,
+  getBuiltinImageModel,
+  getBuiltinClassifierModel,
+  getBuiltinProviders,
+  getBuiltinModels,
+  getBuiltinImageModels,
+  getBuiltinClassifierModels,
+  getAllBuiltinModels,
+  getBuiltinModelDataGeneratedAt,
+  googleAiUltraProvider,
+  radiusProvider,
+};
 )PIJS";
 const char* kPiAgentCore = R"PIJS(
-import { validateToolArguments as aiValidateToolArguments, validateToolCall as aiValidateToolCall } from "@earendil-works/pi-ai";
+import { validateToolArguments as aiValidateToolArguments, validateToolCall as aiValidateToolCall, streamSimple as aiStreamSimple } from "@earendil-works/pi-ai";
 const EMPTY_USAGE = {
   input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -4034,7 +4174,11 @@ export function getDefaultStreamFn() {
   if (!defaultStreamFn) throw new Error("No default stream function configured. Pass streamFn explicitly or call setDefaultStreamFn().");
   return defaultStreamFn;
 }
-export function streamSimple() { throw new Error("pi-cpp: streamSimple is not available in extensions"); }
+export function streamSimple(model, context, options) {
+  // `setDefaultStreamFn()` override, otherwise the host model runtime.
+  if (defaultStreamFn) return defaultStreamFn(model, context, options);
+  return aiStreamSimple(model, context, options);
+}
 
 function errorMessageOf(error) { return error && error.message !== undefined ? String(error.message) : String(error); }
 function contentTextOf(content, separator = "\n") {
@@ -19946,7 +20090,8 @@ export const toUnicode = punycode.toUnicode;
 export default punycode;
 )PIJS";
 
-const char* kPiAiModels = R"PIJS(export const AI_TELEMETRY_SCHEMA = "ai-telemetry/v1";
+const char* kPiAiModels = R"PIJS(import { stream as aiStream, streamSimple as aiStreamSimple, complete as aiComplete, completeSimple as aiCompleteSimple } from "@earendil-works/pi-ai";
+export const AI_TELEMETRY_SCHEMA = "ai-telemetry/v1";
 export class ModelsError extends Error { constructor(message, code, cause) { super(String(message)); this.name = "ModelsError"; if (code !== undefined) this.code = code; if (cause !== undefined) this.cause = cause; } }
 export function getModelType(model) { if (!model || typeof model !== "object") return "chat"; if (model.type) return model.type; return model.output ? "image" : "chat"; }
 export function isModelType(model, type) { return getModelType(model) === type; }
@@ -19957,7 +20102,8 @@ export function calculateCost(model, usage) { const u = usage || {}; const price
 export function getSupportedThinkingLevels() { return ["off", "minimal", "low", "medium", "high", "xhigh"]; }
 export function clampThinkingLevel(model, level) { return getSupportedThinkingLevels().includes(level) ? level : "medium"; }
 export function createProvider(input) { return Object.assign({}, input || {}); }
-export function createModels(options) { const providers = new Map(); const models = []; const api = { providers, models, getProviders() { return Array.from(providers.values()); }, getProvider(id) { return providers.get(id) || providers.get(String(id).split(":")[0]); }, getModels() { return models.slice(); }, getModel(provider, id) { return models.find((m) => m.provider === provider && m.id === id); }, registerProvider(p) { providers.set(p.id, p); }, registerModel(m) { models.push(m); }, stream() { throw new Error("Model runtime is not attached to this registry"); }, streamSimple() { throw new Error("Model runtime is not attached to this registry"); }, complete() { throw new Error("Model runtime is not attached to this registry"); }, completeSimple() { throw new Error("Model runtime is not attached to this registry"); } }; if (options && options.providers) for (const p of options.providers) api.registerProvider(p); if (options && options.models) for (const m of options.models) api.registerModel(m); return api; }
+export function createModels(options) { const providers = new Map(); const models = []; const api = { providers, models, getProviders() { return Array.from(providers.values()); }, getProvider(id) { return providers.get(id) || providers.get(String(id).split(":")[0]); }, getModels() { return models.slice(); }, getModel(provider, id) { return models.find((m) => m.provider === provider && m.id === id); }, setProvider(p) { if (p && p.id) providers.set(p.id, p); }, deleteProvider(id) { providers.delete(id); }, clearProviders() { providers.clear(); }, registerProvider(p) { providers.set(p.id, p); }, registerModel(m) { models.push(m); }, stream(model, context, options) { return aiStream(model, context, options); }, streamSimple(model, context, options) { return aiStreamSimple(model, context, options); }, complete(model, context, options) { return aiComplete(model, context, options); }, completeSimple(model, context, options) { return aiCompleteSimple(model, context, options); } }; if (options && options.providers) for (const p of options.providers) api.registerProvider(p); if (options && options.models) for (const m of options.models) api.registerModel(m); return api; }
+
 export default { AI_TELEMETRY_SCHEMA, ModelsError, getModelType, isModelType, mergeHeaders, modelsAreEqual, hasApi, calculateCost, getSupportedThinkingLevels, clampThinkingLevel, createProvider, createModels };
 )PIJS";
 
@@ -20155,36 +20301,55 @@ export function fauxProvider(models) { return aiFauxProvider(models); }
 export default { createFauxProvider, fauxText, fauxThinking, fauxToolCall, fauxAssistantMessage, fauxProvider };
 )PIJS";
 
-const char* kPiAiApiLlamaCppClassifyLazy = R"PIJS(export function llamaCppClassifyApi() { return { stream() { throw new Error("llama-cpp classify API is not supported in pi-cpp"); }, streamSimple() { throw new Error("llama-cpp classify API is not supported in pi-cpp"); } }; }
+const char* kPiAiApiLlamaCppClassifyLazy = R"PIJS(import { classifyModelViaHost } from "@earendil-works/pi-ai";
+// llama.cpp classification runs in the host (classifier.cpp) via models.classify.
+export function llamaCppClassifyApi() {
+  return { classify: (model, context, options) => classifyModelViaHost(model, context, options) };
+}
 export default { llamaCppClassifyApi };
 )PIJS";
 
-const char* kPiAiApiTypesafeSystemOneLazy = R"PIJS(export function typesafeSystemOneApi() { return { stream() { throw new Error("TypeSafe System One API is not supported in pi-cpp"); }, streamSimple() { throw new Error("TypeSafe System One API is not supported in pi-cpp"); } }; }
+const char* kPiAiApiTypesafeSystemOneLazy = R"PIJS(import { classifyModelViaHost } from "@earendil-works/pi-ai";
+// TypeSafe System One classification runs in the host (classifier.cpp).
+export function typesafeSystemOneApi() {
+  return { classify: (model, context, options) => classifyModelViaHost(model, context, options) };
+}
 export default { typesafeSystemOneApi };
 )PIJS";
 
-const char* kPiAiBedrockProvider = R"PIJS(export function bedrockProviderModule() { return { stream() { throw new Error("Bedrock provider is not supported in pi-cpp"); }, streamSimple() { throw new Error("Bedrock provider is not supported in pi-cpp"); } }; }
-export function stream() { throw new Error("Bedrock provider is not supported in pi-cpp"); }
-export function streamSimple() { throw new Error("Bedrock provider is not supported in pi-cpp"); }
-export default { bedrockProviderModule, stream, streamSimple };
+// Legacy alias path (upstream exposes the same provider as `providers/amazon-bedrock`).
+const char* kPiAiBedrockProvider = R"PIJS(import { builtinProviderFactory } from "@earendil-works/pi-ai/providers/_catalog";
+export function bedrockProvider() { return builtinProviderFactory("amazon-bedrock"); }
+export function bedrockProviderModule() { return bedrockProvider(); }
+export const stream = (model, context, options) => bedrockProvider().api.stream(model, context, options);
+export const streamSimple = (model, context, options) => bedrockProvider().api.streamSimple(model, context, options);
+export default { bedrockProvider, bedrockProviderModule, stream, streamSimple };
 )PIJS";
 
 const char* kPiAiBunOAuth = R"PIJS(export function registerBunOAuthFlows() {}
 export default { registerBunOAuthFlows };
 )PIJS";
 
-const char* kPiAiProvidersAnthropic = R"PIJS(export function anthropicProvider() { return { id: "anthropic", name: "Anthropic", baseUrl: "https://api.anthropic.com", models: [], api: {}, auth: {} }; }
+const char* kPiAiProvidersAnthropic = R"PIJS(import { builtinProviderFactory } from "@earendil-works/pi-ai/providers/_catalog";
+export function anthropicProvider(settings) { void settings; return builtinProviderFactory("anthropic") || { id: "anthropic", name: "Anthropic", baseUrl: "https://api.anthropic.com", models: [], api: {}, auth: {} }; }
 export default { anthropicProvider };
 )PIJS";
 
-const char* kPiAiProvidersOpenAI = R"PIJS(export function openaiProvider() { return { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", models: [], api: {}, auth: {}, classifiers: {} }; }
+const char* kPiAiProvidersOpenAI = R"PIJS(import { builtinProviderFactory } from "@earendil-works/pi-ai/providers/_catalog";
+export function openaiProvider(settings) { void settings; return builtinProviderFactory("openai") || { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", models: [], api: {}, auth: {}, classifiers: {} }; }
 export default { openaiProvider };
 )PIJS";
 
-const char* kPiAiProvidersOpenRouter = R"PIJS(export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+const char* kPiAiProvidersOpenRouter = R"PIJS(import { builtinProviderFactory } from "@earendil-works/pi-ai/providers/_catalog";
+export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 export function personalizeOpenRouterCatalog(catalog) { return catalog; }
-export function openrouterProvider() { return { id: "openrouter", name: "OpenRouter", baseUrl: OPENROUTER_BASE_URL, models: [], api: {}, images: {}, classifiers: {}, auth: {} }; }
+export function openrouterProvider() { return builtinProviderFactory("openrouter") || { id: "openrouter", name: "OpenRouter", baseUrl: OPENROUTER_BASE_URL, models: [], api: {}, images: {}, classifiers: {}, auth: {} }; }
 export default { OPENROUTER_BASE_URL, personalizeOpenRouterCatalog, openrouterProvider };
+)PIJS";
+
+const char* kPiAiProvidersModelDataGeneratedAt = R"PIJS(import { builtinGeneratedAtMs } from "@earendil-works/pi-ai/providers/_catalog";
+export function getBuiltinModelDataGeneratedAt() { return builtinGeneratedAtMs(); }
+export default { getBuiltinModelDataGeneratedAt };
 )PIJS";
 
 const char* kPiAiProvidersRadiusConfig = R"PIJS(export const DEFAULT_RADIUS_GATEWAY = "https://radius.pi.dev";
@@ -20240,9 +20405,138 @@ export const ModelInputLimitsSchema = schema;
 export default { THINKING_LEVELS, MODEL_THINKING_LEVELS, MODEL_INPUT_MODALITIES, CACHE_RETENTIONS, MODEL_PROMPT_CACHE_RETENTIONS, ThinkingLevelSchema, ModelThinkingLevelSchema, ModelInputModalitySchema, CacheRetentionSchema, ThinkingLevelMapSchema, ModelPromptCacheSchema, ModelCostRatesSchema, ModelCostTierSchema, ModelCostSchema, ModelImageResizeOptionsSchema, ModelImageInputLimitsSchema, ModelInputLimitsSchema };
 )PIJS";
 
-const char* kPiImages = R"PIJS(export async function compileImages(bytes) { if (!bytes || !bytes.length) throw new Error("pi-images WebAssembly module is not available in pi-cpp"); throw new Error("pi-images is not supported in pi-cpp"); }
-export function openImageJob() { throw new Error("pi-images is not supported in pi-cpp"); }
-export function createPiImages() { return { fitImage: async () => { throw new Error("pi-images is not supported in pi-cpp"); } }; }
+// Internal: the host `images.fit` bridge shared by pi-images and the pi-durable
+// image processors (decoding, EXIF orientation, scaling and encoding live in
+// src/ai/src/image.cpp).
+const char* kPiImagesHost = R"PIJS(const BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function bytesToBase64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const hasB = i + 1 < bytes.length;
+    const hasC = i + 2 < bytes.length;
+    const b = hasB ? bytes[i + 1] : 0;
+    const c = hasC ? bytes[i + 2] : 0;
+    out += BASE64_CHARS[a >> 2];
+    out += BASE64_CHARS[((a & 3) << 4) | (b >> 4)];
+    out += hasB ? BASE64_CHARS[((b & 15) << 2) | (c >> 6)] : "=";
+    out += hasC ? BASE64_CHARS[c & 63] : "=";
+  }
+  return out;
+}
+function base64ToBytes(text) {
+  const clean = String(text == null ? "" : text).replace(/[^A-Za-z0-9+/]/g, "");
+  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
+  let o = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = BASE64_CHARS.indexOf(clean[i]);
+    const b = BASE64_CHARS.indexOf(clean[i + 1]);
+    const c = BASE64_CHARS.indexOf(clean[i + 2]);
+    const d = BASE64_CHARS.indexOf(clean[i + 3]);
+    if (a < 0 || b < 0) break;
+    out[o++] = ((a << 2) | (b >> 4)) & 0xff;
+    if (c >= 0) out[o++] = (((b & 15) << 4) | (c >> 2)) & 0xff;
+    if (d >= 0) out[o++] = (((c & 3) << 6) | d) & 0xff;
+  }
+  return o === out.length ? out : out.slice(0, o);
+}
+function hostImagesFit(params) { return piHost.call("ext.sync", "images.fit", params) || {}; }
+function toUint8(bytes) {
+  if (bytes instanceof Uint8Array) return bytes;
+  if (bytes && typeof bytes.length === "number") return new Uint8Array(bytes);
+  return new Uint8Array(0);
+}
+export function probeBase64(data, mimeType) {
+  return hostImagesFit({ data: data, mimeType: mimeType || "", probe: true });
+}
+export function fitBase64(data, mimeType, options) {
+  return hostImagesFit(Object.assign({ data: data, mimeType: mimeType || "" }, options || {}));
+}
+export async function prepareImage(bytes, mimeType, limits) {
+  const input = toUint8(bytes);
+  if (!input.length) return undefined;
+  const lim = limits || {};
+  const result = fitBase64(bytesToBase64(input), mimeType, {
+    maxWidth: lim.maxWidth > 0 ? lim.maxWidth : 0,
+    maxHeight: lim.maxHeight > 0 ? lim.maxHeight : 0,
+    maxBytes: lim.maxBytes > 0 ? lim.maxBytes : 0,
+  });
+  if (!result || result.ok !== true || typeof result.data !== "string") return undefined;
+  const prepared = { data: result.data, mimeType: result.mimeType || mimeType };
+  if (mimeType && prepared.mimeType !== mimeType) prepared.convertedFrom = mimeType;
+  if (result.resized === true) {
+    prepared.resized = {
+      from: { width: result.originalWidth, height: result.originalHeight },
+      to: { width: result.width, height: result.height },
+    };
+  }
+  return prepared;
+}
+export { bytesToBase64, base64ToBytes };
+export default { probeBase64, fitBase64, prepareImage, bytesToBase64, base64ToBytes };
+)PIJS";
+
+const char* kPiImages = R"PIJS(import { base64ToBytes, bytesToBase64, fitBase64, probeBase64, prepareImage } from "@earendil-works/pi-images/_host";
+// `compileImages()` returns a handle for `openImageJob()`: pi-cpp has no
+// WebAssembly build of pi-images, so the work runs in the host (see images.fit).
+export async function compileImages(bytes) {
+  return { kind: "pi-cpp-pi-images", byteLength: bytes && bytes.length ? bytes.length : 0 };
+}
+function createJob() {
+  return {
+    _source: null,
+    _mimeType: "",
+    _size: null,
+    check(bytes) {
+      const input = bytes && bytes.length !== undefined ? bytes : [];
+      if (!input.length) return undefined;
+      const probe = probeBase64(bytesToBase64(input), "");
+      if (!probe || probe.ok !== true) return undefined;
+      return { width: probe.width, height: probe.height };
+    },
+    fit(bytes, maxWidth, maxHeight) {
+      const input = bytes && bytes.length !== undefined ? bytes : [];
+      if (!input.length) return undefined;
+      const probe = probeBase64(bytesToBase64(input), "");
+      if (!probe || probe.ok !== true) return undefined;
+      this._source = input;
+      this._mimeType = probe.mimeType || "";
+      const from = { width: probe.width, height: probe.height };
+      const fitted = fitBase64(bytesToBase64(input), this._mimeType, {
+        maxWidth: maxWidth > 0 ? maxWidth : from.width,
+        maxHeight: maxHeight > 0 ? maxHeight : from.height,
+        maxBytes: 4500000000000000,
+      });
+      const to = fitted && fitted.ok === true
+        ? { width: fitted.width, height: fitted.height }
+        : { width: from.width, height: from.height };
+      this._size = to;
+      return { from: from, width: to.width, height: to.height };
+    },
+    shrink(size) {
+      if (!this._size || !size) return;
+      this._size = { width: Math.max(1, Math.floor(size.width)), height: Math.max(1, Math.floor(size.height)) };
+    },
+    _encode(format, quality) {
+      if (!this._source || !this._size) return undefined;
+      const result = fitBase64(bytesToBase64(this._source), this._mimeType, {
+        maxWidth: this._size.width,
+        maxHeight: this._size.height,
+        maxBytes: 4500000000000000,
+        format: format,
+        jpegQuality: quality || 0,
+      });
+      if (!result || result.ok !== true || typeof result.data !== "string") return undefined;
+      return base64ToBytes(result.data);
+    },
+    png() { return this._encode("png", 0); },
+    jpeg(quality) { return this._encode("jpeg", quality || 80); },
+    close() { this._source = null; this._size = null; },
+    free() { this.close(); },
+  };
+}
+export async function openImageJob(module) { return createJob(); }
+export function createPiImages(module, options) { return { prepare: prepareImage }; }
 export default { compileImages, openImageJob, createPiImages };
 )PIJS";
 
@@ -20480,9 +20774,11 @@ export default { CodingTools, DEFAULT_IMAGE_LIMITS };
 
 const char* kPiDurableImagesFit = R"PIJS(import { defineExtension, hook, ToolTask, AgentDoc } from "@earendil-works/pi-durable";
 import { detectSupportedImageMimeType } from "@earendil-works/pi-coding-agent";
+import { base64ToBytes } from "@earendil-works/pi-images/_host";
 const DEFAULT_IMAGE_LIMITS = { maxWidth: 2000, maxHeight: 2000, maxBytes: 4.5 * 1024 * 1024 };
 function errorMessage(error) { return error instanceof Error ? error.message : String(error); }
-function fromBase64(data) { const binary = atob(String(data)); const bytes = new Uint8Array(binary.length); for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i); return bytes; }
+// Binary-safe: atob() in this runtime decodes UTF-8, which corrupts image bytes.
+function fromBase64(data) { return base64ToBytes(data); }
 function imageLimits(model) { const resize = model && model.inputLimits && model.inputLimits.images && model.inputLimits.images.resize; return { maxWidth: (resize && resize.maxWidth) || DEFAULT_IMAGE_LIMITS.maxWidth, maxHeight: (resize && resize.maxHeight) || DEFAULT_IMAGE_LIMITS.maxHeight, maxBytes: (resize && resize.maxBytes) || DEFAULT_IMAGE_LIMITS.maxBytes }; }
 function preparedNotes(image) { const notes = []; if (image.convertedFrom !== undefined) notes.push("Converted from " + image.convertedFrom + " to " + image.mimeType + "."); if (image.resized !== undefined) { const from = image.resized.from, to = image.resized.to; const scale = (from.width / to.width).toFixed(2); notes.push("Resized from " + from.width + "x" + from.height + " to " + to.width + "x" + to.height + ". Multiply coordinates by " + scale + " to map them to the original."); } return notes; }
 function omitted(mimeType, reason) { return { kind: "omitted", note: "An image (" + mimeType + ") cannot be prepared for the model and was left out" + reason + "." }; }
@@ -20526,27 +20822,34 @@ async function fitResult(call, result, processor, api, context) {
 export default { fitImage, fitImages, createFitImagesExtension };
 )PIJS";
 
-const char* kPiDurableImages = R"PIJS(export function createPhotonImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+const char* kPiDurableImages = R"PIJS(import { prepareImage } from "@earendil-works/pi-images/_host";
+// Photon wasm is not embedded in pi-cpp: the processor runs on the host image code.
+export function createPhotonImages(wasm) { return { prepare: prepareImage }; }
 export default { createPhotonImages };
 )PIJS";
 
-const char* kPiDurableImagesNode = R"PIJS(export function createNodePhotonImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+const char* kPiDurableImagesNode = R"PIJS(import { prepareImage } from "@earendil-works/pi-images/_host";
+export async function createNodePhotonImages(options) { return { prepare: prepareImage }; }
 export default { createNodePhotonImages };
 )PIJS";
 
-const char* kPiDurableImagesCloudflare = R"PIJS(export function createCloudflarePhotonImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+const char* kPiDurableImagesCloudflare = R"PIJS(import { prepareImage } from "@earendil-works/pi-images/_host";
+export function createCloudflarePhotonImages() { return { prepare: prepareImage }; }
 export default { createCloudflarePhotonImages };
 )PIJS";
 
-const char* kPiDurablePiImages = R"PIJS(export function createPiImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+const char* kPiDurablePiImages = R"PIJS(import { prepareImage } from "@earendil-works/pi-images/_host";
+export function createPiImages(module, options) { return { prepare: prepareImage }; }
 export default { createPiImages };
 )PIJS";
 
-const char* kPiDurablePiImagesNode = R"PIJS(export function createNodePiImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+const char* kPiDurablePiImagesNode = R"PIJS(import { prepareImage } from "@earendil-works/pi-images/_host";
+export async function createNodePiImages(options) { return { prepare: prepareImage }; }
 export default { createNodePiImages };
 )PIJS";
 
-const char* kPiDurablePiImagesCloudflare = R"PIJS(export function createCloudflarePiImages() { return { fitImage: async (image) => image, fitImages: async (images) => (Array.isArray(images) ? images.slice() : []), resize: async (image) => image }; }
+const char* kPiDurablePiImagesCloudflare = R"PIJS(import { prepareImage } from "@earendil-works/pi-images/_host";
+export function createCloudflarePiImages() { return { prepare: prepareImage }; }
 export default { createCloudflarePiImages };
 )PIJS";
 
@@ -21286,6 +21589,37 @@ const char* kPiTelemetryRender = R"PIJS(export function renderTrace(spans) {
 export default { renderTrace };
 )PIJS";
 
+// pi-ai provider factory export names (e.g. `groq` -> `groqProvider`). The
+// three gateway/AI provider ids keep upstream's all-caps "AI" spelling.
+namespace {
+std::string providerFactoryExportName(const std::string& id) {
+  static const std::map<std::string, std::string> kSpecial = {
+      {"cloudflare-ai-gateway", "cloudflareAIGatewayProvider"},
+      {"cloudflare-workers-ai", "cloudflareWorkersAIProvider"},
+      {"vercel-ai-gateway", "vercelAIGatewayProvider"},
+  };
+  const auto special = kSpecial.find(id);
+  if (special != kSpecial.end()) return special->second;
+  std::string out;
+  // The first token stays lowercase (`groq` -> `groqProvider`).
+  bool capitalize = false;
+  for (char c : id) {
+    if (c == '-') {
+      capitalize = true;
+      continue;
+    }
+    if (capitalize) {
+      out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+      capitalize = false;
+    } else {
+      out.push_back(c);
+    }
+  }
+  out += "Provider";
+  return out;
+}
+}  // namespace
+
 void registerPiExtVirtualModules(js::VirtualModules& modules) {
   // pi SDK virtual modules.
   modules.addSource("typebox", kTypeBox);
@@ -21298,6 +21632,8 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-ai/session-resources", kPiAiSessionResources);
   modules.addSource("@earendil-works/pi-ai/oauth", kPiOAuth);
   modules.addSource("@earendil-works/pi-ai/providers/all", kPiAiProvidersAll);
+  modules.addSource("@earendil-works/pi-ai/providers/_catalog", kPiAiProvidersCatalog);
+  modules.addSource("@earendil-works/pi-ai/providers/model-data-generated-at", kPiAiProvidersModelDataGeneratedAt);
   modules.addSource("@earendil-works/pi-ai/providers/faux", kPiAiProvidersFaux);
   modules.addSource("@earendil-works/pi-ai/providers/anthropic", kPiAiProvidersAnthropic);
   modules.addSource("@earendil-works/pi-ai/providers/openai", kPiAiProvidersOpenAI);
@@ -21305,6 +21641,46 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-ai/providers/radius-config", kPiAiProvidersRadiusConfig);
   modules.addSource("@earendil-works/pi-ai/providers/compat-schema", kPiAiProvidersCompatSchema);
   modules.addSource("@earendil-works/pi-ai/providers/model-schema", kPiAiProvidersModelSchema);
+  // Generated `providers/<id>` factory modules: one per built-in catalog
+  // provider, so extension imports like
+  // `import { groqProvider } from "@earendil-works/pi-ai/providers/groq"`
+  // resolve. Anthropic/OpenAI/OpenRouter keep their dedicated shims above
+  // because they export extra values.
+  for (const auto& provider : builtinCatalogProviders()) {
+    const std::string& id = provider.id;
+    if (id.empty()) continue;
+    // `providers/<id>.models` mirrors the generated upstream model catalogs:
+    // `<ID>_MODELS` / `<ID>_IMAGE_MODELS` / `<ID>_CLASSIFIER_MODELS` keyed by id.
+    std::string constPrefix = id;
+    for (char& ch : constPrefix) {
+      if (ch == '-') ch = '_';
+      ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    std::string modelsSource =
+        "import { builtinProviderModels } from \"@earendil-works/pi-ai/providers/_catalog\";\n";
+    modelsSource += "function pickModels(type) { const out = {}; for (const model of "
+                    "builtinProviderModels(\"" +
+                    id + "\", type)) { if (model && typeof model.id === \"string\") out[model.id] = model; } return out; }\n";
+    modelsSource += "export const " + constPrefix + "_MODELS = pickModels(\"chat\");\n";
+    modelsSource += "export const " + constPrefix + "_IMAGE_MODELS = pickModels(\"image\");\n";
+    modelsSource += "export const " + constPrefix + "_CLASSIFIER_MODELS = pickModels(\"classifier\");\n";
+    modelsSource += "export default { " + constPrefix + "_MODELS, " + constPrefix +
+                    "_IMAGE_MODELS, " + constPrefix + "_CLASSIFIER_MODELS };\n";
+    const std::string modelsModuleName = "@earendil-works/pi-ai/providers/" + id + ".models";
+    modules.addSource(modelsModuleName, modelsSource);
+    modules.addAlias("@mariozechner/pi-ai/providers/" + id + ".models", modelsModuleName);
+
+    if (id == "anthropic" || id == "openai" || id == "openrouter") continue;
+    const std::string exportName = providerFactoryExportName(id);
+    std::string source =
+        "import { builtinProviderFactory } from \"@earendil-works/pi-ai/providers/_catalog\";\n";
+    source += "export function " + exportName + "() { return builtinProviderFactory(\"" + id +
+              "\"); }\n";
+    source += "export default { " + exportName + " };\n";
+    const std::string moduleName = "@earendil-works/pi-ai/providers/" + id;
+    modules.addSource(moduleName, source);
+    modules.addAlias("@mariozechner/pi-ai/providers/" + id, moduleName);
+  }
   modules.addSource("@earendil-works/pi-ai/api/constrained-sampling", kPiAiConstrainedSampling);
   modules.addSource("@earendil-works/pi-ai/api/openai-prompt-cache", kPiAiOpenAIPromptCache);
   modules.addSource("@earendil-works/pi-ai/api/openai-responses-shared", kPiAiOpenAIResponsesShared);
@@ -21314,6 +21690,7 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-ai/api/google-generative-ai", kPiAiApiAlias);
   modules.addSource("@earendil-works/pi-ai/api/google-vertex", kPiAiApiAlias);
   modules.addSource("@earendil-works/pi-ai/api/mistral-conversations", kPiAiApiAlias);
+  modules.addSource("@earendil-works/pi-ai/api/pi-messages", kPiAiApiAlias);
   modules.addSource("@earendil-works/pi-ai/api/openai-codex-responses", kPiAiApiAlias);
   modules.addSource("@earendil-works/pi-ai/api/openai-completions", kPiAiApiAlias);
   modules.addSource("@earendil-works/pi-ai/api/openai-responses", kPiAiApiAlias);
@@ -21394,6 +21771,7 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-codemode/portable", kPiCodemodeSubpath);
   modules.addSource("@earendil-works/pi-codemode/cloudflare", kPiCodemodeSubpath);
   modules.addSource("@earendil-works/pi-codemode/worker", kPiCodemodeSubpath);
+  modules.addSource("@earendil-works/pi-images/_host", kPiImagesHost);
   modules.addSource("@earendil-works/pi-images", kPiImages);
   modules.addSource("@earendil-works/pi-images/pi-images.wasm", kPiImagesWasm);
   modules.addSource("@earendil-works/pi-mcp", kPiMcpPackage);
@@ -21423,6 +21801,7 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("@mariozechner/pi-ai/providers/radius-config", "@earendil-works/pi-ai/providers/radius-config");
   modules.addAlias("@mariozechner/pi-ai/providers/compat-schema", "@earendil-works/pi-ai/providers/compat-schema");
   modules.addAlias("@mariozechner/pi-ai/providers/model-schema", "@earendil-works/pi-ai/providers/model-schema");
+  modules.addAlias("@mariozechner/pi-ai/providers/model-data-generated-at", "@earendil-works/pi-ai/providers/model-data-generated-at");
   modules.addAlias("@mariozechner/pi-ai/api/constrained-sampling", "@earendil-works/pi-ai/api/constrained-sampling");
   modules.addAlias("@mariozechner/pi-ai/api/openai-prompt-cache", "@earendil-works/pi-ai/api/openai-prompt-cache");
   modules.addAlias("@mariozechner/pi-ai/api/openai-responses-shared", "@earendil-works/pi-ai/api/openai-responses-shared");
@@ -21432,6 +21811,7 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("@mariozechner/pi-ai/api/google-generative-ai", "@earendil-works/pi-ai/api/google-generative-ai");
   modules.addAlias("@mariozechner/pi-ai/api/google-vertex", "@earendil-works/pi-ai/api/google-vertex");
   modules.addAlias("@mariozechner/pi-ai/api/mistral-conversations", "@earendil-works/pi-ai/api/mistral-conversations");
+  modules.addAlias("@mariozechner/pi-ai/api/pi-messages", "@earendil-works/pi-ai/api/pi-messages");
   modules.addAlias("@mariozechner/pi-ai/api/openai-codex-responses", "@earendil-works/pi-ai/api/openai-codex-responses");
   modules.addAlias("@mariozechner/pi-ai/api/openai-completions", "@earendil-works/pi-ai/api/openai-completions");
   modules.addAlias("@mariozechner/pi-ai/api/openai-responses", "@earendil-works/pi-ai/api/openai-responses");
@@ -21513,6 +21893,7 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addAlias("@mariozechner/pi-codemode/cloudflare", "@earendil-works/pi-codemode/cloudflare");
   modules.addAlias("@mariozechner/pi-codemode/worker", "@earendil-works/pi-codemode/worker");
   modules.addAlias("@mariozechner/pi-images", "@earendil-works/pi-images");
+  modules.addAlias("@mariozechner/pi-images/_host", "@earendil-works/pi-images/_host");
   modules.addAlias("@mariozechner/pi-images/pi-images.wasm", "@earendil-works/pi-images/pi-images.wasm");
   modules.addAlias("@mariozechner/pi-mcp", "@earendil-works/pi-mcp");
   modules.addAlias("@mariozechner/pi-mcp/config-schema", "@earendil-works/pi-mcp/config-schema");

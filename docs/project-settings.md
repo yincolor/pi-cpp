@@ -48,7 +48,12 @@
   `{source, autoload?, extensions?, skills?, prompts?, themes?}`）、
   `steeringMode`、`followUpMode`、`shellPath`（兼容旧键 `bash.path`）、`shellCommandPrefix`、
   `codemode.{mode,inlineBudget,timeoutMs,memoryLimitMb}`、
-  `images.{autoResize,blockImages}`、`terminal.{showImages,imageWidthCells}`、`httpProxy`（仅用户级）、
+  `images.{autoResize,blockImages}`、`terminal.{showImages,imageWidthCells}`、
+  `hideThinkingBlock`（thinking 块渲染，默认 false）、`enableSkillCommands`
+  （`/skill:<name>` 命令发现，默认 true，兼容旧 `skills.enableSkillCommands`）、
+  `quietStartup`（`true`/`false`/`"header"` 启动输出）、`externalEditor`（Ctrl+G 编辑器命令，
+  空则按 `$VISUAL` → `$EDITOR` → `nano`/`notepad`）、`enabledModels`（模型作用域，`/scoped-models`
+  写入）、`httpProxy`（仅用户级）、
   `httpIdleTimeoutMs`（数字或 `"disabled"`，`0` 表示禁用）、
   `transport`（`auto`/`sse`/`websocket`/`websocket-cached`，兼容旧 `websockets` 布尔）、
   `websocketConnectTimeoutMs`（默认 15000）、`extensionRuntime`、资源数组
