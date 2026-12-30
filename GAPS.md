@@ -241,6 +241,35 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 
 ---
 
+## 2026-12-30 进度更新（批次 J：`A3` cache warming + `S6` notices + `A6` billing/Radius）
+
+> 现行状态来源见 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md)；
+> 本节只是本文件矩阵的增量同步。
+
+- **`A3` prompt cache warming（已完成）**：扩展 shim 的 `evaluateCacheWarming`/`getCacheWarmingDelayMs`/
+  `getPromptCacheTtlMs`/`isCacheWarmingReplayable`/`getCacheWarmingRequestOptions` 及常量恢复上游精确实现；
+  C++ 主机新增 `off`/`streaming`/`idle` 调度、TTL/安全期限/上下文校验、warm 请求（`maxTokens=1`/
+  `disableContinuation`/`maxRetries=0`）、`cache_warm` usage 持久化、扩展 `cache_warming_decision` 覆写；
+  新增 RPC `get_cache_warming_status` 供 TUI `/session` 展示。矩阵中「prompt cache warming 未实现 /
+  shim 恒假」一条**就此收口**。
+- **`S6` notices/settings（已完成）**：`notices` 四键默认/校验/暴露、全局 `cacheWarming` 设置、
+  旧 `showCacheMissNotices` 迁移（显式 `notices.*` 优先、落盘删除旧键）、TUI `/settings` 行与
+  `session_notice` 展示（cache warming 连续合并累计成本、cache-miss/compaction-cost/branch-summary-cost/
+  reasoning-drop 通知）。矩阵中「notices/showCacheMissNotices 未实现」一条**就此收口**。
+- **`A6` billing / Radius（已完成，按上游实际范围）**：`core/billing.ts` + `core/radius.ts` 语义——
+  仅 2xx、仅 `api=="pi-messages"` 读取 `x-radius-credit-pool`、严格 `plan`/`payg`、`plan→payg` 警告、
+  标签 `(sub)`/`(payg)` 与 `kimi-coding`/OAuth 订阅判断、TUI footer/状态展示；上游不存在 provider composer，
+  不做。矩阵中「缺 radius billing（credit pool 标签）」一条**就此收口**。
+- **验证**：`ctest --test-dir build --output-on-failure -E rpc_upstream_parity` **14/14 通过**
+  （`rpc` 101.45s、`rpc_conformance` 2.52s）；新增 `test_cache_warming_and_notices`、
+  `test_notices_settings_migration`、`test_compaction_cost_notice`、`test_billing_labels_and_radius_pool`；
+  `pi-cpp-test-pi-ext`/`pi-cpp-test-agent`/`pi-cpp-test-session` 通过。`rpc_upstream_parity` 仍因本机
+  上游 `pi` 环境问题未通过。Reasoning-drop 通知的 provider diagnostic 生成仍是既有边界；
+  `--no-session` 下 cache-miss 历史不落内存条目（既有行为）。
+- **下一批**：`T6`+`S10` 继续暂缓；`E3`/`E4`（终端实机/发布物）、`E2`/`E6`（需真实凭据）。
+
+---
+
 ## 2026-12-30 进度更新（批次 I：`S9` `/share` 目标分支 + `C3` `pi config` + `A4` usage 汇总模型）
 
 > 现行状态来源见 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md)；

@@ -2570,8 +2570,50 @@ export default function (pi) {
   for (const name of requiredCoding) {
     if (!(name in coding)) throw new Error("missing pi-coding-agent export: " + name);
   }
-  for (const name of ["Type", "StringEnum", "uuidv7", "calculateCost", "createAssistantMessageEventStream"]) {
+  for (const name of ["Type", "StringEnum", "uuidv7", "calculateCost", "createAssistantMessageEventStream",
+    "CACHE_WARMING_MAX_AGE_MS", "CACHE_WARMING_MAX_IDLE_AGE_MS", "CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS",
+    "CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY", "evaluateCacheWarming", "getCacheWarmingDelayMs",
+    "getCacheWarmingRequestOptions", "getPromptCacheTtlMs", "isCacheWarmingReplayable"]) {
     if (!(name in ai)) throw new Error("missing pi-ai export: " + name);
+  }
+  if (ai.CACHE_WARMING_MAX_AGE_MS !== 3600000 || ai.CACHE_WARMING_MAX_IDLE_AGE_MS !== 1800000 ||
+      ai.CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS !== 0.05 || ai.CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY !== 0.15) {
+    throw new Error("cache warming constants mismatch");
+  }
+  if (ai.getCacheWarmingDelayMs(10000) !== undefined || ai.getCacheWarmingDelayMs(300000) !== 270000) {
+    throw new Error("getCacheWarmingDelayMs mismatch");
+  }
+  const warmModel = { api: "anthropic-messages", cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, promptCache: { short: 300, long: 3600 }, compat: {} };
+  if (ai.getPromptCacheTtlMs(warmModel, undefined) !== 300000 ||
+      ai.getPromptCacheTtlMs(warmModel, { cacheRetention: "long" }) !== 3600000 ||
+      ai.getPromptCacheTtlMs(warmModel, { cacheRetention: "none" }) !== undefined ||
+      ai.getPromptCacheTtlMs({}, undefined) !== undefined) {
+    throw new Error("getPromptCacheTtlMs mismatch");
+  }
+  if (ai.isCacheWarmingReplayable(warmModel, { reasoning: true }) !== false ||
+      ai.isCacheWarmingReplayable({ ...warmModel, compat: { forceAdaptiveThinking: true } }, { reasoning: true }) !== true ||
+      ai.isCacheWarmingReplayable(warmModel, {}) !== true) {
+    throw new Error("isCacheWarmingReplayable mismatch");
+  }
+  const warmOptions = ai.getCacheWarmingRequestOptions({ maxTokens: 100, maxRetries: 3, temperature: 0.2 }, "sig");
+  if (warmOptions.maxTokens !== 1 || warmOptions.disableContinuation !== true || warmOptions.maxRetries !== 0 ||
+      warmOptions.signal !== "sig" || warmOptions.temperature !== 0.2) {
+    throw new Error("getCacheWarmingRequestOptions mismatch");
+  }
+  const warmEval = ai.evaluateCacheWarming(warmModel, 100000, "streaming");
+  if (warmEval.phase !== "streaming" || warmEval.continuationProbability !== 1 ||
+      Math.abs(warmEval.warmCost - 0.030015) > 1e-12 || Math.abs(warmEval.missCost - 0.345) > 1e-12 ||
+      warmEval.action !== "warm" || warmEval.economicsAvailable !== true) {
+    throw new Error("evaluateCacheWarming streaming mismatch: " + JSON.stringify(warmEval));
+  }
+  const idleEval = ai.evaluateCacheWarming(warmModel, 100000, "idle");
+  if (idleEval.continuationProbability !== 0.15 ||
+      Math.abs(idleEval.expectedSavings - (0.15 * 0.345 - 0.030015)) > 1e-12 || idleEval.action !== "stop") {
+    throw new Error("evaluateCacheWarming idle mismatch: " + JSON.stringify(idleEval));
+  }
+  const unknownEval = ai.evaluateCacheWarming(warmModel, 0, "streaming");
+  if (unknownEval.economicsAvailable !== false || unknownEval.action !== "stop") {
+    throw new Error("evaluateCacheWarming unknown economics mismatch");
   }
   if (typeof fs.createReadStream !== "function") throw new Error("missing fs.createReadStream");
   if (typeof readline.createInterface !== "function") throw new Error("missing readline.createInterface");

@@ -43,7 +43,7 @@
 | ⑤ | `pi-images` / `pi-durable/images*` | 已完成 |
 | ⑥ | `--offline` / `--verbose` | 已完成 |
 | ⑦ | `pi-messages` 适配器 | 已完成 |
-| ⑧ | 7 个有行为含义的设置键 | `S1`–`S5`/`S7`/`S8`/`S12` 已完成；剩余 `S6`（依赖 `A3`） |
+| ⑧ | 7 个有行为含义的设置键 | `S1`–`S5`/`S7`/`S8`/`S12` 已完成；`S6` 已完成（批次 J，见 §4.15） |
 | ⑨ | 外部编辑器 Ctrl+G | 已完成（`T1`，见 §2） |
 | ⑩ | 嵌套工具调用 `parentToolCallId` | 已完成（`A1`，见 §2/§4.11） |
 | ⑪ | auth 迁移 `oauth.json`→`auth.json` | **已撤回** → §3 / `A5` |
@@ -178,7 +178,7 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 | --- | --- | --- | --- | --- |
 | `S4` | 已完成（见 §2）：`doubleEscapeAction`（`fork\|tree\|none`）解析、诊断、`/settings` 与 TUI 双击 Esc 行为 | — | — | — |
 | `S5` | 已完成（见 §2；边界见 §5）：`treeFilterMode` 五档过滤、`/tree` 过滤键与选择器标题同步；树选择器搜索/折叠未做（保持现状） | — | — | — |
-| `S6` | `notices`（`cacheWarming`/`compactionCosts`）与 `showCacheMissNotices` 未实现；扩展侧 `evaluateCacheWarming()/getCacheWarmingDelayMs()/getCacheWarmingRequestOptions()` 是恒假/空壳 | 上游 `core/settings-schema.ts`；[pi_ext_virtual_modules.cpp](src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp#L3851-L3853)；依赖 `A3` | P2 | M |
+| `S6` | **已完成（见 §4.15）**：`notices` 四键（`cacheMisses`/`cacheWarming`/`compactionCosts`/`reasoningDrops`）默认/校验/暴露与 TUI 行；旧 `showCacheMissNotices` 迁移到 `notices.*` 并在写入时删除旧键；cache-warming/cache-miss/compaction-cost/reasoning-drop 通知事件与 TUI 展示；扩展 shim 的 cache-warming 函数恢复上游同步契约 | — | — | — |
 | `S7` | **部分完成，保持现状**（见 §2/§4.10/§5）：`warnings` 对象解析、开关校验，控制 trust/settings/packages/extensions/themes/tui 启动诊断与 TUI 信任提示；`anthropicExtraUsage` 仅存储并暴露，pi-cpp 尚无 Anthropic extra-usage 告警可抑制（用户确认不再补齐） | — | — | — |
 | `S8` | 已完成（见 §2）：旧键 `queueMode` 接受并迁移到 `steeringMode`（`steeringMode` 优先，不再保留独立语义） | — | — | — |
 | `S9` | **已完成（见 §2/§4.14）**：新增 `sessionShareDestination` 设置（`auto`/`gist`/`radius`，默认 `auto`，非法值回退并诊断）；`/share` 按该设置分支：`auto` 先试 Radius 再退 gist（无 `gh` 时退本地导出）、`gist` 只走 gist、`radius` 只走 Radius（未登录时给出上游同款提示）；Radius 上传用 `POST <gateway>/v1/artifacts`（`application/x-ndjson`） | — | — | — |
@@ -228,10 +228,10 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 | --- | --- | --- | --- | --- |
 | `A1` | 已完成（见 §2/§4.11）：`parentToolCallId` 全链路、`nestedCalls` 记录与截断、子调用 usage 归属、session 持久化（向后兼容） | — | — | — |
 | `A2` | 已完成（见 §2/§4.11）：9 个钩子/选项全部下沉到 C++ 库，均为可选，双 `prepareNextTurn` 变体齐备；JS shim 保持既有实现（`pi-agent-core` 兼容面），宿主路径以 C++ 为准 | — | — | — |
-| `A3` | prompt cache warming 未实现（`cacheWarming` off/streaming/idle、cache-miss 提示、成本提示）；扩展 shim 的 `evaluateCacheWarming()` 恒返回 `{shouldWarm:false}` | [pi_ext_virtual_modules.cpp](src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp#L3851-L3853)；`grep -ri cacheWarm src/` 仅命中扩展空壳 | P2 | L |
+| `A3` | **已完成（见 §4.15）**：`cacheWarming` off/streaming/idle 调度、TTL/安全期限/上下文校验、idle/streaming 阶段、`cache_warming_decision` 扩展覆写、warm 请求（`maxTokens=1`/`disableContinuation`/`maxRetries=0`）与 `cache_warm` usage 持久化；cache-miss/成本通知；扩展 shim 的纯同步函数与常量对齐上游 | — | — | — |
 | `A4` | **已完成（见 §2/§4.14）**：新增独立 usage 汇总模型（`pi::session::UsageTotals` / `createUsageTotals` / `addUsageToTotals` / `getUsageCostBreakdown`），`get_session_stats` 改用该模型并输出按模型分组的 `costBreakdown` | — | — | — |
 | `A5` | **已撤回，不做**（见 §3） | — | — | — |
-| `A6` | 缺 provider composer / preferred providers / radius billing（credit pool `(sub)`/`(payg)` 标签） | `grep -rni "providerComposer\|creditPool\|radiusBilling" src/` = 0 | P2 | M–L |
+| `A6` | **已完成（见 §4.15）**：按上游实际范围实现 `core/billing.ts` + `core/radius.ts` 语义——仅 HTTP 2xx 处理、仅 `api=="pi-messages"` 读取 `x-radius-credit-pool`（严格 `plan`/`payg`）、`plan→payg` 警告、`(sub)`/`(payg)` 标签（含 `kimi-coding` 与 OAuth+订阅 provider）、TUI footer/状态展示；上游不存在 provider composer，未凭空实现 | — | — | — |
 
 ### 4.6 `P` 协议与工具长尾
 
@@ -289,12 +289,12 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 - **状态总览**：
   - 已完成：`C1`（`--theme`/`--use-theme`/`--no-themes` 解析校验诊断）、`C2`（`--tui-mode` 解析校验与回退）、`S4`（`doubleEscapeAction` 全行为）、`S5`（`treeFilterMode` 五档过滤与按键/标题同步）、`S8`（`queueMode` 旧键迁移到 `steeringMode`）、`S12`（8 个布局/全屏键校验 + 一次性 `not supported` 诊断 + `/settings` 只读展示；视觉保持 no-op）。
   - 部分完成：`S7`（`warnings` 对象与 trust/settings/packages/extensions/themes/tui 开关生效；`anthropicExtraUsage` 仅存储/暴露，尚无对应 Anthropic 告警）。
-  - 未开始（本批范围外）：`S6`（`notices`/`showCacheMissNotices`/`cacheWarming`）、`S9`（`sessionShareDestination`）、`S10`（changelog/radius 引导键）、`S11`（`enableAnalytics`/`trackingId`/`deviceId` 遥测身份键，明确不做）；以及 §6 批次 B 剩余的 `T6`。
+  - 未开始（本批范围外）：`S6`（`notices`/`showCacheMissNotices`/`cacheWarming`，后续批次 J 已完成，见 §4.15）、`S9`（`sessionShareDestination`，后续批次 I 已完成，见 §4.14）、`S10`（changelog/radius 引导键）、`S11`（`enableAnalytics`/`trackingId`/`deviceId` 遥测身份键，明确不做）；以及 §6 批次 B 剩余的 `T6`。
 - **遗留问题/边界**：
   - `S5` 只实现过滤档位与 `app.tree.filter.*` 按键；树选择器的搜索过滤、折叠/展开（上游 `foldedNodes`/search query）仍未做。
   - `S7` 的 `anthropicExtraUsage` 没有可关闭的告警源；`warnings.*` 目前仅门控启动 stderr 诊断与 TUI 启动信任提示，不门控运行时事件流。
   - `S12`/`C1`/`C2` 主题与 `fullscreen` 视觉运行时仍按 §5 明确不做，只保证参数被接收、校验并输出诊断，不伪装生效。
-  - 仍**静默忽略**的 settings 键范围：`notices`/`showCacheMissNotices`（及 `cacheWarming` 相关）、`sessionShareDestination`、`lastChangelogVersion`/`collapseChangelog`/`radiusIntroShown`/`extensionChangelogVersions`、`enableAnalytics`/`trackingId`/`deviceId`。
+  - 仍**静默忽略**的 settings 键范围（截至批次 J）：`lastChangelogVersion`/`collapseChangelog`/`radiusIntroShown`/`extensionChangelogVersions`、`enableAnalytics`/`trackingId`/`deviceId`（`notices`/`showCacheMissNotices`/`cacheWarming`/`sessionShareDestination` 已由批次 I/J 完成）。
   - `test_tui_bridge` 的 branch-summary 流程因 `S5` 默认过滤隐藏元数据/纯工具调用 assistant 条目，改为先发一轮 `P03_MSG` 基线 prompt 再在默认过滤下导航（仍覆盖无摘要切换 + 自定义摘要）。
 - **测试与诊断日志**：新增 `test_batch_b_settings`（默认/有效/非法配置、`queueMode` 迁移与持久化、`warnings` 门控、trust/tui 诊断抑制、`update_settings` 校验与 `updateDiagnostics`、`/settings` summary）与 `test_tui_settings_batch_b`（双击 Esc tree/fork/none、`[user]` 过滤与 `ctrl+l` 空结果、`/settings` 新行与 S12 诊断行）。两者在测试进程打印解析结果/TUI 模式/主题或设置取值/诊断失败信息，不写入正常 CLI/RPC 输出；`test_tui_bridge` 的失败诊断继续保留。
 - **验证**：定向新用例通过；`test_tui_bridge` 单跑通过；全量 `ctest` **14/14 通过**（261.6s）。
@@ -549,6 +549,65 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 
 ---
 
+### 4.15 批次 J 实施结果（2026-12-30，A3 + S6 + A6）
+
+- **范围**：`A3` prompt cache warming、`S6` notices/settings 迁移、`A6` billing 标签与 Radius credit pool。
+  范围对齐上游 `packages/ai/src/cache-warming.ts`、`packages/coding-agent/src/core/cache-warmer.ts`、
+  `core/cache-stats.ts`、`core/billing.ts`、`core/radius.ts` 与 `core/settings-manager.ts`；
+  上游不存在 provider composer，未实现不存在的模块。
+- **`A3` cache warming**：
+  - 扩展 shim（`pi_ext_virtual_modules.cpp`）：恢复上游同步纯函数/常量契约
+    （`CACHE_WARMING_MAX_AGE_MS`、`MAX_IDLE_AGE_MS`、`MINIMUM_EXPECTED_SAVINGS=0.05`、
+    `IDLE_CONTINUATION_PROBABILITY`、`evaluateCacheWarming`、`getCacheWarmingDelayMs`、
+    `getPromptCacheTtlMs`、`isCacheWarmingReplayable`、`getCacheWarmingRequestOptions`），
+    计费按 tier/imageOutput 规则计算；`tests/test_pi_ext_host.cpp` 精确断言。
+  - C++ 主机（`rpc.cpp`）：独立 `CacheWarmer` 工作线程与条件变量调度，支持 `off`/`streaming`/`idle`；
+    TTL 来自模型 `promptCache` 与 `PI_CACHE_RETENTION`/`cacheRetention`，delay 与最大 30 分钟 idle /
+    60 分钟 streaming 安全期限对齐上游；校验会话/模型/消息前缀上下文；模式变更、session 替换、
+    reload、agent settled 与 shutdown 均正确取消/重调度。
+  - warm 请求复用最近 provider/model/request，设置 `maxTokens=1`、`disableContinuation=true`、
+    `maxRetries=0`，直接走 `StreamClient`（不复用会污染 transcript/tool/agent 事件的路径）；
+    成功后追加 `cache_warm` usage 条目、持久化、发 `entry_appended` 与 `session_notice`。
+  - 支持同步扩展钩子 `cache_warming_decision`（`action: "warm"|"stop"`）覆写，并在 usage note 标注
+    `extension override`；`get_cache_warming_status` RPC 提供 mode/status（供 TUI `/session` 展示）。
+- **`S6` notices 与设置**：
+  - `config.{hpp,cpp}`：`cacheWarming` 全局设置（非法回退 idle + 诊断）；`notices` 四键默认 false；
+    旧 `showCacheMissNotices` 先迁移到四键、显式 `notices.*` 覆盖；`rpc.cpp` 的 `update_settings`
+    校验/持久化时同样迁移并删除旧键；`get_ui_settings`/`settingsSummary` 暴露。
+  - TUI `/settings` 增加 Cache warming 循环行与四个 Notice 开关；TUI 渲染 `session_notice`：
+    cache warming 连续同 note 合并累计成本，其余警告样式展示；`cache_miss`、`compaction_cost`、
+    `branch_summary_cost`、`reasoning_drop` 事件由 RPC 在对应时机按设置生成（cache warming/miss
+    规则、`min(prev, current)-cacheRead`、noise floor 1024、阈值 20k/0.1、token/cost 格式对齐上游）。
+  - Reasoning drop 检测已实现诊断解析（`anthropic_input_transformations`/`openai_input_transformations`），
+    但 C++ AI provider 当前尚不生成这两类 diagnostic（既有能力边界）。
+- **`A6` billing / Radius**：
+  - `RpcServer` 保存每会话最近 credit pool（session/provider/model 校验）；`piStreamFn` 通过
+    `StreamClient::RequestHooks::onHeaders` 在响应头到达时处理：仅 HTTP 2xx、仅 `model.api=="pi-messages"`
+    读取 `x-radius-credit-pool`（严格 `plan`/`payg`）；缺失/非法/非 `pi-messages` 清除状态；
+    `plan→payg` 通过 `extension_ui_request` `notify`/`warning` 发出上游同款警告。
+  - `billingLabelFor`：Radius pool `plan`→`(sub)`、`payg`→`(payg)`；`kimi-coding`→`(sub)`；
+    其他订阅 provider 需凭据为 OAuth 且 provider 有订阅标记（`anthropic`、`openai`、`openai-codex`、
+    `github-copilot`、`google-ai-ultra`、`meta`、`xai`）。`get_state`/`get_session_stats` 在有标签时
+    附加 `billingLabel`，并发出 `billing_label` 事件；TUI footer 与 Session Info 显示；
+    `after_provider_response` 现在携带真实 HTTP status/headers。
+- **测试**：
+  - `tests/rpc_test.py::test_cache_warming_and_notices`：默认值、settings 更新、idle 模式 mock HTTP
+    请求序列（`max_tokens=1`）、`cache_warm` usage/`entry_appended`/`session_notice`、cache miss
+    notice 文本、off 后无 warm 请求、streaming settle 后不 warm。
+  - `tests/rpc_test.py::test_notices_settings_migration`：旧键迁移与显式覆盖、非法设置拒绝、保存后删除旧键。
+  - `tests/rpc_test.py::test_compaction_cost_notice`：手动 compaction 的 `session_notice` 成本提示。
+  - `tests/rpc_test.py::test_billing_labels_and_radius_pool`：Radius plan/payg 标签、`plan→payg`
+    警告原文、invalid 清除、非 2xx 保持、`kimi-coding` API key `(sub)`。
+  - `ctest --test-dir build --output-on-failure -E rpc_upstream_parity`：**14/14 通过**
+    （`rpc` 101.45s、`rpc_conformance` 2.52s、`pi_ext` 1.33s 等）；`rpc_upstream_parity` 仍受本机
+    上游 `pi` 环境（Node 版本/扩展依赖）限制，未纳入。
+- **遗留/边界**：
+  - Reasoning drop notice 已实现但上游 Anthropic/OpenAI 两类 input-transformation diagnostic 在本仓库
+    provider 适配层尚未生成，因此该通知在真实请求中暂时不会出现。
+  - cache-miss 通知依赖 session entries 历史；`--no-session` 仍不创建内存会话条目（既有行为）。
+  - Radius 实机凭据验收仍与 `E2`/`E6` 同因不可做。
+  - 本轮与此前所有批次的改动均未提交（用户要求直接改、不提交）。
+
 ## 5. 明确不做（不计入差距）
 
 `themes`/主题运行时、ACP、PowerShell、MCPApps UI、真 overlay/坐标焦点、Markdown 表格/链接/斜体、
@@ -604,8 +663,8 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
 
 ### 批次 E：Agent 深层能力（P1/P2，长线）
 - **进度**：`A1`（嵌套工具调用 `parentToolCallId`、`nestedCalls`、子调用 usage 归属）与
-  `A2`（`AgentOptions` 钩子下沉到 C++ 库）**已完成**（见 §2/§4.11）；剩余 `A3` + `S6`（cache warming 与 notices）、
-  `A6`（provider composer / radius billing）。
+  `A2`（`AgentOptions` 钩子下沉到 C++ 库）**已完成**（见 §2/§4.11）；`A3` + `S6`（cache warming 与 notices）、
+  `A6`（按上游实际范围：billing 标签 + Radius credit pool）**已完成**（见 §4.15）。
 - **依赖**：`S6` 依赖 `A3`；`A6` 依赖 Radius/计费元数据约定。
 - **验收**：cache warming 在 idle/streaming 模式下按设置触发（mock HTTP 断言请求序列）；
   `A6` 有独立断言且无 provider 时行为不变。
@@ -641,20 +700,21 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
 - **暂缓**：`T6`+`S10`（changelog 数据源与「What's New」版本提示）——用户 2026-12-29 确认**先不需要 CHANGELOG**，
   继续暂缓。
 
-#### 批次 J：Agent 深层能力
+#### 批次 J：Agent 深层能力（已完成，见 §4.15）
 - **目标**：`A3`+`S6`（prompt cache warming：off/streaming/idle、cache-miss 与成本提示、扩展 shim 的
   `evaluateCacheWarming()` 不再恒返回 stub）、`A6`（**按实际范围做**：上游只有 `core/billing.ts`
   的 `(sub)`/`(payg)` 标签与 radius credit pool，**不存在 provider composer**；原描述在本文档更正）。
 - **依赖**：`S6` 依赖 `A3`；`A6` 依赖 Radius/计费元数据约定。
+- **结果**：已完成；mock HTTP 断言覆盖 idle 触发 warm、streaming/off 不触发、notice 事件、
+  settings 迁移校验、Radius `plan`→`payg` 警告与标签清除、非 2xx 保持状态等。
 - **验收**：cache warming 在 idle/streaming 模式下按设置触发（mock HTTP 断言请求序列）；
   `A6` 有独立断言且无 provider 时行为不变。
 
 ### 优先级汇总
 0. **已完成**：批次 A（`X4`/`X5`/`X12`）、批次 B 的 `C1`/`C2`/`S4`/`S5`/`S7`/`S8`/`S12`、
    批次 E 的 `A1`/`A2`、批次 F 的 `E5`、**批次 G 的 `X11`/`E1`**、**批次 H 的 `T5`/`T2`/`T4`**、
-   **批次 I 的 `S9`/`C3`/`A4`**
-   （见 §2/§4.9/§4.10/§4.11/§4.12/§4.13/§4.14）
-1. **批次 J**（`A3`+`S6`、`A6` 按实际范围）
-2. `T6`+`S10`（CHANGELOG 数据源与版本提示）继续暂缓
-3. 批次 F 剩余（`E3`/`E4`；`E2`/`E6` 需外部凭据）
-4. 明确不做：§5 列出的项目（含 2026-12-29 追加的 `T4` 上传服务、`X11` decorator/JSX）；`A5` 保持撤回（§3）
+   **批次 I 的 `S9`/`C3`/`A4`**、**批次 J 的 `A3`/`S6`/`A6`**
+   （见 §2/§4.9/§4.10/§4.11/§4.12/§4.13/§4.14/§4.15）
+1. `T6`+`S10`（CHANGELOG 数据源与版本提示）继续暂缓
+2. 批次 F 剩余（`E3`/`E4`；`E2`/`E6` 需外部凭据）
+3. 明确不做：§5 列出的项目（含 2026-12-29 追加的 `T4` 上传服务、`X11` decorator/JSX）；`A6` 的 provider composer 按上游实际不存在；`A5` 保持撤回（§3）

@@ -3283,3 +3283,54 @@
 - **遗留/风险**：扩展 runtime 的跨线程钩子准备仍在调用线程执行（保持 QuickJS 可重入
   语义）；`rpc_upstream_parity` 仍受本机上游 `pi` 环境限制。
 - 本轮与此前所有批次的改动**均未提交**（用户要求直接改、不提交）。
+
+## 2026-12-30 — 批次 J：`A3` prompt cache warming + `S6` notices + `A6` billing/Radius
+
+- **范围**：按上游 1.11.0 实际实现完成 `A3`/`S6`/`A6`；`A6` 按 `core/billing.ts` + `core/radius.ts`
+  实现 billing 标签与 Radius credit pool（上游不存在 provider composer，未实现不存在的模块）；
+  `T6`+`S10` 按用户决定继续暂缓。本轮改动**未提交**。
+- **`A3` prompt cache warming**：
+  - `src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp`：cache-warming 常量与纯同步函数恢复上游精确契约
+    （`evaluateCacheWarming`、`getCacheWarmingDelayMs`、`getPromptCacheTtlMs`、
+    `isCacheWarmingReplayable`、`getCacheWarmingRequestOptions`；tier/imageOutput 计价；0.05 阈值），
+    `tests/test_pi_ext_host.cpp` 精确断言。
+  - `src/runtime/src/rpc.cpp`：新增 `CacheWarmer` 工作线程与 `off`/`streaming`/`idle` 调度；TTL 来自
+    `promptCache` + `cacheRetention`/`PI_CACHE_RETENTION`；30 分钟 idle / 60 分钟 streaming 安全期限；
+    校验 session/model/消息前缀；reload/新会话/settled/mode 变更/shutdown 取消与重调度；warm 请求复用
+    provider/model/request 并设置 `maxTokens=1`/`disableContinuation=true`/`maxRetries=0`，直接走
+    `StreamClient` 不污染 transcript/tool/agent 事件；成功后追加 `cache_warm` usage 并持久化，发
+    `entry_appended` 与 `session_notice`；支持 `cache_warming_decision` 扩展覆写（note `extension override`）；
+    新增 RPC `get_cache_warming_status` 供 TUI `/session` 展示状态。
+  - `src/agent/include/pi/agent/agent.hpp` / `src/agent/src/agent.cpp`：增加 `sessionId()` /
+    `setSessionId()` 并与 session 切换/新会话联动。
+- **`S6` notices/settings**：
+  - `config.{hpp,cpp}`：新增 `cacheWarming`（全局、非法回退 idle + 诊断）与 `notices` 四键默认 false；
+    旧 `showCacheMissNotices` 迁移到四键（显式 `notices.*` 优先）；`get_ui_settings`/`settingsSummary`
+    暴露；`update_settings` 校验/持久化并迁移删除旧键；TUI `/settings` 增加 5 行设置项。
+  - `src/runtime/src/rpc.cpp`：按设置生成 `session_notice`（cache_warming/cache_miss/compaction_cost/
+    branch_summary_cost/reasoning_drop；cache-miss 规则/noise floor/阈值与 token/cost 文案对齐上游
+    `cache-stats.ts`；compaction/branch summary 从持久化 usage 生成；reasoning drop 解析已实现）、
+    TUI 渲染通知并合并连续同 note 的 cache warming 累计成本。
+- **`A6` billing / Radius**：
+  - `RpcServer` 保存每会话 credit pool（session/provider/model 校验）；`piStreamFn` 通过
+    `StreamClient::RequestHooks::onHeaders` 处理响应头：仅 HTTP 2xx、仅 `api=="pi-messages"` 读取
+    `x-radius-credit-pool`（严格 `plan`/`payg`）；非法/缺失/非 `pi-messages` 清除；
+    `plan→payg` 通过 `extension_ui_request` notify warning 发出上游同款警告。
+  - `billingLabelFor`：Radius `(sub)`/`(payg)`、`kimi-coding` `(sub)`、OAuth+订阅 provider `(sub)`；
+    `get_state`/`get_session_stats` 附加可选 `billingLabel`，并发出 `billing_label` 事件；TUI footer 与
+    Session Info 显示；`after_provider_response` 改为真实 HTTP status/headers。
+- **测试**：
+  - `tests/rpc_test.py` 新增 `test_cache_warming_and_notices`、`test_notices_settings_migration`、
+    `test_compaction_cost_notice`、`test_billing_labels_and_radius_pool`；
+    `tests/test_pi_ext_host.cpp` 新增 cache-warming helper 精确断言。
+  - `ctest --test-dir build --output-on-failure -E rpc_upstream_parity`：**14/14 通过**
+    （`rpc` 101.45s、`rpc_conformance` 2.52s、`pi_ext` 1.33s、`rpc` 其余用例含新 4 项通过）；
+    `pi-cpp-test-pi-ext`/`pi-cpp-test-agent`/`pi-cpp-test-session` 通过；`rpc_conformance` 01 fixture
+    因移除 `get_session_stats` 的 cacheWarming 字段保持通过。
+- **既有边界/风险**：
+  - `reasoning_drops` 通知的 provider diagnostic 生成（Anthropic/OpenAI input transformations）C++ 适配层
+    尚未实现，通知代码已就绪但真实请求暂不触发。
+  - cache-miss 通知依赖 session entries 历史；`--no-session` 不创建内存 session 条目（既有行为）。
+  - Radius 标签/警告仅 mock 测试，真实网关/凭据验收需 `E2`/`E6` 外部条件。
+  - `rpc_upstream_parity` 仍受本机 Node/扩展依赖环境限制。
+  - 本轮与此前所有批次的改动均未提交（用户要求直接改、不提交）。

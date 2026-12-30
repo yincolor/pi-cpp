@@ -7,6 +7,53 @@
 > 已知 flaky（既有、非本轮引入）：`rpc_conformance` 的 `06_async_queue_cancel_recovery` 夹具存在时序竞争，
 > 在 HEAD 上同样约 1/5 概率失败。
 
+## 最新状态（2026-12-30 下午 批次 J：`A3` prompt cache warming + `S6` notices + `A6` billing/Radius）
+
+批次顺序 **G → H → I → J**；本轮完成批次 J（`A3` / `S6` / `A6`，按上游实际范围，不做不存在的 provider composer）。
+
+- **`A3` prompt cache warming**：
+  - `src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp`：cache-warming 常量与纯同步函数恢复上游精确实现
+    （delay/TTL/replayable/request options/evaluate，含 tier/imageOutput 计价与 0.05 阈值）；
+    `tests/test_pi_ext_host.cpp` 精确断言。
+  - `src/runtime/src/rpc.cpp`：独立 `CacheWarmer` 工作线程，`off`/`streaming`/`idle` 模式；
+    TTL/delay/30 分钟 idle 与 60 分钟 streaming 安全期限/上下文（session+model+消息前缀）校验；
+    reload/session 替换/settled/mode 变更/shutdown 取消与重调度；warm 请求 `maxTokens=1`、
+    `disableContinuation=true`、`maxRetries=0`，直接走 `StreamClient` 不污染 transcript；
+    成功后持久化 `cache_warm` usage、发 `entry_appended`/`session_notice`；支持
+    `cache_warming_decision` 扩展覆写（usage note `extension override`）；新增 RPC
+    `get_cache_warming_status` 供 TUI `/session` 展示（未改上游 `get_session_stats` 形状）。
+  - `Agent` 增加 `sessionId()/setSessionId()` 供 warmer 上下文与 session 切换联动。
+- **`S6` notices/settings**：
+  - `config.{hpp,cpp}`：`cacheWarming` 全局设置（非法回退 + 诊断）；`notices` 四键默认 false；
+    旧 `showCacheMissNotices` 迁移旧四键、显式 `notices.*` 优先；`update_settings`/`persistSettingsPatch`
+    同样迁移并删除旧键；`get_ui_settings`/`settingsSummary` 暴露。
+  - TUI `/settings` 增加 Cache warming 循环行与 4 个 Notice 开关；TUI 渲染 `session_notice`
+    （cache warming 连续同 note 合并累计成本，其余警告样式）；RPC 生成 `cache_miss`、
+    `compaction_cost`、`branch_summary_cost`、`reasoning_drop` 通知（cache-miss 规则/noise floor/
+    阈值/文案对齐上游 `cache-stats.ts`；compaction/branch summary 从持久化 usage 生成）。
+  - reasoning-drop 诊断解析已实现，但 C++ provider 仍未生成上游两类 input-transformation diagnostic
+    （既有能力边界，已记录）。
+- **`A6` billing / Radius**：
+  - `RpcServer` 保存每会话最近 credit pool（session/provider/model 校验）；`piStreamFn` 通过
+    `StreamClient::RequestHooks::onHeaders` 处理响应头：仅 2xx、仅 `api=="pi-messages"` 读取
+    `x-radius-credit-pool`（严格 `plan`/`payg`）；非法/缺失/非 `pi-messages` 清除；
+    `plan→payg` 通过 `extension_ui_request` notify warning 输出上游同款提示。
+  - `billingLabelFor`：Radius `(sub)`/`(payg)`、`kimi-coding` `(sub)`、OAuth+订阅 provider `(sub)`
+    （anthropic/openai/openai-codex/github-copilot/google-ai-ultra/meta/xai）；`get_state`/
+    `get_session_stats` 有标签时附带 `billingLabel`，并发出 `billing_label` 事件；TUI footer 与
+    Session Info 显示；`after_provider_response` 改为真实 status/headers。
+- **测试**：新增 `tests/rpc_test.py` 4 项：
+  `test_cache_warming_and_notices`（idle warm HTTP 序列/max_tokens=1/usage/entry/notices/cache miss/
+  off/streaming）、`test_notices_settings_migration`（旧键迁移/显式覆盖/非法拒绝/保存删除旧键）、
+  `test_compaction_cost_notice`、`test_billing_labels_and_radius_pool`（plan/payg 警告/invalid/
+  非 2xx 保持/kimi api-key `(sub)`）。
+  `ctest --test-dir build --output-on-failure -E rpc_upstream_parity`：**14/14 通过**
+  （`rpc` 101.45s、`rpc_conformance` 2.52s、`pi_ext` 1.33s 等）；`rpc_upstream_parity` 仍因本机
+  上游 `pi` 环境（Node v20.19.2 无 `module.registerHooks`、全局扩展/`better-sqlite3` 加载失败）未通过/未纳入。
+- **下一批**：`T6`+`S10` 继续暂缓；批次 F 剩余 `E3`/`E4`（终端实机、发布物），`E2`/`E6` 需真实凭据；
+  其余详见 `docs/parity-status-2026-12-29.md` §6。
+- **未提交**：本轮与此前所有批次的改动均**未提交**（用户要求直接改、不提交）。
+
 ## 最新状态（2026-12-29 晚 批次 G：`X11` enum/namespace 代码生成 + `E1` 基线可复现）
 
 批次顺序由用户确认为 **G → H → I → J**；本轮完成批次 G（`X11` + `E1`）。

@@ -62,6 +62,8 @@ class Agent {
   pi::ai::ProviderConfig provider() const;
   void setModel(pi::ai::ProviderConfig provider, pi::ai::Model model);
   void setModelId(const std::string& modelId);  // updates current model.id only
+  std::string sessionId() const;
+  void setSessionId(std::string sessionId);
 
   ThinkingLevel thinkingLevel() const;
   void setThinkingLevel(ThinkingLevel level);

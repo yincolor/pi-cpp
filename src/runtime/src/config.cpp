@@ -1847,6 +1847,49 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
             renderedValue(treeFilter) + " in " + scopeName + "; using default");
       }
     }
+    if (!isProject) {
+      if (const Json* mode = settings.find("cacheWarming")) {
+        if (mode->isString() && (mode->asString() == "off" || mode->asString() == "streaming" ||
+                                 mode->asString() == "idle")) {
+          config.cacheWarming = mode->asString();
+        } else {
+          config.cacheWarming = "idle";
+          config.settingsDiagnostics.push_back(
+              "cacheWarming: expected \"off\", \"streaming\", or \"idle\", got " +
+              renderedValue(mode) + " in " + scopeName + "; using idle");
+        }
+      }
+    }
+    if (const Json* legacy = settings.find("showCacheMissNotices"); legacy && legacy->isBool()) {
+      const bool shown = legacy->asBool();
+      config.notices.cacheMisses = shown;
+      config.notices.cacheWarming = shown;
+      config.notices.compactionCosts = shown;
+      config.notices.reasoningDrops = shown;
+    }
+    if (const Json* notices = settings.find("notices")) {
+      if (notices->isObject()) {
+        auto applyNotice = [&](const char* key, bool& target) {
+          const Json* value = notices->find(key);
+          if (!value) return;
+          if (value->isBool()) {
+            target = value->asBool();
+          } else {
+            config.settingsDiagnostics.push_back(
+                std::string("notices.") + key + ": expected a boolean, got " +
+                renderedValue(value) + " in " + scopeName + "; ignoring");
+          }
+        };
+        applyNotice("cacheMisses", config.notices.cacheMisses);
+        applyNotice("cacheWarming", config.notices.cacheWarming);
+        applyNotice("compactionCosts", config.notices.compactionCosts);
+        applyNotice("reasoningDrops", config.notices.reasoningDrops);
+      } else {
+        config.settingsDiagnostics.push_back(
+            std::string("notices: expected an object, got ") + renderedValue(notices) +
+            " in " + scopeName + "; ignoring");
+      }
+    }
     if (const Json* warnings = settings.find("warnings")) {
       if (!warnings->isObject()) {
         config.warnings = {

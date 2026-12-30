@@ -174,6 +174,9 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
         if self.path == "/pi-messages/messages":
             self.handle_pi_messages(body)
             return
+        if self.path == "/cachewarm/v1/chat/completions":
+            self.handle_cache_warm_chat(body)
+            return
         if self.path == "/azure-chat/v1/chat/completions":
             self.handle_azure_chat(body)
             return
@@ -227,6 +230,8 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 break
 
         self.send_response(200)
+        if getattr(self.server, "general_credit_pool", ""):
+            self.send_header("x-radius-credit-pool", self.server.general_credit_pool)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
@@ -3217,6 +3222,40 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
         send_json({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}})
 
 
+    def handle_cache_warm_chat(self, body: dict[str, Any]) -> None:
+        if self.headers.get("Authorization") != "Bearer test-key":
+            self.server.failures.append(
+                f"cachewarm bad auth: {self.headers.get('Authorization')!r}")
+        with self.server.request_lock:
+            self.server.cache_warm_requests.append(body)
+        is_warm = body.get("max_tokens") == 1 or body.get("max_completion_tokens") == 1
+        last_user = ""
+        for message in reversed(body.get("messages") or []):
+            if isinstance(message, dict) and message.get("role") == "user":
+                last_user = content_text(message.get("content"))
+                break
+        if is_warm:
+            cached = 100000
+        elif "CACHEMISS_A" in last_user:
+            cached = 50000
+        else:
+            cached = 0
+        usage: dict[str, Any] = {
+            "prompt_tokens": 100000,
+            "completion_tokens": 1,
+            "total_tokens": 100001,
+        }
+        if cached:
+            usage["prompt_tokens_details"] = {"cached_tokens": cached}
+        events = [
+            "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": "warm reply"},
+                                                "finish_reason": None}]}, separators=(",", ":")) + "\n\n",
+            "data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                   "usage": usage}, separators=(",", ":")) + "\n\n",
+            "data: [DONE]\n\n",
+        ]
+        self._write_sse_events(events)
+
     def handle_pi_messages(self, body: dict[str, Any]) -> None:
         if self.headers.get("Authorization") != "Bearer test-pi-messages-key":
             self.server.failures.append(
@@ -3224,6 +3263,20 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("accept") != "text/event-stream":
             self.server.failures.append(
                 f"pi-messages bad accept: {self.headers.get('accept')!r}")
+        status = getattr(self.server, "pi_messages_status", 200)
+        if status != 200:
+            payload = b'{"error":{"message":"mock pi-messages error"}}'
+            self.send_response(status)
+            pool = getattr(self.server, "pi_messages_credit_pool", "")
+            if pool:
+                self.send_header("x-radius-credit-pool", pool)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            self.close_connection = True
+            return
         if body.get("model") != "clef-chat":
             self.server.failures.append(f"pi-messages bad model: {body.get('model')!r}")
         options = body.get("options") or {}
@@ -3237,6 +3290,9 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                      for block in messages[-1].get("content") or []):
             self.server.failures.append(f"pi-messages user prompt: {messages[-1]!r}")
         self.send_response(200)
+        pool = getattr(self.server, "pi_messages_credit_pool", "")
+        if pool:
+            self.send_header("x-radius-credit-pool", pool)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -3437,8 +3493,13 @@ class MockServer:
         self.httpd.xai_untrusted = False  # type: ignore[attr-defined]
         self.httpd.radius_poll_calls = 0  # type: ignore[attr-defined]
         self.httpd.radius_refresh_calls = 0  # type: ignore[attr-defined]
+        self.httpd.cache_warm_requests = []  # type: ignore[attr-defined]
+        self.httpd.pi_messages_credit_pool = ""  # type: ignore[attr-defined]
+        self.httpd.pi_messages_status = 200  # type: ignore[attr-defined]
+        self.httpd.general_credit_pool = ""  # type: ignore[attr-defined]
         self.failures: list[str] = self.httpd.failures  # type: ignore[attr-defined]
         self.request_bodies: list[dict[str, Any]] = self.httpd.request_bodies  # type: ignore[attr-defined]
+        self.cache_warm_requests: list[dict[str, Any]] = self.httpd.cache_warm_requests  # type: ignore[attr-defined]
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
@@ -17313,6 +17374,378 @@ def test_pi_config_cli(binary: str, server: MockServer) -> None:
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def test_cache_warming_and_notices(binary: str, server: MockServer) -> None:
+    """A3/S6: cache warming modes, usage persistence and notice events."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-cache-warming-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    models_path = os.path.join(agent_dir, "models.json")
+    with open(models_path, encoding="utf-8") as handle:
+        models = json.load(handle)
+    provider = models["providers"]["mock"]
+    provider["baseUrl"] = f"http://127.0.0.1:{server.port}/cachewarm/v1"
+    model = provider["models"][0]
+    model["cost"] = {"input": 10, "output": 20, "cacheRead": 1, "cacheWrite": 12.5}
+    model["promptCache"] = {"short": 11, "long": 60}
+    with open(models_path, "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+
+    server.cache_warm_requests.clear()
+    try:
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=False,
+                      extra_args=["--no-extensions", "--no-mcp"])
+        try:
+            rpc.send({"id": "ui0", "type": "get_ui_settings"})
+            response, _ = rpc.wait_response("ui0")
+            data = response.get("data", {})
+            check(response.get("success") is True, f"ui settings initial {response!r}")
+            check(data.get("cacheWarming") == "idle", f"cache warming default {data!r}")
+            notices = data.get("notices", {})
+            check(notices == {"cacheMisses": False, "cacheWarming": False,
+                              "compactionCosts": False, "reasoningDrops": False},
+                  f"notices defaults {notices!r}")
+
+            rpc.send({"id": "upd", "type": "update_settings",
+                      "patch": {"cacheWarming": "idle",
+                                "notices": {"cacheWarming": True, "cacheMisses": True}}})
+            response, _ = rpc.wait_response("upd")
+            check(response.get("success") is True, f"update notices {response!r}")
+            data = response.get("data", {})
+            check(data.get("notices", {}).get("cacheWarming") is True and
+                  data.get("notices", {}).get("cacheMisses") is True,
+                  f"notices updated {data!r}")
+
+            events = prompt_and_collect(rpc, "p1", "CACHEWARM probe")
+            check(any(e.get("type") == "message_end" for e in events), "cachewarm response")
+            deadline = time.time() + 6.0
+            warm_events: list[dict[str, Any]] = []
+            warm_entry = None
+            warm_notice = None
+            while time.time() < deadline and (warm_entry is None or warm_notice is None):
+                record = rpc.next_record(max(0.1, deadline - time.time()))
+                warm_events.append(record)
+                if record.get("type") == "entry_appended":
+                    entry = record.get("entry") or {}
+                    if entry.get("type") == "usage" and entry.get("kind") == "cache_warm":
+                        warm_entry = entry
+                if (record.get("type") == "session_notice" and
+                        record.get("kind") == "cache_warming"):
+                    warm_notice = record
+            check(warm_entry is not None, f"cache_warm entry appended {warm_events!r}")
+            if warm_entry:
+                check(warm_entry.get("provider") == "mock" and
+                      warm_entry.get("model") == "mock-model",
+                      f"cache_warm provider/model {warm_entry!r}")
+                usage = warm_entry.get("usage") or {}
+                check(usage.get("cacheRead") == 100000, f"cache_warm usage {usage!r}")
+            check(warm_notice is not None, f"cache_warming notice {warm_events!r}")
+            if warm_notice:
+                check(warm_notice.get("text", "").startswith("Cache warmed: $"),
+                      f"cache_warming notice text {warm_notice!r}")
+            warm_bodies = [b for b in server.cache_warm_requests
+                           if b.get("max_tokens") == 1 or b.get("max_completion_tokens") == 1]
+            check(len(warm_bodies) >= 1, f"warm request body {server.cache_warm_requests!r}")
+            if warm_bodies:
+                body = warm_bodies[0]
+                check(body.get("max_tokens") == 1 or body.get("max_completion_tokens") == 1,
+                      f"warm max_tokens {body!r}")
+
+            # Cache miss notice: previous response reported cache activity, next paid full input.
+            prompt_and_collect(rpc, "p2", "CACHEMISS_A probe")
+            miss_events = prompt_and_collect(rpc, "p3", "CACHEMISS_B probe")
+            miss_notice = next((e for e in miss_events
+                                if e.get("type") == "session_notice" and
+                                e.get("kind") == "cache_miss"), None)
+            check(miss_notice is not None, f"cache miss notice {miss_events[-8:]!r}")
+            if miss_notice:
+                check("100k tokens re-billed" in miss_notice.get("text", "") and
+                      "~$0.90" in miss_notice.get("text", ""),
+                      f"cache miss notice text {miss_notice!r}")
+
+            # Turn warming off: status becomes inactive and no more warm requests fire.
+            rpc.send({"id": "off", "type": "update_settings",
+                      "patch": {"cacheWarming": "off"}})
+            response, _ = rpc.wait_response("off")
+            check(response.get("success") is True, f"cacheWarming off {response!r}")
+            rpc.send({"id": "stats_off", "type": "get_cache_warming_status"})
+            response, _ = rpc.wait_response("stats_off")
+            status = response.get("data", {}).get("cacheWarming", {})
+            check(status.get("state") == "inactive" and
+                  "disabled" in status.get("reason", ""),
+                  f"cache warming off status {status!r}")
+            before = len(server.cache_warm_requests)
+            time.sleep(1.2)
+            check(len(server.cache_warm_requests) == before,
+                  f"no warm requests after off {server.cache_warm_requests[before:]!r}")
+
+            # Streaming mode stops when the run settles before the refresh delay.
+            rpc.send({"id": "stream", "type": "update_settings",
+                      "patch": {"cacheWarming": "streaming"}})
+            response, _ = rpc.wait_response("stream")
+            check(response.get("success") is True, f"cacheWarming streaming {response!r}")
+            before = sum(1 for b in server.cache_warm_requests
+                         if b.get("max_tokens") == 1 or b.get("max_completion_tokens") == 1)
+            prompt_and_collect(rpc, "p4", "CACHEWARM_STREAM probe")
+            time.sleep(1.2)
+            after = sum(1 for b in server.cache_warm_requests
+                        if b.get("max_tokens") == 1 or b.get("max_completion_tokens") == 1)
+            check(after == before,
+                  f"streaming mode does not warm after settle {server.cache_warm_requests!r}")
+            rpc.send({"id": "stats_stream", "type": "get_cache_warming_status"})
+            response, _ = rpc.wait_response("stats_stream")
+            status = response.get("data", {}).get("cacheWarming", {})
+            check(status.get("state") == "inactive" and
+                  "settled" in status.get("reason", ""),
+                  f"cache warming streaming status {status!r}")
+        finally:
+            rpc.close()
+    finally:
+        server.cache_warm_requests.clear()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_notices_settings_migration(binary: str, server: MockServer) -> None:
+    """S6: legacy showCacheMissNotices migration and settings validation."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-notices-settings-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    with open(settings_path, "w", encoding="utf-8") as handle:
+        json.dump({
+            "defaultProvider": "mock",
+            "defaultModel": "mock-model",
+            "showCacheMissNotices": True,
+            "notices": {"cacheWarming": False},
+        }, handle)
+    try:
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--no-extensions", "--no-mcp"])
+        try:
+            rpc.send({"id": "ui", "type": "get_ui_settings"})
+            response, _ = rpc.wait_response("ui")
+            notices = response.get("data", {}).get("notices", {})
+            check(notices.get("cacheMisses") is True and
+                  notices.get("cacheWarming") is False and
+                  notices.get("compactionCosts") is True and
+                  notices.get("reasoningDrops") is True,
+                  f"legacy showCacheMissNotices migration {notices!r}")
+
+            rpc.send({"id": "bad1", "type": "update_settings",
+                      "patch": {"cacheWarming": "sometimes"}})
+            response, _ = rpc.wait_response("bad1")
+            check(response.get("success") is False, f"invalid cacheWarming rejected {response!r}")
+            rpc.send({"id": "bad2", "type": "update_settings",
+                      "patch": {"notices": {"cacheMisses": "yes"}}})
+            response, _ = rpc.wait_response("bad2")
+            check(response.get("success") is False, f"invalid notices rejected {response!r}")
+
+            rpc.send({"id": "upd", "type": "update_settings",
+                      "patch": {"notices": {"cacheMisses": False}}})
+            response, _ = rpc.wait_response("upd")
+            check(response.get("success") is True, f"notices update {response!r}")
+            notices = response.get("data", {}).get("notices", {})
+            check(notices.get("cacheMisses") is False and
+                  notices.get("cacheWarming") is False and
+                  notices.get("compactionCosts") is True and
+                  notices.get("reasoningDrops") is True,
+                  f"notices explicit override {notices!r}")
+        finally:
+            rpc.close()
+        with open(settings_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        check("showCacheMissNotices" not in saved,
+              f"legacy setting removed after save {saved!r}")
+        check(saved.get("notices") == {"cacheMisses": False, "cacheWarming": False,
+                                       "compactionCosts": True, "reasoningDrops": True},
+              f"migrated notices persisted {saved!r}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_billing_labels_and_radius_pool(binary: str, server: MockServer) -> None:
+    """A6: Radius credit pool labels/warning and subscription labels."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-billing-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    models = {
+        "providers": {
+            "radius": {
+                "name": "Radius",
+                "baseUrl": f"http://127.0.0.1:{server.port}/pi-messages",
+                "api": "pi-messages",
+                "authScheme": "bearer",
+                "models": [{
+                    "id": "clef-chat",
+                    "name": "Clef Chat",
+                    "api": "pi-messages",
+                    "reasoning": False,
+                    "contextWindow": 200000,
+                    "maxTokens": 1000,
+                    "input": ["text"],
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    "type": "chat",
+                }],
+            },
+            "kimi-coding": {
+                "name": "Kimi Coding",
+                "baseUrl": f"http://127.0.0.1:{server.port}/v1",
+                "api": "openai-completions",
+                "authScheme": "bearer",
+                "models": [{
+                    "id": "kimi-for-coding",
+                    "name": "Kimi for Coding",
+                    "api": "openai-completions",
+                    "reasoning": False,
+                    "contextWindow": 200000,
+                    "maxTokens": 1000,
+                    "input": ["text"],
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    "type": "chat",
+                }],
+            },
+        }
+    }
+    with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+    with open(os.path.join(agent_dir, "auth.json"), "w", encoding="utf-8") as handle:
+        json.dump({
+            "radius": {"type": "api_key", "key": "test-pi-messages-key"},
+            "kimi-coding": {"type": "api_key", "key": "test-key"},
+        }, handle)
+    with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as handle:
+        json.dump({"defaultProvider": "radius", "defaultModel": "clef-chat"}, handle)
+    server.httpd.pi_messages_credit_pool = "plan"
+    try:
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--provider", "radius", "--model", "clef-chat",
+                                  "--no-extensions", "--no-mcp"])
+        try:
+            events = prompt_and_collect(rpc, "r1", "PIMESSAGES_E2E billing plan")
+            check(any(e.get("type") == "billing_label" and e.get("label") == "(sub)"
+                      for e in events), f"plan billing label event {events[-5:]!r}")
+            rpc.send({"id": "st1", "type": "get_state"})
+            response, _ = rpc.wait_response("st1")
+            check(response.get("data", {}).get("billingLabel") == "(sub)",
+                  f"plan state label {response.get('data')!r}")
+
+            # Non-2xx responses never update the observed credit pool.
+            server.httpd.pi_messages_status = 400
+            server.httpd.pi_messages_credit_pool = "payg"
+            _ = prompt_and_collect(rpc, "rerr", "PIMESSAGES_E2E billing non2xx")
+            rpc.send({"id": "sterr", "type": "get_state"})
+            response, _ = rpc.wait_response("sterr")
+            check(response.get("data", {}).get("billingLabel") == "(sub)",
+                  f"non-2xx preserves billing label {response.get('data')!r}")
+            server.httpd.pi_messages_status = 200
+
+            server.httpd.pi_messages_credit_pool = "payg"
+            events = prompt_and_collect(rpc, "r2", "PIMESSAGES_E2E billing payg")
+            warning = next((e for e in events
+                            if e.get("type") == "extension_ui_request" and
+                            e.get("method") == "notify" and
+                            e.get("notifyType") == "warning"), None)
+            check(warning is not None and
+                  warning.get("message") ==
+                  "Your Radius membership credits have been used up. This model is now using "
+                  "pay-as-you-go credits.",
+                  f"plan->payg warning {events[-8:]!r}")
+            check(any(e.get("type") == "billing_label" and e.get("label") == "(payg)"
+                      for e in events), f"payg billing label event {events[-8:]!r}")
+            rpc.send({"id": "st2", "type": "get_state"})
+            response, _ = rpc.wait_response("st2")
+            check(response.get("data", {}).get("billingLabel") == "(payg)",
+                  f"payg state label {response.get('data')!r}")
+
+            server.httpd.pi_messages_credit_pool = "invalid"
+            events = prompt_and_collect(rpc, "r3", "PIMESSAGES_E2E billing invalid")
+            check(any(e.get("type") == "billing_label" and e.get("label") == ""
+                      for e in events), f"invalid pool clears label {events[-5:]!r}")
+            rpc.send({"id": "st3", "type": "get_state"})
+            response, _ = rpc.wait_response("st3")
+            check(not response.get("data", {}).get("billingLabel"),
+                  f"invalid pool state label {response.get('data')!r}")
+
+            # Non-pi-messages providers ignore x-radius-credit-pool.
+            server.httpd.general_credit_pool = "plan"
+            rpc.send({"id": "m1", "type": "set_model",
+                      "provider": "kimi-coding", "modelId": "kimi-for-coding"})
+            response, _ = rpc.wait_response("m1")
+            check(response.get("success") is True, f"switch to kimi {response!r}")
+            rpc.send({"id": "st4", "type": "get_state"})
+            response, _ = rpc.wait_response("st4")
+            check(response.get("data", {}).get("billingLabel") == "(sub)",
+                  f"kimi-coding api-key label {response.get('data')!r}")
+        finally:
+            rpc.close()
+    finally:
+        server.httpd.pi_messages_credit_pool = ""
+        server.httpd.general_credit_pool = ""
+        server.httpd.pi_messages_status = 200
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_compaction_cost_notice(binary: str, server: MockServer) -> None:
+    """S6: compaction cost notice respects notices.compactionCosts."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-compaction-notice-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port, context_window=100000,
+                 compaction={"enabled": True, "reserveTokens": 50, "keepRecentTokens": 2})
+    models_path = os.path.join(agent_dir, "models.json")
+    with open(models_path, encoding="utf-8") as handle:
+        models = json.load(handle)
+    models["providers"]["mock"]["baseUrl"] = f"http://127.0.0.1:{server.port}/compacttest/v1"
+    with open(models_path, "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    with open(settings_path, encoding="utf-8") as handle:
+        settings = json.load(handle)
+    settings["notices"] = {"compactionCosts": True}
+    with open(settings_path, "w", encoding="utf-8") as handle:
+        json.dump(settings, handle)
+    try:
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=False,
+                      extra_args=["--no-extensions", "--no-mcp"])
+        try:
+            prompt_and_collect(rpc, "c1", "first message")
+            prompt_and_collect(rpc, "c2", "second message")
+            rpc.send({"id": "compact1", "type": "compact",
+                      "customInstructions": "focus on code changes"})
+            response = None
+            records: list[dict[str, Any]] = []
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                record = rpc.next_record(max(0.1, deadline - time.time()))
+                records.append(record)
+                if record.get("type") == "response" and record.get("id") == "compact1":
+                    response = record
+                    break
+            check(response is not None and response.get("success") is True,
+                  f"compact response {response!r}")
+            notice = next((e for e in records
+                           if e.get("type") == "session_notice" and
+                           e.get("kind") == "compaction_cost"), None)
+            check(notice is not None, f"compaction cost notice {records[-8:]!r}")
+            if notice:
+                check("Compaction:" in notice.get("text", "") and
+                      "tokens billed" in notice.get("text", ""),
+                      f"compaction notice text {notice!r}")
+        finally:
+            rpc.close()
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: rpc_test.py <pi-cpp-binary>", file=sys.stderr)
@@ -17343,6 +17776,10 @@ def main() -> int:
         test_tui_clipboard_image_paste(binary, server)
         test_tui_bug_report_flow(binary, server)
         test_session_share_destination(binary, server)
+        test_cache_warming_and_notices(binary, server)
+        test_notices_settings_migration(binary, server)
+        test_billing_labels_and_radius_pool(binary, server)
+        test_compaction_cost_notice(binary, server)
         test_pi_config_cli(binary, server)
         test_pi_messages_provider(binary, server)
         test_package_command_aliases(binary, server)

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -522,6 +523,8 @@ class RpcServer {
     emitSessionLifecycle("session_start", "startup");
     extendResourcesFromExtensions("startup");
     refreshPiExtSnapshot();
+    cacheWarmingMode_ = config_.cacheWarming;
+    startCacheWarmingThread();
   }
 
   ~RpcServer() {
@@ -673,6 +676,7 @@ class RpcServer {
       deferredLines_.clear();
       postedTasks_.clear();
       runReadyArmed_ = false;
+      cacheWarmingLoopActive_.store(true);
     }
     // A dedicated reader keeps the command loop responsive to work posted by
     // extension command workers even while stdin is idle. The command loop
@@ -769,6 +773,7 @@ class RpcServer {
     loopStopping_.store(true);
     loopCv_.notify_all();
     if (inputThread.joinable()) inputThread.join();
+    cacheWarmingLoopActive_.store(false);
     shutdown();
     return 0;
   }
@@ -2040,6 +2045,9 @@ class RpcServer {
     config_.doubleEscapeAction = reloaded.doubleEscapeAction;
     config_.treeFilterMode = reloaded.treeFilterMode;
     config_.warnings = reloaded.warnings;
+    config_.notices = reloaded.notices;
+    config_.cacheWarming = reloaded.cacheWarming;
+    cacheWarmingOnModeChanged();
     config_.fullscreenExitOutput = reloaded.fullscreenExitOutput;
     config_.fullscreenScrollbar = reloaded.fullscreenScrollbar;
     config_.fullscreenCopyOnSelect = reloaded.fullscreenCopyOnSelect;
@@ -2230,6 +2238,8 @@ class RpcServer {
   }
 
   void shutdown() {
+    cacheWarmingLoopActive_.store(false);
+    stopCacheWarmingThread();
     bool waitForRun = false;
     {
       std::lock_guard<std::mutex> lock(runMutex_);
@@ -2748,6 +2758,429 @@ class RpcServer {
     }
   }
 
+  static int64_t noticeIsoToMs(const std::string& iso, int64_t fallback = 0) {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (std::sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute,
+                    &second) != 6) {
+      return fallback;
+    }
+    int millis = 0;
+    const char* dot = std::strchr(iso.c_str(), '.');
+    if (dot) {
+      int fraction = 0;
+      if (std::sscanf(dot + 1, "%3d", &fraction) == 1) {
+        int digits = 0;
+        for (const char* p = dot + 1; *p >= '0' && *p <= '9'; ++p) ++digits;
+        millis = fraction;
+        for (int i = digits; i < 3; ++i) millis *= 10;
+        if (digits > 3) {
+          int divisor = 1;
+          for (int i = 0; i < digits - 3; ++i) divisor *= 10;
+          millis = fraction / divisor;
+        }
+      }
+    }
+    // Days from civil date (Howard Hinnant's algorithm), UTC.
+    const int y = year - (month <= 2 ? 1 : 0);
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = static_cast<unsigned>(
+        (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1);
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+    return days * 86400000LL + static_cast<int64_t>(hour) * 3600000LL +
+           static_cast<int64_t>(minute) * 60000LL + static_cast<int64_t>(second) * 1000LL +
+           millis;
+  }
+
+  std::string noticeFormatTokens(int64_t count) const {
+    char buffer[64];
+    if (count < 1000) {
+      std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(count));
+    } else if (count < 10000) {
+      std::snprintf(buffer, sizeof(buffer), "%.1fk", static_cast<double>(count) / 1000.0);
+    } else if (count < 1000000) {
+      std::snprintf(buffer, sizeof(buffer), "%lldk",
+                    static_cast<long long>(std::llround(static_cast<double>(count) / 1000.0)));
+    } else if (count < 10000000) {
+      std::snprintf(buffer, sizeof(buffer), "%.1fM", static_cast<double>(count) / 1000000.0);
+    } else {
+      std::snprintf(buffer, sizeof(buffer), "%lldM",
+                    static_cast<long long>(std::llround(static_cast<double>(count) / 1000000.0)));
+    }
+    return buffer;
+  }
+
+  static std::string noticeFormatCost(double total) {
+    if (!(total >= 0.01)) return "";
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), " (~$%.2f)", total);
+    return buffer;
+  }
+
+  static std::string formatCacheWarmingNoticeText(double totalCost, const std::string& note) {
+    char buffer[96];
+    std::snprintf(buffer, sizeof(buffer), "%.6f", totalCost);
+    std::string cost = buffer;
+    const size_t dot = cost.find('.');
+    if (dot != std::string::npos) {
+      size_t end = cost.size();
+      while (end > dot + 4 && cost[end - 1] == '0') --end;
+      cost.resize(end);
+    }
+    return "Cache warmed" + (note.empty() ? std::string() : " (" + note + ")") + ": $" + cost;
+  }
+
+  double noticeModelCacheReadRate(const std::string& provider,
+                                  const std::string& modelId) const {
+    for (const auto* model : detail::availableModels(config_)) {
+      if (!model || model->id != modelId) continue;
+      if (!provider.empty() && model->provider != provider) continue;
+      return model->cost.cacheRead;
+    }
+    return 0.0;
+  }
+
+  struct NoticePreviousRequest {
+    int64_t promptTokens = 0;
+    std::string modelKey;
+    int64_t timestamp = 0;
+    bool reportedCache = false;
+  };
+
+  bool scanNoticePreviousRequest(NoticePreviousRequest* out) const {
+    if (!session_) return false;
+    bool hasPrevious = false;
+    NoticePreviousRequest prev;
+    for (const auto& entry : session_->entries()) {
+      if (entry.type == "compaction" || entry.type == "branch_summary") {
+        hasPrevious = false;
+        continue;
+      }
+      if (entry.type == "usage" && entry.raw.stringOr("kind") == "cache_warm") {
+        const Json* usage = entry.raw.find("usage");
+        if (usage && usage->isObject()) {
+          const int64_t promptTokens = usage->intOr("input", 0) + usage->intOr("cacheRead", 0) +
+                                       usage->intOr("cacheWrite", 0);
+          if (promptTokens > 0) {
+            prev.promptTokens = promptTokens;
+            prev.modelKey = entry.raw.stringOr("provider") + "/" + entry.raw.stringOr("model");
+            prev.timestamp = noticeIsoToMs(entry.timestamp);
+            prev.reportedCache = true;
+            hasPrevious = true;
+          }
+        }
+        continue;
+      }
+      if (entry.type != "message") continue;
+      const Json* message = entry.message();
+      if (!message || !message->isObject()) continue;
+      if (message->stringOr("role") != "assistant") continue;
+      const Json* usage = message->find("usage");
+      if (!usage || !usage->isObject()) continue;
+      const int64_t promptTokens = usage->intOr("input", 0) + usage->intOr("cacheRead", 0) +
+                                   usage->intOr("cacheWrite", 0);
+      if (promptTokens <= 0) continue;
+      const bool reported =
+          (hasPrevious && prev.reportedCache) ||
+          (usage->intOr("cacheRead", 0) + usage->intOr("cacheWrite", 0) > 0);
+      const std::string provider = message->stringOr("provider");
+      std::string model = message->stringOr("model");
+      if (const Json* responseModel = message->find("responseModel");
+          responseModel && responseModel->isString()) {
+        model = responseModel->asString();
+      }
+      prev.promptTokens = promptTokens;
+      prev.modelKey = provider + "/" + model;
+      prev.timestamp = message->intOr("timestamp", noticeIsoToMs(entry.timestamp));
+      prev.reportedCache = reported;
+      hasPrevious = true;
+    }
+    if (hasPrevious && out) *out = prev;
+    return hasPrevious;
+  }
+
+  std::optional<std::string> cacheMissNoticeText(const pi::ai::AssistantMessage& assistant) const {
+    if (!config_.notices.cacheMisses) return std::nullopt;
+    NoticePreviousRequest prev;
+    if (!scanNoticePreviousRequest(&prev)) return std::nullopt;
+    const auto& usage = assistant.usage;
+    const int64_t promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+    if (promptTokens <= 0) return std::nullopt;
+    if (usage.cacheRead + usage.cacheWrite == 0 && !prev.reportedCache) return std::nullopt;
+    const int64_t missedTokens = std::min(prev.promptTokens, promptTokens) - usage.cacheRead;
+    if (missedTokens <= 1024) return std::nullopt;
+    const int64_t paidTokens = usage.input + usage.cacheWrite;
+    const double paidPerToken =
+        paidTokens > 0
+            ? (usage.cost.input + usage.cost.cacheWrite) / static_cast<double>(paidTokens)
+            : 0.0;
+    const double readPerToken =
+        usage.cacheRead > 0
+            ? usage.cost.cacheRead / static_cast<double>(usage.cacheRead)
+            : noticeModelCacheReadRate(assistant.provider, assistant.model) / 1000000.0;
+    const double missedCost = static_cast<double>(missedTokens) *
+                              std::max(0.0, paidPerToken - readPerToken);
+    if (missedTokens < 20000 && missedCost < 0.1) return std::nullopt;
+    const int64_t idleMs = std::max<int64_t>(0, assistant.timestamp - prev.timestamp);
+    const std::string responseModel =
+        assistant.responseModel ? *assistant.responseModel : assistant.model;
+    const bool modelChanged = assistant.provider + "/" + responseModel != prev.modelKey;
+    std::string label = "Cache miss";
+    if (modelChanged) {
+      label = "Cache miss after model switch";
+    } else if (idleMs >= 5 * 60 * 1000) {
+      label = "Cache miss after " +
+              std::to_string(static_cast<long long>(std::llround(static_cast<double>(idleMs) /
+                                                                60000.0))) +
+              "m idle";
+    }
+    return label + ": " + noticeFormatTokens(missedTokens) + " tokens re-billed" +
+           noticeFormatCost(missedCost);
+  }
+
+  struct DroppedReasoningNotice {
+    std::string diagnosticType;
+    std::string provider;
+    std::string noun;
+    int count = 0;
+    std::vector<std::string> reasons;
+  };
+
+  static std::optional<DroppedReasoningNotice> droppedReasoningNoticeFromJson(const Json* message) {
+    if (!message || !message->isObject()) return std::nullopt;
+    const Json* diagnostics = message->find("diagnostics");
+    if (!diagnostics || !diagnostics->isArray()) return std::nullopt;
+    for (const auto& diagnostic : diagnostics->asArray()) {
+      if (!diagnostic.isObject()) continue;
+      const std::string type = diagnostic.stringOr("type");
+      std::string provider;
+      std::string droppedType;
+      std::string singular;
+      std::string plural;
+      if (type == "anthropic_input_transformations") {
+        provider = "Anthropic";
+        droppedType = "thinking_dropped";
+        singular = "thinking block";
+        plural = "thinking blocks";
+      } else if (type == "openai_input_transformations") {
+        provider = "OpenAI";
+        droppedType = "reasoning";
+        singular = "reasoning item";
+        plural = "reasoning items";
+      } else {
+        continue;
+      }
+      const Json* details = diagnostic.find("details");
+      const Json* transformations = details && details->isObject()
+                                        ? details->find("transformations")
+                                        : nullptr;
+      if (!transformations || !transformations->isArray()) continue;
+      int count = 0;
+      std::set<std::string> reasons;
+      for (const auto& transformation : transformations->asArray()) {
+        if (!transformation.isObject()) continue;
+        if (transformation.stringOr("type") != droppedType) continue;
+        ++count;
+        if (const Json* reason = transformation.find("reason");
+            reason && reason->isString()) {
+          reasons.insert(reason->asString());
+        }
+      }
+      if (count == 0) continue;
+      DroppedReasoningNotice notice;
+      notice.diagnosticType = type;
+      notice.provider = provider;
+      notice.noun = count == 1 ? singular : plural;
+      notice.count = count;
+      notice.reasons.assign(reasons.begin(), reasons.end());
+      return notice;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<std::string> reasoningDropNoticeText(const pi::ai::AssistantMessage& assistant) const {
+    if (!config_.notices.reasoningDrops) return std::nullopt;
+    Json message = Json::object();
+    if (assistant.diagnostics.isArray()) message.set("diagnostics", assistant.diagnostics);
+    const auto dropped = droppedReasoningNoticeFromJson(&message);
+    if (!dropped) return std::nullopt;
+    if (session_) {
+      const auto& entries = session_->entries();
+      for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (it->type != "message") continue;
+        const Json* previousMessage = it->message();
+        if (!previousMessage || !previousMessage->isObject()) continue;
+        if (previousMessage->stringOr("role") != "assistant") continue;
+        const auto previous = droppedReasoningNoticeFromJson(previousMessage);
+        if (previous && previous->diagnosticType == dropped->diagnosticType &&
+            dropped->count <= previous->count) {
+          return std::nullopt;
+        }
+        break;
+      }
+    }
+    std::string text = dropped->provider + " dropped " + std::to_string(dropped->count) + " " +
+                       dropped->noun;
+    if (!dropped->reasons.empty()) {
+      text += ": ";
+      for (size_t i = 0; i < dropped->reasons.size(); ++i) {
+        if (i) text += ", ";
+        text += dropped->reasons[i];
+      }
+    }
+    text += " (details in session)";
+    return text;
+  }
+
+  void emitSessionNotice(const std::string& kind, const std::string& text,
+                         const Json* extraFields = nullptr) {
+    Json notice = Json::object();
+    notice.set("type", "session_notice");
+    notice.set("kind", kind);
+    notice.set("text", text);
+    if (extraFields && extraFields->isObject()) {
+      for (const auto& kv : extraFields->asObject()) notice.set(kv.first, kv.second);
+    }
+    emitLine(notice);
+  }
+
+  void emitCompactionCostNotice(const std::string& kind, const Json* usage) {
+    if (!config_.notices.compactionCosts || !usage || !usage->isObject()) return;
+    const int64_t tokens = usage->intOr("input", 0) + usage->intOr("output", 0) +
+                           usage->intOr("cacheRead", 0) + usage->intOr("cacheWrite", 0);
+    const Json* cost = usage->find("cost");
+    const double total = cost && cost->isObject() ? cost->doubleOr("total", 0.0) : 0.0;
+    const std::string label = kind == "compaction" ? "Compaction" : "Branch summary";
+    emitSessionNotice(kind == "compaction" ? "compaction_cost" : "branch_summary_cost",
+                      label + ": " + noticeFormatTokens(tokens) + " tokens billed" +
+                          noticeFormatCost(total));
+  }
+
+  void emitUiNotify(const std::string& message, const std::string& notifyType) {
+    if (!protocolOutput_) return;
+    Json event = Json::object();
+    event.set("type", "extension_ui_request");
+    event.set("id", "ui-" + std::to_string(nowMs()) + "-" +
+                        std::to_string(nextUiRequestId_.fetch_add(1)));
+    event.set("method", "notify");
+    event.set("message", message);
+    if (!notifyType.empty()) event.set("notifyType", notifyType);
+    emitLine(event);
+  }
+
+  std::string billingSessionId() const {
+    if (session_ && sessionActive_) return session_->sessionId();
+    if (agent_ && !agent_->sessionId().empty()) return agent_->sessionId();
+    return config_.sessionId;
+  }
+
+  static bool isSubscriptionProviderId(const std::string& providerId) {
+    static const std::set<std::string> kProviders = {
+        "anthropic",      "openai",       "openai-codex", "github-copilot",
+        "google-ai-ultra", "meta",         "xai",          "kimi-coding",
+    };
+    return kProviders.count(providerId) > 0;
+  }
+
+  bool providerUsesOAuth(const std::string& providerId) const {
+    if (providerId.empty()) return false;
+    std::filesystem::path writePath = config_.authWritePath.empty()
+                                          ? std::filesystem::path(config_.agentDir) / "auth.json"
+                                          : std::filesystem::path(config_.authWritePath);
+    std::filesystem::path fallbackPath =
+        config_.authFallbackPath.empty() ? std::filesystem::path()
+                                         : std::filesystem::path(config_.authFallbackPath);
+    pi::runtime::AuthStore store(writePath, fallbackPath);
+    std::optional<Json> credential;
+    std::string error;
+    if (!store.readCredential(providerId, &credential, &error) || !credential ||
+        !credential->isObject()) {
+      return false;
+    }
+    return credential->stringOr("type") == "oauth";
+  }
+
+  std::string radiusCreditPoolFor(const pi::ai::Model& model) const {
+    if (model.api != "pi-messages") return {};
+    const std::string sessionId = billingSessionId();
+    std::lock_guard<std::mutex> lock(billingMutex_);
+    if (!billingPool_) return {};
+    const BillingPoolState& state = *billingPool_;
+    if (state.sessionId != sessionId || state.provider != model.provider ||
+        state.modelId != model.id) {
+      return {};
+    }
+    return state.pool;
+  }
+
+  std::string billingLabelFor(const pi::ai::Model& model) const {
+    const std::string pool = radiusCreditPoolFor(model);
+    if (pool == "plan") return "(sub)";
+    if (pool == "payg") return "(payg)";
+    if (model.provider == "kimi-coding") return "(sub)";
+    if (isSubscriptionProviderId(model.provider) && providerUsesOAuth(model.provider)) {
+      return "(sub)";
+    }
+    return {};
+  }
+
+  std::string currentBillingLabel() const {
+    if (!agent_) return {};
+    return billingLabelFor(agent_->model());
+  }
+
+  void handleBillingHeaders(const pi::ai::Model& model, long status,
+                            const std::vector<std::pair<std::string, std::string>>& headers) {
+    if (status < 200 || status >= 300) return;
+    std::string headerPool;
+    if (model.api == "pi-messages") {
+      for (const auto& header : headers) {
+        std::string name = header.first;
+        for (char& ch : name) {
+          ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (name == "x-radius-credit-pool") {
+          headerPool = header.second;
+          break;
+        }
+      }
+    }
+    std::string warning;
+    if (headerPool != "plan" && headerPool != "payg") {
+      std::lock_guard<std::mutex> lock(billingMutex_);
+      billingPool_.reset();
+    } else {
+      const std::string sessionId = billingSessionId();
+      std::lock_guard<std::mutex> lock(billingMutex_);
+      std::string previous;
+      if (billingPool_ && model.api == "pi-messages" &&
+          billingPool_->sessionId == sessionId && billingPool_->provider == model.provider &&
+          billingPool_->modelId == model.id) {
+        previous = billingPool_->pool;
+      }
+      billingPool_ = BillingPoolState{sessionId, model.provider, model.id, headerPool};
+      if (previous == "plan" && headerPool == "payg") {
+        warning = "Your Radius membership credits have been used up. This model is now using "
+                  "pay-as-you-go credits.";
+      }
+    }
+    const std::string label = billingLabelFor(model);
+    std::string previousLabel;
+    {
+      std::lock_guard<std::mutex> lock(billingMutex_);
+      previousLabel = lastBillingLabel_;
+      lastBillingLabel_ = label;
+    }
+    if (label != previousLabel) {
+      Json event = Json::object();
+      event.set("type", "billing_label");
+      event.set("label", label);
+      emitLine(event);
+    }
+    if (!warning.empty()) emitUiNotify(warning, "warning");
+  }
+
   void onAgentEvent(const AgentEvent& event) {
     if (event.type == AgentEvent::Type::AgentStart) {
       turnIndex_ = 0;
@@ -2793,6 +3226,14 @@ class RpcServer {
         systemEmittedThisRun_ = true;
       }
     } else {
+      std::optional<std::string> cacheMissText;
+      std::optional<std::string> reasoningDropText;
+      if (event.type == AgentEvent::Type::MessageEnd && event.message &&
+          event.message->role == pi::agent::AgentMessage::Role::Assistant &&
+          event.message->assistant) {
+        reasoningDropText = reasoningDropNoticeText(*event.message->assistant);
+        cacheMissText = cacheMissNoticeText(*event.message->assistant);
+      }
       if (event.type == AgentEvent::Type::MessageEnd && sessionActive_ && event.message &&
           event.message->role != pi::agent::AgentMessage::Role::System) {
         const pi::session::SessionEntry entry =
@@ -2800,13 +3241,20 @@ class RpcServer {
         persistEntry(entry);
         if (event.message->role == pi::agent::AgentMessage::Role::Assistant) {
           lastAssistantEntryId_ = entry.id;
+          if (event.message->assistant) {
+            const auto& usage = event.message->assistant->usage;
+            cacheWarmingSetPromptTokens(usage.input + usage.cacheRead + usage.cacheWrite);
+          }
         }
       }
       emitLine(event.toJson());
+      if (reasoningDropText) emitSessionNotice("reasoning_drop", *reasoningDropText);
+      if (cacheMissText) emitSessionNotice("cache_miss", *cacheMissText);
     }
   }
 
   void emitAgentSettled(bool aborted) {
+    cacheWarmingOnAgentSettled();
     Json event = Json::object();
     event.set("type", "agent_settled");
     event.set("aborted", aborted);
@@ -3594,6 +4042,8 @@ class RpcServer {
       handleAbortBash(id);
     } else if (type == "get_session_stats") {
       handleGetSessionStats(id);
+    } else if (type == "get_cache_warming_status") {
+      handleGetCacheWarmingStatus(id);
     } else if (type == "export_html") {
       handleExportHtml(id, command);
     } else if (type == "create_bug_report") {
@@ -3724,10 +4174,559 @@ class RpcServer {
     }
   }
 
+  struct BillingPoolState {
+    std::string sessionId;
+    std::string provider;
+    std::string modelId;
+    std::string pool;
+  };
+
+  struct CacheWarmDecisionData {
+    std::string phase;
+    double warmCost = 0.0;
+    double missCost = 0.0;
+    double continuationProbability = 0.0;
+    double expectedSavings = 0.0;
+    bool economicsAvailable = false;
+    std::string action = "stop";
+  };
+
+  struct CacheWarmRunState {
+    pi::ai::ProviderConfig provider;
+    pi::ai::Model model;
+    pi::ai::StreamRequest request;
+    std::vector<AgentMessage> prefix;
+    std::string sessionId;
+    int64_t ttlMs = 0;
+    int64_t delayMs = 0;
+    int64_t refreshDeadlineAt = 0;
+    int64_t startedAt = 0;
+    int64_t nextWarmAt = 0;
+    std::string phase = "streaming";
+    bool timerActive = true;
+    bool refreshing = false;
+    bool extensionOverride = false;
+    uint64_t generation = 0;
+    std::shared_ptr<CancelToken> cancel;
+  };
+
+  struct CacheWarmStatusState {
+    std::string state = "inactive";
+    std::string reason = "waiting for first request";
+    std::optional<int64_t> nextWarmAt;
+    std::optional<CacheWarmDecisionData> decision;
+    bool extensionOverride = false;
+  };
+
+  static constexpr int64_t kCacheWarmingMaxAgeMs = 60LL * 60LL * 1000LL;
+  static constexpr int64_t kCacheWarmingMaxIdleAgeMs = 30LL * 60LL * 1000LL;
+  static constexpr double kCacheWarmingMinimumExpectedSavings = 0.05;
+  static constexpr double kCacheWarmingIdleContinuationProbability = 0.15;
+
+  static int64_t cacheWarmingDelayMs(int64_t ttlMs) {
+    if (ttlMs <= 10000) return -1;
+    const double ninety = static_cast<double>(ttlMs) * 0.9;
+    const int64_t margin = ttlMs - 10000;
+    return std::max<int64_t>(1, static_cast<int64_t>(std::floor(std::min(ninety, static_cast<double>(margin)))));
+  }
+
+  double cacheWarmingPrice(const pi::ai::Model& model, int64_t input, int64_t output,
+                           int64_t cacheRead, int64_t cacheWrite) const {
+    const int64_t inputTokens = input + cacheRead + cacheWrite;
+    double inputRate = model.cost.input;
+    double outputRate = model.cost.output;
+    double cacheReadRate = model.cost.cacheRead;
+    double cacheWriteRate = model.cost.cacheWrite;
+    const Json* cost = model.raw.isObject() ? model.raw.find("cost") : nullptr;
+    if (cost && cost->isObject()) {
+      const Json* tiers = cost->find("tiers");
+      if (tiers && tiers->isArray()) {
+        double matchedThreshold = -1.0;
+        for (const auto& tier : tiers->asArray()) {
+          if (!tier.isObject()) continue;
+          const Json* aboveValue = tier.find("inputTokensAbove");
+          if (!aboveValue || !aboveValue->isNumber()) continue;
+          const double above = aboveValue->asDouble();
+          if (static_cast<double>(inputTokens) > above && above > matchedThreshold) {
+            matchedThreshold = above;
+            inputRate = tier.doubleOr("input", inputRate);
+            outputRate = tier.doubleOr("output", outputRate);
+            cacheReadRate = tier.doubleOr("cacheRead", cacheReadRate);
+            cacheWriteRate = tier.doubleOr("cacheWrite", cacheWriteRate);
+          }
+        }
+      }
+    }
+    double imageRate = outputRate;
+    bool hasImageRate = false;
+    if (model.cost.imageOutput) {
+      imageRate = *model.cost.imageOutput;
+      hasImageRate = true;
+    } else if (cost && cost->isObject()) {
+      if (const Json* imageOutput = cost->find("imageOutput");
+          imageOutput && imageOutput->isNumber()) {
+        imageRate = imageOutput->asDouble();
+        hasImageRate = true;
+      }
+    }
+    const double inputCost = (inputRate / 1000000.0) * static_cast<double>(input);
+    const double outputCost = hasImageRate
+                                  ? (imageRate / 1000000.0) * static_cast<double>(output)
+                                  : (outputRate / 1000000.0) * static_cast<double>(output);
+    const double cacheReadCost = (cacheReadRate / 1000000.0) * static_cast<double>(cacheRead);
+    const double cacheWriteCost = (cacheWriteRate / 1000000.0) * static_cast<double>(cacheWrite);
+    return inputCost + outputCost + cacheReadCost + cacheWriteCost;
+  }
+
+  CacheWarmDecisionData cacheWarmingEvaluate(const pi::ai::Model& model,
+                                             int64_t promptTokens,
+                                             const std::string& phase) const {
+    const double cacheHitCost = cacheWarmingPrice(model, 0, 0, promptTokens, 0);
+    const double cacheMissCost = model.cost.cacheWrite > 0.0
+                                     ? cacheWarmingPrice(model, 0, 0, 0, promptTokens)
+                                     : cacheWarmingPrice(model, promptTokens, 0, 0, 0);
+    const double warmCost = cacheWarmingPrice(model, 0, 1, promptTokens, 0);
+    const double missCost = std::max(0.0, cacheMissCost - cacheHitCost);
+    CacheWarmDecisionData decision;
+    decision.phase = phase;
+    decision.warmCost = warmCost;
+    decision.missCost = missCost;
+    decision.continuationProbability =
+        phase == "idle" ? kCacheWarmingIdleContinuationProbability : 1.0;
+    decision.economicsAvailable =
+        promptTokens > 0 && (cacheHitCost > 0.0 || cacheMissCost > 0.0);
+    decision.expectedSavings = decision.continuationProbability * missCost - warmCost;
+    decision.action = decision.expectedSavings >= kCacheWarmingMinimumExpectedSavings ? "warm" : "stop";
+    return decision;
+  }
+
+  static Json cacheWarmingDecisionJson(const CacheWarmDecisionData& decision) {
+    Json json = Json::object();
+    json.set("phase", decision.phase);
+    json.set("warmCost", decision.warmCost);
+    json.set("missCost", decision.missCost);
+    json.set("continuationProbability", decision.continuationProbability);
+    json.set("expectedSavings", decision.expectedSavings);
+    json.set("economicsAvailable", decision.economicsAvailable);
+    json.set("action", decision.action);
+    return json;
+  }
+
+  static int64_t cacheWarmingPromptTokensFromMessages(const std::vector<AgentMessage>& messages) {
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+      if (it->role == AgentMessage::Role::Assistant && it->assistant) {
+        const auto& usage = it->assistant->usage;
+        return usage.input + usage.cacheRead + usage.cacheWrite;
+      }
+    }
+    return 0;
+  }
+
+  bool cacheWarmingContextIsCurrent(const CacheWarmRunState& run) const {
+    if (run.sessionId != (agent_ ? agent_->sessionId() : config_.sessionId)) return false;
+    if (!agent_) return false;
+    const pi::ai::Model currentModel = agent_->model();
+    if (currentModel.provider != run.model.provider || currentModel.id != run.model.id) return false;
+    const std::vector<AgentMessage> currentMessages = agent_->messages();
+    if (currentMessages.size() < run.prefix.size()) return false;
+    for (size_t i = 0; i < run.prefix.size(); ++i) {
+      if (pi::agent::agentMessageToJson(run.prefix[i]).dump() !=
+          pi::agent::agentMessageToJson(currentMessages[i]).dump()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void cacheWarmingStopLocked(const std::string& reason,
+                              std::optional<CacheWarmDecisionData> decision = std::nullopt,
+                              bool extensionOverride = false) {
+    if (cacheWarmRun_ && cacheWarmRun_->cancel) cacheWarmRun_->cancel->cancel();
+    cacheWarmRun_.reset();
+    cacheWarmInactive_.state = "inactive";
+    cacheWarmInactive_.reason = reason;
+    cacheWarmInactive_.nextWarmAt.reset();
+    cacheWarmInactive_.decision = std::move(decision);
+    cacheWarmInactive_.extensionOverride = extensionOverride;
+    cacheWarmCv_.notify_all();
+  }
+
+  void cacheWarmingScheduleLocked(CacheWarmRunState& run) {
+    run.extensionOverride = false;
+    const int64_t now = nowMs();
+    run.nextWarmAt = now + run.delayMs;
+    run.refreshDeadlineAt = run.nextWarmAt + (run.ttlMs - run.delayMs) / 2;
+    const int64_t deadline =
+        run.startedAt + (run.phase == "idle" ? kCacheWarmingMaxIdleAgeMs : kCacheWarmingMaxAgeMs);
+    if (run.nextWarmAt > deadline || now >= deadline) {
+      cacheWarmingStopLocked(run.phase == "idle" ? "30-minute idle safety limit reached"
+                                                 : "one-hour safety limit reached");
+      return;
+    }
+    run.timerActive = true;
+    run.refreshing = false;
+    cacheWarmCv_.notify_all();
+  }
+
+  void cacheWarmingStart(const pi::ai::ProviderConfig& provider,
+                         const pi::ai::Model& model,
+                         const pi::ai::StreamRequest& request) {
+    if (!cacheWarmingLoopActive_.load()) return;
+    const std::string sessionId = agent_ ? agent_->sessionId() : config_.sessionId;
+    if (request.sessionId != sessionId) return;
+    CacheWarmRunState run;
+    run.provider = provider;
+    run.model = model;
+    run.request = request;
+    run.sessionId = sessionId;
+    if (agent_) run.prefix = agent_->messages();
+    const int64_t promptTokens = cacheWarmingPromptTokensFromMessages(run.prefix);
+
+    std::lock_guard<std::mutex> lock(cacheWarmMutex_);
+    if (cacheWarmRun_ && cacheWarmRun_->cancel) cacheWarmRun_->cancel->cancel();
+    cacheWarmRun_.reset();
+    const uint64_t generation = ++cacheWarmGeneration_;
+    cacheWarmLastPromptTokens_ = promptTokens;
+
+    auto stopWith = [&](const std::string& reason) {
+      cacheWarmInactive_.state = "inactive";
+      cacheWarmInactive_.reason = reason;
+      cacheWarmInactive_.nextWarmAt.reset();
+      cacheWarmInactive_.decision.reset();
+      cacheWarmInactive_.extensionOverride = false;
+    };
+    if (cacheWarmingMode_ == "off") {
+      stopWith("cache warming disabled");
+      cacheWarmCv_.notify_all();
+      return;
+    }
+    const bool reasoning = !request.reasoningEffort.empty() && request.reasoningEffort != "off";
+    if (reasoning && model.api == "anthropic-messages" &&
+        !pi::ai::modelCompatBool(model, "forceAdaptiveThinking", false)) {
+      stopWith("request cannot be replayed safely");
+      cacheWarmCv_.notify_all();
+      return;
+    }
+    std::string retention = request.cacheRetention;
+    if (retention.empty()) {
+      const char* envRetention = std::getenv("PI_CACHE_RETENTION");
+      retention = (envRetention && std::string(envRetention) == "long") ? "long" : "short";
+    }
+    if (retention == "none") {
+      stopWith("request disabled prompt caching");
+      cacheWarmCv_.notify_all();
+      return;
+    }
+    bool ttlFound = false;
+    int64_t ttlMs = 0;
+    if (model.raw.isObject()) {
+      const Json* promptCache = model.raw.find("promptCache");
+      if (promptCache && promptCache->isObject()) {
+        const Json* seconds = promptCache->find(retention);
+        if (seconds && seconds->isNumber()) {
+          ttlFound = true;
+          ttlMs = static_cast<int64_t>(std::floor(seconds->asDouble() * 1000.0));
+        }
+      }
+    }
+    if (!ttlFound) {
+      stopWith("cache lifetime unavailable");
+      cacheWarmCv_.notify_all();
+      return;
+    }
+    const int64_t delayMs = cacheWarmingDelayMs(ttlMs);
+    if (delayMs < 0) {
+      stopWith("cache lifetime unavailable");
+      cacheWarmCv_.notify_all();
+      return;
+    }
+    const int64_t now = nowMs();
+    run.ttlMs = ttlMs;
+    run.delayMs = delayMs;
+    run.startedAt = now;
+    run.phase = "streaming";
+    run.generation = generation;
+    run.cancel = std::make_shared<CancelToken>();
+    run.timerActive = true;
+    run.nextWarmAt = now + delayMs;
+    run.refreshDeadlineAt = run.nextWarmAt + (ttlMs - delayMs) / 2;
+    const int64_t deadline = run.startedAt + kCacheWarmingMaxAgeMs;
+    if (run.nextWarmAt > deadline || now >= deadline) {
+      stopWith("one-hour safety limit reached");
+      cacheWarmCv_.notify_all();
+      return;
+    }
+    cacheWarmRun_ = std::move(run);
+    cacheWarmInactive_.state = "inactive";
+    cacheWarmInactive_.reason = "waiting for first request";
+    cacheWarmInactive_.nextWarmAt.reset();
+    cacheWarmInactive_.decision.reset();
+    cacheWarmInactive_.extensionOverride = false;
+    cacheWarmCv_.notify_all();
+  }
+
+  void cacheWarmingWorkerLoop() {
+    std::unique_lock<std::mutex> lock(cacheWarmMutex_);
+    for (;;) {
+      if (cacheWarmStop_) return;
+      if (!cacheWarmRun_) {
+        cacheWarmCv_.wait(lock, [this]() { return cacheWarmStop_ || cacheWarmRun_.has_value(); });
+        continue;
+      }
+      CacheWarmRunState& run = *cacheWarmRun_;
+      if (run.refreshing || !run.timerActive) {
+        cacheWarmCv_.wait(lock);
+        continue;
+      }
+      const int64_t now = nowMs();
+      if (now < run.nextWarmAt) {
+        const int64_t waitMs = std::max<int64_t>(1, run.nextWarmAt - now);
+        const uint64_t generation = run.generation;
+        cacheWarmCv_.wait_for(lock, std::chrono::milliseconds(waitMs), [this, generation]() {
+          return cacheWarmStop_ || !cacheWarmRun_ || cacheWarmRun_->generation != generation;
+        });
+        continue;
+      }
+      const uint64_t generation = run.generation;
+      if (cacheWarmingMode_ == "off") {
+        cacheWarmingStopLocked("cache warming disabled");
+        continue;
+      }
+      if (cacheWarmingMode_ == "streaming" && run.phase == "idle") {
+        cacheWarmingStopLocked("agent run settled");
+        continue;
+      }
+      if (!cacheWarmingContextIsCurrent(run)) {
+        cacheWarmingStopLocked("conversation context changed");
+        continue;
+      }
+      if (now > run.refreshDeadlineAt) {
+        cacheWarmingStopLocked("cache refresh deadline missed");
+        continue;
+      }
+      const CacheWarmDecisionData decision =
+          cacheWarmingEvaluate(run.model, cacheWarmLastPromptTokens_, run.phase);
+      run.timerActive = false;
+      run.refreshing = true;
+      const std::string phase = run.phase;
+      const pi::ai::ProviderConfig warmProvider = run.provider;
+      const pi::ai::Model warmModel = run.model;
+      pi::ai::StreamRequest warmRequest = run.request;
+      const std::shared_ptr<CancelToken> cancel = run.cancel;
+      lock.unlock();
+
+      std::string overrideAction;
+      if (piExtensions_) {
+        Json event = Json::object();
+        event.set("type", "cache_warming_decision");
+        event.set("warmCost", decision.warmCost);
+        event.set("missCost", decision.missCost);
+        event.set("continuationProbability", decision.continuationProbability);
+        event.set("action", decision.action);
+        try {
+          Json result = piExtensions_->runHook("cache_warming_decision", event);
+          if (result.isObject()) {
+            const Json* action = result.find("action");
+            if (action && action->isString() &&
+                (action->asString() == "warm" || action->asString() == "stop")) {
+              overrideAction = action->asString();
+            }
+          }
+        } catch (...) {
+        }
+      }
+
+      lock.lock();
+      if (cacheWarmStop_ || !cacheWarmRun_ || cacheWarmRun_->generation != generation) continue;
+      if (nowMs() > cacheWarmRun_->refreshDeadlineAt) {
+        cacheWarmingStopLocked("cache refresh deadline missed");
+        continue;
+      }
+      const bool extensionOverride = !overrideAction.empty() && overrideAction != decision.action;
+      const std::string action = overrideAction.empty() ? decision.action : overrideAction;
+      if (action == "stop") {
+        const std::string reason =
+            extensionOverride ? "stopped by extension"
+                              : (decision.economicsAvailable ? "expected savings below threshold"
+                                                             : "cache economics unavailable");
+        cacheWarmingStopLocked(reason, decision, extensionOverride);
+        continue;
+      }
+      cacheWarmRun_->extensionOverride = extensionOverride;
+      cacheWarmRun_->refreshing = true;
+      cacheWarmRun_->timerActive = false;
+
+      warmRequest.maxTokens = 1;
+      warmRequest.disableContinuation = true;
+      warmRequest.maxRetries = 0;
+      lock.unlock();
+
+      pi::ai::StreamClient::Result warmResult;
+      try {
+        pi::ai::StreamClient client;
+        pi::ai::HttpOptions httpOptions;
+        httpOptions.isCancelled = [cancel]() {
+          return cancel && cancel->isCancelled();
+        };
+        warmResult = client.stream(warmProvider, warmModel, warmRequest, {}, httpOptions);
+      } catch (...) {
+      }
+      lock.lock();
+      if (cacheWarmStop_ || !cacheWarmRun_ || cacheWarmRun_->generation != generation) continue;
+      if (warmResult.ok && warmResult.message.stopReason != pi::ai::StopReason::Error &&
+          warmResult.message.stopReason != pi::ai::StopReason::Aborted) {
+        const std::string provider = warmResult.message.provider.empty()
+                                         ? warmModel.provider
+                                         : warmResult.message.provider;
+        const std::string responseModel =
+            warmResult.message.responseModel.value_or(
+                warmResult.message.model.empty() ? warmModel.id : warmResult.message.model);
+        const Json usageJson = pi::ai::usageToJson(warmResult.message.usage);
+        const std::string note = extensionOverride ? "extension override" : "";
+        const std::string sessionId = cacheWarmRun_->sessionId;
+        postLoopTask([this, provider, responseModel, usageJson, note, sessionId]() {
+          if (!session_ || !sessionActive_ || session_->sessionId() != sessionId) return;
+          const pi::session::SessionEntry entry =
+              session_->appendUsage("cache_warm", provider, responseModel, usageJson, note);
+          persistEntry(entry);
+          Json event = Json::object();
+          event.set("type", "entry_appended");
+          event.set("entry", entry.toJson());
+          emitLine(event);
+          if (config_.notices.cacheWarming) {
+            const Json* cost = usageJson.find("cost");
+            const double total =
+                cost && cost->isObject() ? cost->doubleOr("total", 0.0) : 0.0;
+            Json extra = Json::object();
+            extra.set("note", note);
+            extra.set("amount", total);
+            emitSessionNotice("cache_warming", formatCacheWarmingNoticeText(total, note),
+                              &extra);
+          }
+        });
+      }
+      if (cacheWarmingMode_ == "off") {
+        cacheWarmingStopLocked("cache warming disabled");
+        continue;
+      }
+      if (cacheWarmingMode_ == "streaming" && cacheWarmRun_->phase == "idle") {
+        cacheWarmingStopLocked("agent run settled");
+        continue;
+      }
+      cacheWarmingScheduleLocked(*cacheWarmRun_);
+    }
+  }
+
+  void startCacheWarmingThread() {
+    if (cacheWarmThread_.joinable()) return;
+    cacheWarmStop_ = false;
+    cacheWarmThread_ = std::thread([this]() { cacheWarmingWorkerLoop(); });
+  }
+
+  void stopCacheWarmingThread() {
+    {
+      std::lock_guard<std::mutex> lock(cacheWarmMutex_);
+      cacheWarmStop_ = true;
+      if (cacheWarmRun_ && cacheWarmRun_->cancel) cacheWarmRun_->cancel->cancel();
+      cacheWarmRun_.reset();
+      cacheWarmCv_.notify_all();
+    }
+    if (cacheWarmThread_.joinable()) cacheWarmThread_.join();
+  }
+
+  void cacheWarmingOnAgentSettled() {
+    std::lock_guard<std::mutex> lock(cacheWarmMutex_);
+    if (!cacheWarmRun_) return;
+    if (cacheWarmingMode_ == "streaming") {
+      cacheWarmingStopLocked("agent run settled");
+      return;
+    }
+    cacheWarmRun_->phase = "idle";
+    const int64_t deadline = cacheWarmRun_->startedAt + kCacheWarmingMaxIdleAgeMs;
+    if (cacheWarmRun_->nextWarmAt > deadline || nowMs() >= deadline) {
+      cacheWarmingStopLocked("30-minute idle safety limit reached");
+      return;
+    }
+    cacheWarmCv_.notify_all();
+  }
+
+  void cacheWarmingOnModeChanged() {
+    std::lock_guard<std::mutex> lock(cacheWarmMutex_);
+    cacheWarmingMode_ = config_.cacheWarming;
+    if (!cacheWarmRun_) {
+      cacheWarmCv_.notify_all();
+      return;
+    }
+    if (cacheWarmingMode_ == "off") {
+      cacheWarmingStopLocked("cache warming disabled");
+      return;
+    }
+    if (cacheWarmingMode_ == "streaming" && cacheWarmRun_->phase == "idle") {
+      cacheWarmingStopLocked("agent run settled");
+      return;
+    }
+    cacheWarmCv_.notify_all();
+  }
+
+  void cacheWarmingCancel(const std::string& reason = "inactive") {
+    std::lock_guard<std::mutex> lock(cacheWarmMutex_);
+    cacheWarmingStopLocked(reason);
+    cacheWarmLastPromptTokens_ =
+        agent_ ? cacheWarmingPromptTokensFromMessages(agent_->messages()) : 0;
+  }
+
+  void cacheWarmingSetPromptTokens(int64_t tokens) {
+    std::lock_guard<std::mutex> lock(cacheWarmMutex_);
+    cacheWarmLastPromptTokens_ = tokens;
+  }
+
+  Json cacheWarmingStatusJson() const {
+    std::lock_guard<std::mutex> lock(cacheWarmMutex_);
+    auto render = [&](const CacheWarmStatusState& status) {
+      Json json = Json::object();
+      json.set("state", status.state);
+      if (!status.reason.empty()) json.set("reason", status.reason);
+      if (status.nextWarmAt) json.set("nextWarmAt", *status.nextWarmAt);
+      if (status.decision) json.set("decision", cacheWarmingDecisionJson(*status.decision));
+      if (status.extensionOverride) json.set("extensionOverride", true);
+      return json;
+    };
+    if (cacheWarmingMode_ == "off") {
+      CacheWarmStatusState status;
+      status.state = "inactive";
+      status.reason = "cache warming disabled";
+      return render(status);
+    }
+    if (!cacheWarmRun_) return render(cacheWarmInactive_);
+    const CacheWarmRunState& run = *cacheWarmRun_;
+    if (!cacheWarmingContextIsCurrent(run)) {
+      CacheWarmStatusState status;
+      status.state = "inactive";
+      status.reason = "conversation context changed";
+      return render(status);
+    }
+    const CacheWarmDecisionData decision =
+        cacheWarmingEvaluate(run.model, cacheWarmLastPromptTokens_, run.phase);
+    CacheWarmStatusState status;
+    const bool refreshing = run.refreshing;
+    if (!decision.economicsAvailable && !refreshing) {
+      status.state = "inactive";
+      status.reason = "cache economics unavailable";
+      return render(status);
+    }
+    status.state = refreshing ? "refreshing" : "scheduled";
+    status.nextWarmAt = run.nextWarmAt;
+    status.decision = decision;
+    status.extensionOverride = run.extensionOverride;
+    return render(status);
+  }
+
   pi::agent::StreamResult piStreamFn(const pi::ai::ProviderConfig& providerIn,
                                     const pi::ai::Model& modelIn,
                                     const pi::ai::StreamRequest& requestIn,
                                     const pi::agent::StreamCallbacks& callbacks) {
+    const pi::ai::ProviderConfig originalProviderIn = providerIn;
+    const pi::ai::Model originalModelIn = modelIn;
     pi::ai::ProviderConfig provider = providerIn;
     pi::ai::Model model = modelIn;
     pi::ai::StreamRequest request = requestIn;
@@ -4061,14 +5060,31 @@ class RpcServer {
       }
       if (callbacks.onEvent) callbacks.onEvent(event);
     };
-    auto result = client.stream(provider, model, request, sink, options);
-    if (piExtensions_) {
+    if (originalModelIn.api != "pi-virtual" &&
+        originalProviderIn.id == provider.id && originalModelIn.provider == model.provider &&
+        originalModelIn.id == model.id) {
+      cacheWarmingStart(provider, model, request);
+    }
+    pi::ai::StreamClient::RequestHooks requestHooks;
+    requestHooks.onHeaders = [&](long status,
+                                 const std::vector<std::pair<std::string, std::string>>& headers) {
+      handleBillingHeaders(model, status, headers);
+      if (!piExtensions_) return;
       Json responseEvent = Json::object();
       responseEvent.set("type", "after_provider_response");
-      responseEvent.set("status", result.ok ? 200 : 0);
-      responseEvent.set("headers", Json::object());
+      responseEvent.set("status", static_cast<int64_t>(status));
+      Json headerObj = Json::object();
+      for (const auto& header : headers) {
+        std::string name = header.first;
+        for (char& ch : name) {
+          ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        headerObj.set(name, header.second);
+      }
+      responseEvent.set("headers", std::move(headerObj));
       piExtensions_->emitEvent("after_provider_response", responseEvent);
-    }
+    };
+    auto result = client.stream(provider, model, request, sink, options, requestHooks);
     pi::agent::StreamResult out;
     out.ok = result.ok;
     out.message = result.message;
@@ -5350,6 +6366,8 @@ class RpcServer {
     const std::string name = currentSessionName();
     if (!name.empty()) data.set("sessionName", name);
     data.set("autoCompactionEnabled", config_.compaction.enabled);
+    const std::string billingLabel = currentBillingLabel();
+    if (!billingLabel.empty()) data.set("billingLabel", billingLabel);
     data.set("messageCount",
              static_cast<int64_t>(agent_->messageCount() + (systemMessageInTranscript_ ? 1 : 0)));
     data.set("pendingMessageCount", static_cast<int64_t>(agent_->pendingMessageCount()));
@@ -5358,6 +6376,15 @@ class RpcServer {
 
   void handleGetUiSettings(const std::optional<Json>& id) {
     Json data = Json::object();
+    data.set("cacheWarming", config_.cacheWarming);
+    {
+      Json notices = Json::object();
+      notices.set("cacheMisses", config_.notices.cacheMisses);
+      notices.set("cacheWarming", config_.notices.cacheWarming);
+      notices.set("compactionCosts", config_.notices.compactionCosts);
+      notices.set("reasoningDrops", config_.notices.reasoningDrops);
+      data.set("notices", std::move(notices));
+    }
     data.set("showImages", config_.showImages);
     data.set("imageWidthCells", config_.imageWidthCells);
     data.set("hideThinkingBlock", config_.hideThinkingBlock);
@@ -5601,6 +6628,15 @@ class RpcServer {
     data.set("transport", config_.transport);
     data.set("websocketConnectTimeoutMs", config_.websocketConnectTimeoutMs);
     data.set("httpIdleTimeoutMs", config_.httpIdleTimeoutMs);
+    data.set("cacheWarming", config_.cacheWarming);
+    {
+      Json notices = Json::object();
+      notices.set("cacheMisses", config_.notices.cacheMisses);
+      notices.set("cacheWarming", config_.notices.cacheWarming);
+      notices.set("compactionCosts", config_.notices.compactionCosts);
+      notices.set("reasoningDrops", config_.notices.reasoningDrops);
+      data.set("notices", std::move(notices));
+    }
     data.set("showImages", config_.showImages);
     data.set("imageWidthCells", config_.imageWidthCells);
     data.set("hideThinkingBlock", config_.hideThinkingBlock);
@@ -6992,6 +8028,22 @@ class RpcServer {
     Json merged = mergeSettingsJson(current, patch);
     // Legacy `queueMode` migrated to `steeringMode`; never persist both.
     if (merged.has("steeringMode")) merged.erase("queueMode");
+    // Legacy `showCacheMissNotices` migrated to notices.*; explicit notice keys win.
+    if (const Json* legacy = merged.find("showCacheMissNotices"); legacy && legacy->isBool()) {
+      const bool shown = legacy->asBool();
+      Json notices = Json::object();
+      notices.set("cacheMisses", shown);
+      notices.set("cacheWarming", shown);
+      notices.set("compactionCosts", shown);
+      notices.set("reasoningDrops", shown);
+      if (const Json* existing = merged.find("notices"); existing && existing->isObject()) {
+        notices = mergeSettingsJson(notices, *existing);
+      }
+      merged.set("notices", std::move(notices));
+      merged.erase("showCacheMissNotices");
+    } else if (const Json* legacy = merged.find("showCacheMissNotices"); legacy) {
+      merged.erase("showCacheMissNotices");
+    }
     fs::create_directories(dir, ec);
     const fs::path temp = path.string() + ".tmp";
     {
@@ -7194,6 +8246,21 @@ class RpcServer {
         }
       }
     }
+    if (const Json* value = patch->find("cacheWarming"); value) {
+      if (!value->isString() || (value->asString() != "off" &&
+                                 value->asString() != "streaming" &&
+                                 value->asString() != "idle")) {
+        return fail("Invalid cacheWarming setting");
+      }
+    }
+    if (const Json* notices = patch->find("notices"); notices) {
+      if (!notices->isObject()) return fail("Invalid notices setting");
+      for (const char* key : {"cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops"}) {
+        if (const Json* value = notices->find(key); value && !value->isBool()) {
+          return fail(std::string("Invalid notices.") + key + " setting");
+        }
+      }
+    }
     if (const Json* branch = patch->find("branchSummary"); branch) {
       if (!branch->isObject()) return fail("Invalid branchSummary setting");
       if (const Json* reserve = branch->find("reserveTokens");
@@ -7323,6 +8390,37 @@ class RpcServer {
     if (const Json* warnings = section("warnings")) {
       for (const auto& kv : warnings->asObject()) {
         if (kv.second.isBool()) config_.warnings[kv.first] = kv.second.asBool();
+      }
+    }
+    if (const Json* value = effectivePatch.find("cacheWarming"); value && value->isString()) {
+      config_.cacheWarming = value->asString();
+      cacheWarmingOnModeChanged();
+    }
+    if (const Json* notices = effectivePatch.find("notices"); notices && notices->isObject()) {
+      if (const Json* value = notices->find("cacheMisses"); value && value->isBool()) {
+        config_.notices.cacheMisses = value->asBool();
+      }
+      if (const Json* value = notices->find("cacheWarming"); value && value->isBool()) {
+        config_.notices.cacheWarming = value->asBool();
+      }
+      if (const Json* value = notices->find("compactionCosts"); value && value->isBool()) {
+        config_.notices.compactionCosts = value->asBool();
+      }
+      if (const Json* value = notices->find("reasoningDrops"); value && value->isBool()) {
+        config_.notices.reasoningDrops = value->asBool();
+      }
+    }
+    if (const Json* legacy = effectivePatch.find("showCacheMissNotices"); legacy && legacy->isBool()) {
+      const bool shown = legacy->asBool();
+      config_.notices.cacheMisses = shown;
+      config_.notices.cacheWarming = shown;
+      config_.notices.compactionCosts = shown;
+      config_.notices.reasoningDrops = shown;
+      if (const Json* notices = effectivePatch.find("notices"); notices && notices->isObject()) {
+        if (const Json* value = notices->find("cacheMisses"); value && value->isBool()) config_.notices.cacheMisses = value->asBool();
+        if (const Json* value = notices->find("cacheWarming"); value && value->isBool()) config_.notices.cacheWarming = value->asBool();
+        if (const Json* value = notices->find("compactionCosts"); value && value->isBool()) config_.notices.compactionCosts = value->asBool();
+        if (const Json* value = notices->find("reasoningDrops"); value && value->isBool()) config_.notices.reasoningDrops = value->asBool();
       }
     }
     if (const Json* value = patch->find("fullscreenExitOutput"); value && value->isString()) {
@@ -7526,6 +8624,8 @@ class RpcServer {
     sessionLoadedFromFile_ = false;
     config_.noSession = false;
     config_.sessionId = session_->sessionId();
+    cacheWarmingCancel();
+    agent_->setSessionId(config_.sessionId);
     agent_->setCwd(activeCwd());
     agent_->setMessages({});
     agent_->setSystemPrompt(renderSystemSections(composeSystemSections()));
@@ -7596,6 +8696,7 @@ class RpcServer {
       }
     }
     stopActiveRunAndJoin();
+    cacheWarmingCancel();
     emitSessionLifecycle("session_shutdown", "new");
     if (!config_.noSession) {
       std::error_code ec;
@@ -7633,6 +8734,7 @@ class RpcServer {
       sessionName_ = requestedName.empty() ? config_.sessionName : requestedName;
     }
     sessionLoadedFromFile_ = false;
+    agent_->setSessionId(config_.sessionId);
     agent_->setCwd(config_.cwd);
     agent_->setMessages({});
     agent_->setSystemPrompt(renderSystemSections(composeSystemSections()));
@@ -8093,6 +9195,9 @@ class RpcServer {
       data.set("fromExtension", fromExtension);
     }
     emitSuccess(id, "switch_leaf", &data);
+    if (summaryEntry) {
+      emitCompactionCostNotice("branch_summary", summaryEntry->raw.find("usage"));
+    }
   }
 
   void handleGetTree(const std::optional<Json>& id) {
@@ -8294,6 +9399,13 @@ class RpcServer {
     emitSuccess(id, "set_session_name");
   }
 
+  void handleGetCacheWarmingStatus(const std::optional<Json>& id) {
+    Json data = Json::object();
+    data.set("mode", config_.cacheWarming);
+    data.set("cacheWarming", cacheWarmingStatusJson());
+    emitSuccess(id, "get_cache_warming_status", &data);
+  }
+
   void handleGetSessionStats(const std::optional<Json>& id) {
     int64_t userMessages = 0;
     int64_t assistantMessages = 0;
@@ -8406,6 +9518,8 @@ class RpcServer {
       }
       data.set("contextUsage", std::move(contextUsage));
     }
+    const std::string billingLabel = currentBillingLabel();
+    if (!billingLabel.empty()) data.set("billingLabel", billingLabel);
     emitSuccess(id, "get_session_stats", &data);
   }
 
@@ -9366,6 +10480,9 @@ class RpcServer {
     event.set("aborted", false);
     event.set("willRetry", willRetry);
     emitLine(event);
+    if (const Json* usage = entry->raw.find("usage"); usage && usage->isObject()) {
+      emitCompactionCostNotice("compaction", usage);
+    }
     {
       Json compactEvent = Json::object();
       compactEvent.set("type", "session_compact");
@@ -9516,6 +10633,9 @@ class RpcServer {
         event.set("willRetry", false);
         emitLine(event);
       }
+      if (const Json* usage = entry->raw.find("usage"); usage && usage->isObject()) {
+        emitCompactionCostNotice("compaction", usage);
+      }
       if (promptDisposition) data.set("disposition", "handled");
       {
         Json compactEvent = Json::object();
@@ -9575,6 +10695,19 @@ class RpcServer {
   bool sessionLoadedFromFile_ = false;
   bool sessionSystemPersisted_ = false;
   std::unique_ptr<Agent> agent_;
+  std::atomic<bool> cacheWarmingLoopActive_{false};
+  mutable std::mutex cacheWarmMutex_;
+  mutable std::mutex billingMutex_;
+  std::optional<BillingPoolState> billingPool_;
+  std::string lastBillingLabel_;
+  std::condition_variable cacheWarmCv_;
+  std::thread cacheWarmThread_;
+  bool cacheWarmStop_ = false;
+  uint64_t cacheWarmGeneration_ = 0;
+  std::string cacheWarmingMode_ = "idle";
+  std::optional<CacheWarmRunState> cacheWarmRun_;
+  CacheWarmStatusState cacheWarmInactive_;
+  int64_t cacheWarmLastPromptTokens_ = 0;
   std::mutex runMutex_;
   std::condition_variable runCv_;
   bool running_ = false;

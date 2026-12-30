@@ -2817,7 +2817,6 @@ export function contentText(content, separator = "\n") {
   if (!Array.isArray(content)) return "";
   return content.filter((block) => block && block.type === "text" && typeof block.text === "string").map((block) => block.text).join(separator);
 }
-export const CACHE_WARMING_MAX_IDLE_AGE_MS = 30 * 60 * 1000;
 export function clampThinkingLevel(level) { return level; }
 export function createProvider(options) { return Object.assign({}, options || {}); }
 export function envApiKeyAuth(name) { return { type: "api_key", env: String(name || "") }; }
@@ -3906,7 +3905,9 @@ export function withClientIdentity(models, identity) {
 }
 
 export const CACHE_WARMING_MAX_AGE_MS = 3600000;
-export const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.1;
+export const CACHE_WARMING_MAX_IDLE_AGE_MS = 1800000;
+export const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05;
+export const CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY = 0.15;
 export class EventStream {
   constructor() { this._queue = []; this._waiters = []; this._ended = false; }
   push(value) { if (this._ended) return; if (this._waiters.length) this._waiters.shift()({ value, done: false }); else this._queue.push(value); }
@@ -3938,12 +3939,72 @@ export class InMemoryModelsStore {
 export class ModelsError extends Error { constructor(message, code, cause) { super(String(message)); this.name = "ModelsError"; if (code !== undefined) this.code = code; if (cause !== undefined) this.cause = cause; } }
 export function createInitialSystemMessage(prompt) { return { role: "system", content: [{ type: "text", text: String(prompt || "") }], timestamp: Date.now() }; }
 export function createModels(options) { const providers = new Map(); const models = []; const api = { providers, models, getProviders() { return Array.from(providers.values()); }, getProvider(id) { return providers.get(id); }, getModels() { return models.slice(); }, getModel(provider, id) { return models.find((m) => m.provider === provider && m.id === id); }, registerProvider(p) { providers.set(p.id, p); }, registerModel(m) { models.push(m); }, stream(model, context, options) { return stream(model, context, options); }, streamSimple(model, context, options) { return streamSimple(model, context, options); }, complete(model, context, options) { return complete(model, context, options); }, completeSimple(model, context, options) { return completeSimple(model, context, options); } }; if (options && options.providers) for (const p of options.providers) api.registerProvider(p); if (options && options.models) for (const m of options.models) api.registerModel(m); return api; }
-export function evaluateCacheWarming() { return { shouldWarm: false }; }
-export function getCacheWarmingDelayMs() { return 0; }
-export function getCacheWarmingRequestOptions() { return {}; }
-export function getPromptCacheTtlMs() { return 300000; }
+function cacheWarmingEnv(options, name) {
+  const env = options && options.env;
+  if (env && typeof env === "object" && env[name]) return env[name];
+  if (typeof process !== "undefined" && process.env && process.env[name]) return process.env[name];
+  return undefined;
+}
+export function getCacheWarmingDelayMs(ttlMs) {
+  if (ttlMs <= 10000) return undefined;
+  return Math.max(1, Math.floor(Math.min(ttlMs * 0.9, ttlMs - 10000)));
+}
+export function getPromptCacheTtlMs(model, options) {
+  const retention = options && options.cacheRetention !== undefined && options.cacheRetention !== null
+    ? options.cacheRetention
+    : (cacheWarmingEnv(options, "PI_CACHE_RETENTION") === "long" ? "long" : "short");
+  if (retention === "none") return undefined;
+  const seconds = model && model.promptCache ? model.promptCache[retention] : undefined;
+  return seconds === undefined ? undefined : seconds * 1000;
+}
+export function isCacheWarmingReplayable(model, options) {
+  if (!(options && options.reasoning) || !model || model.api !== "anthropic-messages") return true;
+  return !!(model.compat && model.compat.forceAdaptiveThinking === true);
+}
+export function getCacheWarmingRequestOptions(options, signal) {
+  return Object.assign({}, options || {}, { maxTokens: 1, disableContinuation: true, maxRetries: 0, signal });
+}
+function cacheWarmingPrice(model, tokens) {
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, ...tokens };
+  const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+  const modelCost = (model && model.cost) || {};
+  let rates = modelCost;
+  let matchedThreshold = -1;
+  for (const tier of Array.isArray(modelCost.tiers) ? modelCost.tiers : []) {
+    if (inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
+      rates = tier;
+      matchedThreshold = tier.inputTokensAbove;
+    }
+  }
+  const longWrite = usage.cacheWrite1h || 0;
+  const shortWrite = usage.cacheWrite - longWrite;
+  const imageRate = modelCost.imageOutput;
+  const imageTokens = imageRate === undefined ? 0 : Math.min(usage.output, usage.imageOutput === undefined ? usage.output : usage.imageOutput);
+  const input = ((Number(rates.input) || 0) / 1000000) * usage.input;
+  const output = (((Number(rates.output) || 0) * (usage.output - imageTokens)) + ((Number(imageRate) || 0) * imageTokens)) / 1000000;
+  const cacheRead = ((Number(rates.cacheRead) || 0) / 1000000) * usage.cacheRead;
+  const cacheWrite = (((Number(rates.cacheWrite) || 0) * shortWrite) + ((Number(rates.input) || 0) * 2 * longWrite)) / 1000000;
+  return input + output + cacheRead + cacheWrite;
+}
+export function evaluateCacheWarming(model, promptTokens, phase) {
+  const cacheHitCost = cacheWarmingPrice(model, { cacheRead: promptTokens });
+  const cacheMissCost = cacheWarmingPrice(model, model && model.cost && model.cost.cacheWrite > 0 ? { cacheWrite: promptTokens } : { input: promptTokens });
+  const warmCost = cacheWarmingPrice(model, { cacheRead: promptTokens, output: 1 });
+  const missCost = Math.max(0, cacheMissCost - cacheHitCost);
+  const continuationProbability = phase === "idle" ? CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY : 1;
+  const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);
+  const expectedSavings = continuationProbability * missCost - warmCost;
+  return {
+    phase,
+    warmCost,
+    missCost,
+    continuationProbability,
+    expectedSavings,
+    economicsAvailable,
+    action: expectedSavings >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS ? "warm" : "stop",
+  };
+}
 export function getToolStateChanges() { return []; }
-export function isCacheWarmingReplayable() { return false; }
 export function getModelType(model) { if (!model || typeof model !== "object") return "chat"; if (model.type) return model.type; return model.output ? "image" : "chat"; }
 export function isModelType(model, type) { return getModelType(model) === type; }
 const FAUX_DEFAULT_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -4328,7 +4389,7 @@ export function normalizeContext(context) { return context || { messages: [] }; 
 export function retryAssistantCall(call) { return typeof call === "function" ? call() : call; }
 export function isRecoverableLength(message, desiredMaxOutput) { return !!message && (message.stopReason === "length" || message.stopReason === "max_tokens") && Number(desiredMaxOutput) > 0; }
 export function retryDelayMs(policy, attempt) { const p = policy || {}; const base = Number(p.baseDelayMs) || 1000; const max = Number(p.maxAgentDelayMs) || Number(p.maxDelayMs) || 60000; return Math.min(max, base * Math.pow(2, Math.max(0, (Number(attempt) || 1) - 1))); }
-export default { Type, StringEnum, uuidv7, uuidv4, randomUUID, CACHE_WARMING_MAX_IDLE_AGE_MS, CACHE_WARMING_MAX_AGE_MS, CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS, EventStream, InMemoryCredentialStore, InMemoryModelsStore, ModelsError, createInitialSystemMessage, createModels, evaluateCacheWarming, fauxText, fauxThinking, fauxToolCall, fauxAssistantMessage, createFauxCore, fauxProvider, getCacheWarmingDelayMs, getCacheWarmingRequestOptions, getModelType, getPromptCacheTtlMs, getToolStateChanges, isCacheWarmingReplayable, isModelType, lazyStream, lazyApi, modelsAreEqual, normalizeContext, retryAssistantCall, retryDelayMs, isRecoverableLength, clampThinkingLevel, getSupportedThinkingLevels, createProvider, envApiKeyAuth, isContextOverflow, contentText, calculateCost, collapseSystemMessages, getCurrentSystemPrompt, getCurrentSystemMessage, getSystemMessageText, renderSystemMessageUpdate, ToolCallArgumentsStream, getCurrentTools, getDeclaredTools, hasToolRedefinitions, toToolDeclaration, declarationsEqual, isRetryableAssistantError, registerSessionResourceCleanup, cleanupSessionResources, createAssistantMessageEventStream, registerApiProvider, stream, streamSimple, complete, completeSimple, PI_AI_VERSION, PI_ATTRIBUTION, mergeClientIdentity, getClientVersion, formatUserAgent, getAttributionHeaders, getIdentityHeaders, getOpenCodeSessionHeaders, withClientIdentity, validateToolArguments, validateToolCall, generateImagesViaHost };
+export default { Type, StringEnum, uuidv7, uuidv4, randomUUID, CACHE_WARMING_MAX_IDLE_AGE_MS, CACHE_WARMING_MAX_AGE_MS, CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS, CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY, EventStream, InMemoryCredentialStore, InMemoryModelsStore, ModelsError, createInitialSystemMessage, createModels, evaluateCacheWarming, fauxText, fauxThinking, fauxToolCall, fauxAssistantMessage, createFauxCore, fauxProvider, getCacheWarmingDelayMs, getCacheWarmingRequestOptions, getModelType, getPromptCacheTtlMs, getToolStateChanges, isCacheWarmingReplayable, isModelType, lazyStream, lazyApi, modelsAreEqual, normalizeContext, retryAssistantCall, retryDelayMs, isRecoverableLength, clampThinkingLevel, getSupportedThinkingLevels, createProvider, envApiKeyAuth, isContextOverflow, contentText, calculateCost, collapseSystemMessages, getCurrentSystemPrompt, getCurrentSystemMessage, getSystemMessageText, renderSystemMessageUpdate, ToolCallArgumentsStream, getCurrentTools, getDeclaredTools, hasToolRedefinitions, toToolDeclaration, declarationsEqual, isRetryableAssistantError, registerSessionResourceCleanup, cleanupSessionResources, createAssistantMessageEventStream, registerApiProvider, stream, streamSimple, complete, completeSimple, PI_AI_VERSION, PI_ATTRIBUTION, mergeClientIdentity, getClientVersion, formatUserAgent, getAttributionHeaders, getIdentityHeaders, getOpenCodeSessionHeaders, withClientIdentity, validateToolArguments, validateToolCall, generateImagesViaHost };
 
 )PIJS";
 

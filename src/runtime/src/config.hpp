@@ -100,6 +100,15 @@ struct RuntimeConfig {
   std::map<std::string, pi::agent::ThinkingLevel> modelThinkingLevels;
   std::map<std::string, pi::agent::ThinkingLevel> patternThinking;
   std::map<std::string, int64_t> thinkingBudgets;
+  struct NoticesConfig {
+    bool cacheMisses = false;
+    bool cacheWarming = false;
+    bool compactionCosts = false;
+    bool reasoningDrops = false;
+  };
+  NoticesConfig notices;
+  // Global-only because each cache-warming refresh costs money.
+  std::string cacheWarming = "idle";
   struct CompactionModelOverride {
     std::optional<int64_t> reserveTokens;
     std::optional<int64_t> keepRecentTokens;

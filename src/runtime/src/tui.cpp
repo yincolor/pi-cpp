@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -460,7 +461,7 @@ Elements markdownElements(const std::string& markdown) {
 }
 
 struct TranscriptItem {
-  std::string role;  // "user" | "assistant" | "tool" | "error" | "system" | "custom"
+  std::string role;  // "user" | "assistant" | "tool" | "error" | "system" | "custom" | "notice"
   std::string text;
   std::string thinking;
   std::string toolName;
@@ -845,6 +846,8 @@ struct TuiState {
   int assistantItemIndex = -1;
   double cost = 0.0;
   bool costKnown = false;
+  std::string billingLabel;
+  Json cacheWarmingStatusData;
   size_t messageCount = 0;
 };
 
@@ -1249,6 +1252,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     state.sessionName = data.stringOr("sessionName");
     state.sessionFile = data.stringOr("sessionFile");
     state.streaming = data.boolOr("isStreaming", false);
+    state.billingLabel = data.stringOr("billingLabel");
   };
 
   auto refreshSessionLocked = [&]() {
@@ -1358,6 +1362,20 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     warningRow("extensions", "Warning: extension");
     warningRow("themes", "Warning: theme");
     warningRow("tui", "Warning: TUI");
+    addEditable("Cache warming: " + data.stringOr("cacheWarming", "idle"),
+                "cycle:cacheWarming", "Enter to cycle");
+    const Json* noticesData = data.find("notices");
+    auto noticeRow = [&](const char* key, const std::string& label) {
+      const bool enabled = noticesData && noticesData->isObject()
+                               ? noticesData->boolOr(key, false)
+                               : false;
+      addEditable(label + (enabled ? ": true" : ": false"),
+                  std::string("edit:notices.") + key, "Enter to toggle");
+    };
+    noticeRow("cacheMisses", "Notice: cache misses");
+    noticeRow("cacheWarming", "Notice: cache warming");
+    noticeRow("compactionCosts", "Notice: compaction costs");
+    noticeRow("reasoningDrops", "Notice: reasoning drops");
     auto sectionInt = [&](const char* section, const char* key, int64_t fallback) {
       const Json* value = data.find(section);
       return value && value->isObject() ? value->intOr(key, fallback) : fallback;
@@ -2170,6 +2188,18 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         std::ostringstream cost;
         cost << "$" << data->doubleOr("cost", 0.0);
         add("Cost", cost.str());
+        const std::string billingLabel = data->stringOr("billingLabel");
+        if (!billingLabel.empty()) add("Billing", billingLabel);
+        if (state.cacheWarmingStatusData.isObject()) {
+          add("Cache Warming Mode", state.cacheWarmingStatusData.stringOr("mode", "idle"));
+          const Json* warmStatus = state.cacheWarmingStatusData.find("cacheWarming");
+          if (warmStatus && warmStatus->isObject()) {
+            std::string status = warmStatus->stringOr("state", "inactive");
+            const std::string reason = warmStatus->stringOr("reason");
+            if (!reason.empty()) status += " (" + reason + ")";
+            add("Cache Warming Status", status);
+          }
+        }
         // Cost/token totals per provider/model actually used.
         if (const Json* breakdown = data->find("costBreakdown"); breakdown && breakdown->isArray()) {
           for (const auto& row : breakdown->asArray()) {
@@ -2418,6 +2448,55 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       } else if (id.rfind("ui_", 0) == 0) {
         // fire-and-forget extension UI response ignored
       }
+      return;
+    }
+    if (type == "billing_label") {
+      state.billingLabel = record.stringOr("label");
+      return;
+    }
+    if (type == "session_notice") {
+      const std::string kind = record.stringOr("kind");
+      const std::string text = record.stringOr("text");
+      if (text.empty()) return;
+      if (kind == "cache_warming") {
+        const std::string note = record.stringOr("note");
+        const double amount = record.doubleOr("amount", 0.0);
+        if (!state.items.empty()) {
+          TranscriptItem& last = state.items.back();
+          if (last.role == "notice" && last.customType == "cache_warming" &&
+              last.raw.isObject() && last.raw.stringOr("note") == note) {
+            const double total = last.raw.doubleOr("total", 0.0) + amount;
+            last.raw.set("total", total);
+            char buffer[96];
+            std::snprintf(buffer, sizeof(buffer), "%.6f", total);
+            std::string cost = buffer;
+            const size_t dot = cost.find('.');
+            if (dot != std::string::npos) {
+              size_t end = cost.size();
+              while (end > dot + 4 && cost[end - 1] == '0') --end;
+              cost.resize(end);
+            }
+            last.text = "Cache warmed" + (note.empty() ? std::string() : " (" + note + ")") +
+                        ": $" + cost;
+            return;
+          }
+        }
+        TranscriptItem item;
+        item.role = "notice";
+        item.customType = "cache_warming";
+        item.text = text;
+        item.raw = Json::object();
+        item.raw.set("note", note);
+        item.raw.set("total", amount);
+        addItemLocked(std::move(item));
+        return;
+      }
+      TranscriptItem item;
+      item.role = "notice";
+      item.customType = kind;
+      item.text = text;
+      item.raw = record;
+      addItemLocked(std::move(item));
       return;
     }
     if (type == "thinking_level_changed") {
@@ -3109,6 +3188,26 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
             }
           }
           patch.set("sessionShareDestination", values[next]);
+        } else if (item.value == "cycle:cacheWarming") {
+          const std::string current = data.stringOr("cacheWarming", "idle");
+          const std::vector<std::string> values = {"off", "streaming", "idle"};
+          size_t next = 0;
+          for (size_t i = 0; i < values.size(); ++i) {
+            if (values[i] == current) {
+              next = (i + 1) % values.size();
+              break;
+            }
+          }
+          patch.set("cacheWarming", values[next]);
+        } else if (item.value.rfind("edit:notices.", 0) == 0) {
+          const std::string key = item.value.substr(std::string("edit:notices.").size());
+          const Json* notices = data.find("notices");
+          const bool current = notices && notices->isObject()
+                                   ? notices->boolOr(key, false)
+                                   : false;
+          Json patched = Json::object();
+          patched.set(key, !current);
+          patch.set("notices", std::move(patched));
         } else if (item.value.rfind("edit:warnings.", 0) == 0) {
           const std::string key = item.value.substr(std::string("edit:warnings.").size());
           const Json* warnings = data.find("warnings");
@@ -3523,6 +3622,12 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       {
         std::lock_guard<std::recursive_mutex> lock(stateMutex);
         addNoticeLocked("Loading session info...", false);
+      }
+      {
+        Json response = requestSync("get_cache_warming_status", Json::object(), 500);
+        const Json* data = response.isObject() ? response.find("data") : nullptr;
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        state.cacheWarmingStatusData = data && data->isObject() ? *data : Json::object();
       }
       sendSimpleRequest("sel_session_stats", "get_session_stats");
       return;
@@ -5208,6 +5313,13 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         }
         appendImageThumbnails(toolBody, item.images);
         transcriptElements.push_back(vbox(std::move(toolBody)));
+      } else if (item.role == "notice") {
+        if (item.customType == "cache_warming") {
+          transcriptElements.push_back(vbox({paragraph(truncateText(item.text, 4000)) | dim}));
+        } else {
+          transcriptElements.push_back(
+              vbox({paragraph(truncateText(item.text, 4000)) | color(Color::Yellow)}));
+        }
       } else {
         transcriptElements.push_back(vbox({text(item.role == "error" ? "Error" : "System") |
                                                bold | color(Color::Red),
@@ -5476,11 +5588,19 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       }
     }
     Elements footerElements;
+    std::string footerCost;
+    if (state.costKnown) {
+      footerCost = " $" + std::to_string(state.cost).substr(0, 6);
+      if (!state.billingLabel.empty()) footerCost += " " + state.billingLabel;
+      footerCost += " ";
+    } else if (!state.billingLabel.empty()) {
+      footerCost = " $0.000 " + state.billingLabel + " ";
+    }
     footerElements.push_back(hbox({
         text(" Enter send | Ctrl+J newline | Ctrl+R history | Esc/Ctrl-C abort/exit | Tab complete | /help") |
             dim,
         filler(),
-        state.costKnown ? text(" $" + std::to_string(state.cost).substr(0, 6) + " ") : text(""),
+        text(footerCost),
     }));
     for (const auto& line : state.footerLines) footerElements.push_back(text(line) | dim);
     auto footer = vbox(std::move(footerElements));

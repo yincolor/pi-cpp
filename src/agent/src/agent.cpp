@@ -170,6 +170,16 @@ void Agent::setModelId(const std::string& modelId) {
   model_.id = modelId;
 }
 
+std::string Agent::sessionId() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return sessionId_;
+}
+
+void Agent::setSessionId(std::string sessionId) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  sessionId_ = std::move(sessionId);
+}
+
 ThinkingLevel Agent::thinkingLevel() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return thinkingLevel_;
