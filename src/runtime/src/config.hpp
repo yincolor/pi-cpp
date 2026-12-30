@@ -62,6 +62,14 @@ struct CliOptions {
   std::vector<std::string> modelPatterns;
   std::vector<std::string> promptTemplatePaths;
   std::vector<std::string> skillPaths;
+  // `--theme <path>` (repeatable), `--use-theme <name>`, `--no-themes`.
+  std::vector<std::string> themePaths;
+  std::string useTheme;
+  bool noThemes = false;
+  // `--tui-mode regular|fullscreen` (overrides settings `tuiMode`).
+  std::string tuiMode;
+  // Parse-time CLI diagnostics (missing or invalid option values).
+  std::vector<std::string> cliDiagnostics;
   // `-e/--extension` values: extension files/directories or `builtin:<name>`.
   std::vector<std::string> extensionPaths;
   bool help = false;
@@ -129,6 +137,17 @@ struct RuntimeConfig {
   std::vector<std::string> themes;
   std::vector<std::string> themeExcludePaths;
   std::vector<std::string> themeExcludePatterns;
+  // Effective theme request: CLI `--use-theme` > settings `theme` > empty.
+  std::string theme;
+  // `--no-themes`: disable configured theme discovery; explicit `--theme` paths stay.
+  bool noThemes = false;
+  // Resolved `tuiMode` request: CLI `--tui-mode` > settings `tuiMode` > "regular".
+  std::string tuiMode = "regular";
+  // pi-cpp renders the line-based TUI; `fullscreen` is accepted but not mapped.
+  std::string tuiModeEffective = "regular";
+  std::vector<std::string> tuiDiagnostics;
+  // Theme CLI/resource diagnostics (missing path, unsupported runtime).
+  std::vector<std::string> themeDiagnostics;
   std::map<std::string, bool> builtinExtensionToggles;
   pi::ai::Json keybindings = pi::ai::Json::object();
   std::vector<std::string> keybindingDiagnostics;
@@ -164,6 +183,37 @@ struct RuntimeConfig {
   bool enableSkillCommands = true;
   // `externalEditor`: command for Ctrl+G; empty falls back to $VISUAL/$EDITOR.
   std::string externalEditor;
+  // `doubleEscapeAction`: empty-editor double Escape behavior (tree|fork|none).
+  std::string doubleEscapeAction = "tree";
+  // `sessionShareDestination`: /share target (auto|gist|radius).
+  std::string sessionShareDestination = "auto";
+  // `treeFilterMode`: initial `/tree` filter (default|no-tools|user-only|labeled-only|all).
+  std::string treeFilterMode = "default";
+  // `warnings`: warning display switches. Upstream defines `anthropicExtraUsage`;
+  // pi-cpp also gates its trust/settings/packages/extensions/themes/tui diagnostics.
+  std::map<std::string, bool> warnings = {
+      {"anthropicExtraUsage", true},
+      {"trust", true},
+      {"settings", true},
+      {"packages", true},
+      {"extensions", true},
+      {"themes", true},
+      {"tui", true},
+  };
+  // S12 unsupported layout/fullscreen setting values (validated and recorded
+  // for diagnostics/summary, but pi-cpp's line-based TUI does not render them).
+  std::string fullscreenExitOutput = "transcript";
+  std::string fullscreenScrollbar = "auto";
+  bool fullscreenCopyOnSelect = true;
+  std::string fullscreenWheelScrollLines = "auto";
+  int64_t editorPaddingX = 0;
+  int64_t outputPad = 1;
+  int64_t autocompleteMaxVisible = 5;
+  bool showHardwareCursor = false;
+  bool warningEnabled(const std::string& key) const {
+    auto it = warnings.find(key);
+    return it == warnings.end() || it->second;
+  }
   std::string extensionRuntime = "auto";
   bool noSkills = false;
   bool noPromptTemplates = false;

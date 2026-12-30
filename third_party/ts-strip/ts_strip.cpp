@@ -3,7 +3,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <iomanip>
+#include <map>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -325,6 +331,8 @@ class Stripper {
   StripResult run() {
     size_t i = 0;
     parseProgram(i, false);
+    if (error_.empty()) checkNamespaceShadows();
+    if (error_.empty()) rewriteNamespaceReferences();
     StripResult result;
     if (!error_.empty()) {
       result.ok = false;
@@ -357,8 +365,8 @@ class Stripper {
       out[1] = '/';
     }
     if (!insertions_.empty()) {
-      std::sort(insertions_.begin(), insertions_.end(),
-                [](const auto& a, const auto& b) { return a.first > b.first; });
+      std::stable_sort(insertions_.begin(), insertions_.end(),
+                       [](const auto& a, const auto& b) { return a.first > b.first; });
       for (const auto& item : insertions_) {
         const size_t pos = std::min(item.first, out.size());
         out.insert(pos, item.second);
@@ -679,11 +687,11 @@ class Stripper {
       return;
     }
     if (isIdent(i, "enum") || (isIdent(i, "const") && isIdent(i + 1, "enum"))) {
-      errorAt(i, "enum is not supported by type stripping (requires code generation)");
+      parseEnumDecl(i, false);
       return;
     }
     if (isIdent(i, "namespace") && (isIdent(i + 1) || tok(i + 1).kind == TokKind::String)) {
-      errorAt(i, "runtime namespace is not supported by type stripping");
+      parseNamespaceDecl(i, false);
       return;
     }
     if (isIdent(i, "module") && (tok(i + 1).kind == TokKind::String ||
@@ -695,13 +703,19 @@ class Stripper {
         errorAt(i, "runtime module declaration is not supported by type stripping");
         return;
       }
+      parseNamespaceDecl(i, false);
+      return;
     }
     if (isIdent(i, "import") && !isPunct(i + 1, "(") && !isPunct(i + 1, ".")) {
       parseImportStmt(i);
       return;
     }
     if (isIdent(i, "export")) {
-      parseExportStmt(i);
+      if (!ns_stack_.empty()) {
+        parseNamespaceExport(i);
+      } else {
+        parseExportStmt(i);
+      }
       return;
     }
     if (isIdent(i, "async") && isIdent(i + 1, "function")) {
@@ -927,6 +941,8 @@ class Stripper {
     for (;;) {
       if (eof(i)) return;
       if (isIdent(i)) {
+        declared_names_.push_back({i, std::string(tok(i).text)});
+        non_ref_idents_.push_back(i);
         ++i;
         if (isPunct(i, "!") && !tok(i).newline_before) {
           blankToken(i);
@@ -1204,11 +1220,15 @@ class Stripper {
       return;
     }
     if (isIdent(i, "enum") || (isIdent(i, "const") && isIdent(i + 1, "enum"))) {
-      errorAt(i, "enum is not supported by type stripping (requires code generation)");
+      parseEnumDecl(i, true);
       return;
     }
     if (isIdent(i, "namespace") && (isIdent(i + 1) || tok(i + 1).kind == TokKind::String)) {
-      errorAt(i, "runtime namespace is not supported by type stripping");
+      parseNamespaceDecl(i, true);
+      return;
+    }
+    if (isIdent(i, "module") && isIdent(i + 1)) {
+      parseNamespaceDecl(i, true);
       return;
     }
     if (isIdent(i, "async") && isIdent(i + 1, "function")) {
@@ -1282,7 +1302,11 @@ class Stripper {
     }
     ++i;
     if (isPunct(i, "*")) ++i;
-    if (isIdent(i)) ++i;  // optional name
+    if (isIdent(i)) {
+      declared_names_.push_back({i, std::string(tok(i).text)});
+      non_ref_idents_.push_back(i);
+      ++i;
+    }  // optional name
     if (isPunct(i, "<")) {
       size_t end = skipBalanced(i, "<", ">");
       blankTokens(i, end);
@@ -1367,6 +1391,8 @@ class Stripper {
       std::string param_name;
       if (isIdent(i)) {
         if (parameter_property) param_name = std::string(tok(i).text);
+        declared_names_.push_back({i, std::string(tok(i).text)});
+        non_ref_idents_.push_back(i);
         ++i;
       } else if (isPunct(i, "{") || isPunct(i, "[")) {
         const bool brace = isPunct(i, "{");
@@ -1415,7 +1441,11 @@ class Stripper {
   void parseClass(size_t& i, bool is_expression) {
     (void)is_expression;
     ++i;
-    if (isIdent(i) && !isIdent(i, "extends") && !isIdent(i, "implements")) ++i;
+    if (isIdent(i) && !isIdent(i, "extends") && !isIdent(i, "implements")) {
+      declared_names_.push_back({i, std::string(tok(i).text)});
+      non_ref_idents_.push_back(i);
+      ++i;
+    }
     if (isPunct(i, "<")) {
       size_t end = skipBalanced(i, "<", ">");
       blankTokens(i, end);
@@ -1492,6 +1522,8 @@ class Stripper {
       if (isPunct(i, "#") && isIdent(i + 1)) {
         i += 2;
       } else if (isIdent(i)) {
+        // Class member name: never a value reference.
+        non_ref_idents_.push_back(i);
         ++i;
       } else if (tok(i).kind == TokKind::String || tok(i).kind == TokKind::Number) {
         ++i;
@@ -1556,6 +1588,7 @@ class Stripper {
 
   void parseObjectLiteral(size_t& i) {
     if (!isPunct(i, "{")) return;
+    const size_t obj_start = i;
     ++i;
     while (!eof(i) && !isPunct(i, "}")) {
       if (isPunct(i, ",")) {
@@ -1578,10 +1611,12 @@ class Stripper {
         }
       }
       if (isPunct(i, "*")) ++i;
+      size_t prop_name_tok = 0;
       if (isPunct(i, "[")) {
         i = skipBalanced(i, "[", "]");
       } else if (isIdent(i) || tok(i).kind == TokKind::String ||
                  tok(i).kind == TokKind::Number) {
+        if (isIdent(i)) prop_name_tok = i;
         ++i;
       } else {
         errorAt(i, "unexpected token in object literal");
@@ -1593,6 +1628,8 @@ class Stripper {
         i = end;
       }
       if (isPunct(i, "(")) {
+        // Method definition: the property name is not a value reference.
+        if (prop_name_tok) non_ref_idents_.push_back(prop_name_tok);
         size_t open = i;
         size_t close = skipBalanced(open, "(", ")");
         parseParameterList(open, close, false);
@@ -1607,6 +1644,8 @@ class Stripper {
         continue;
       }
       if (isPunct(i, ":")) {
+        // Property key: the name is not a value reference.
+        if (prop_name_tok) non_ref_idents_.push_back(prop_name_tok);
         ++i;
         parseExpression(i, {",", "}"}, false);
       } else if (isPunct(i, "=")) {
@@ -1616,6 +1655,7 @@ class Stripper {
       if (isPunct(i, ",")) ++i;
     }
     if (isPunct(i, "}")) ++i;
+    obj_literal_ranges_.push_back({obj_start, i});
   }
 
   void parseArrayLiteral(size_t& i) {
@@ -2021,12 +2061,811 @@ class Stripper {
     }
   }
 
+  // ------------------------------------------------------------------
+  // enum / runtime namespace code generation
+  // ------------------------------------------------------------------
+  //
+  // TypeScript lowers `enum` and `namespace` declarations into runtime
+  // objects. The emitted shape follows `tsc`:
+  //
+  //   var E;
+  //   (function (E) {
+  //       E[E["A"] = 0] = "A";
+  //   })(E || (E = {}));
+  //
+  //   var N;
+  //   (function (N) {
+  //       N.x = 1;
+  //   })(N || (N = {}));
+  //
+  // Inside a namespace the exported bindings are hoisted onto the namespace
+  // object and every reference to them is rewritten to `N.<name>`.
+
+  struct ConstVal {
+    bool is_string = false;
+    double num = 0;
+    std::string literal;  // quoted JS string literal for string values
+  };
+
+  static void appendUtf8(std::string& out, unsigned cp) {
+    if (cp < 0x80) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+      out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+      out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+  }
+
+  // Decodes the contents of a quoted JS string literal.
+  static std::string jsStringContent(const std::string& raw) {
+    if (raw.size() < 2) return raw;
+    const std::string body = raw.substr(1, raw.size() - 2);
+    std::string out;
+    for (size_t i = 0; i < body.size(); ++i) {
+      const char c = body[i];
+      if (c != '\\') {
+        out.push_back(c);
+        continue;
+      }
+      if (i + 1 >= body.size()) break;
+      const char e = body[++i];
+      switch (e) {
+        case 'n': out.push_back('\n'); break;
+        case 't': out.push_back('\t'); break;
+        case 'r': out.push_back('\r'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'v': out.push_back('\v'); break;
+        case '0': out.push_back('\0'); break;
+        case 'x': {
+          if (i + 2 < body.size()) {
+            const std::string hex = body.substr(i + 1, 2);
+            out.push_back(static_cast<char>(std::stoi(hex, nullptr, 16)));
+            i += 2;
+          }
+          break;
+        }
+        case 'u': {
+          if (i + 1 < body.size() && body[i + 1] == '{') {
+            const size_t close = body.find('}', i + 2);
+            if (close != std::string::npos) {
+              appendUtf8(out, static_cast<unsigned>(
+                                   std::stoul(body.substr(i + 2, close - i - 2), nullptr, 16)));
+              i = close;
+            }
+          } else if (i + 4 < body.size()) {
+            appendUtf8(out, static_cast<unsigned>(
+                                 std::stoul(body.substr(i + 1, 4), nullptr, 16)));
+            i += 4;
+          }
+          break;
+        }
+        default: out.push_back(e); break;
+      }
+    }
+    return out;
+  }
+
+  static std::string quoteJs(const std::string& s) {
+    std::string out = "\"";
+    for (const char c : s) {
+      switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\t': out += "\\t"; break;
+        case '\r': out += "\\r"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        default:
+          if (static_cast<unsigned char>(c) < 0x20) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
+            out += buf;
+          } else {
+            out.push_back(c);
+          }
+      }
+    }
+    out += "\"";
+    return out;
+  }
+
+  static bool parseNumberText(const std::string& text, double& out) {
+    std::string t;
+    for (const char c : text) {
+      if (c != '_') t.push_back(c);
+    }
+    if (t.empty()) return false;
+    if (t.back() == 'n') return false;  // BigInt literals are not valid enum values
+    try {
+      if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) {
+        out = static_cast<double>(std::stoull(t.substr(2), nullptr, 16));
+        return true;
+      }
+      if (t.size() > 2 && t[0] == '0' && (t[1] == 'b' || t[1] == 'B')) {
+        out = static_cast<double>(std::stoull(t.substr(2), nullptr, 2));
+        return true;
+      }
+      if (t.size() > 2 && t[0] == '0' && (t[1] == 'o' || t[1] == 'O')) {
+        out = static_cast<double>(std::stoull(t.substr(2), nullptr, 8));
+        return true;
+      }
+      size_t idx = 0;
+      out = std::stod(t, &idx);
+      return idx == t.size();
+    } catch (...) {
+      return false;
+    }
+  }
+
+  static std::string formatNumber(double v) {
+    if (v == static_cast<double>(static_cast<long long>(v)) && v >= -9007199254740992.0 &&
+        v <= 9007199254740992.0) {
+      return std::to_string(static_cast<long long>(v));
+    }
+    std::ostringstream os;
+    os << std::setprecision(17) << v;
+    return os.str();
+  }
+
+  static int binPrec(size_t i, const std::vector<Token>& tokens) {
+    if (i >= tokens.size()) return -1;
+    if (tokens[i].kind != TokKind::Punct) return -1;
+    const std::string_view& t = tokens[i].text;
+    if (t == "|") return 1;
+    if (t == "^") return 2;
+    if (t == "&") return 3;
+    // The lexer does not merge shift operators.
+    if (t == "<" && i + 1 < tokens.size() && tokens[i + 1].text == "<") return 4;
+    if (t == ">" && i + 1 < tokens.size() && tokens[i + 1].text == ">") return 4;
+    if (t == "+" || t == "-") return 5;
+    if (t == "*" || t == "/" || t == "%") return 6;
+    return -1;
+  }
+
+  bool evalConstUnary(size_t& i, const std::map<std::string, ConstVal>& members, ConstVal& out,
+                      int depth) {
+    if (depth > 32) {
+      errorAt(i, "enum member initializer is too deeply nested");
+      return false;
+    }
+    if (isPunct(i, "-") || isPunct(i, "+") || isPunct(i, "~")) {
+      const bool negate = isPunct(i, "-");
+      const bool complement = isPunct(i, "~");
+      ++i;
+      ConstVal inner;
+      if (!evalConstUnary(i, members, inner, depth + 1)) return false;
+      if (inner.is_string) {
+        errorAt(i, "string values are not valid in enum member initializers");
+        return false;
+      }
+      out = inner;
+      if (negate) out.num = -out.num;
+      if (complement) out.num = static_cast<double>(~static_cast<long long>(out.num));
+      return true;
+    }
+    if (isPunct(i, "(")) {
+      ++i;
+      if (!evalConstBinary(i, members, out, 0, depth + 1)) return false;
+      if (!isPunct(i, ")")) {
+        errorAt(i, "expected ')' in enum member initializer");
+        return false;
+      }
+      ++i;
+      return true;
+    }
+    if (tok(i).kind == TokKind::Number) {
+      double value = 0;
+      if (!parseNumberText(std::string(tok(i).text), value)) {
+        errorAt(i, "unsupported numeric literal in enum member initializer");
+        return false;
+      }
+      out = ConstVal();
+      out.num = value;
+      ++i;
+      return true;
+    }
+    if (tok(i).kind == TokKind::String) {
+      out = ConstVal();
+      out.is_string = true;
+      out.literal = quoteJs(jsStringContent(std::string(tok(i).text)));
+      ++i;
+      return true;
+    }
+    if (isIdent(i)) {
+      const auto it = members.find(std::string(tok(i).text));
+      if (it == members.end()) {
+        errorAt(i, "enum member initializer references an unknown constant '" +
+                       std::string(tok(i).text) + "'");
+        return false;
+      }
+      out = it->second;
+      ++i;
+      return true;
+    }
+    errorAt(i, "unsupported expression in enum member initializer");
+    return false;
+  }
+
+  bool evalConstBinary(size_t& i, const std::map<std::string, ConstVal>& members, ConstVal& out,
+                       int min_prec, int depth) {
+    ConstVal left;
+    if (!evalConstUnary(i, members, left, depth)) return false;
+    for (;;) {
+      const int prec = binPrec(i, tokens_);
+      if (prec < 0 || prec < min_prec) break;
+      const size_t op_tok = i;
+      std::string op = std::string(tok(i).text);
+      if (op == "<" && isPunct(i + 1, "<")) {
+        op = "<<";
+        i += 2;
+      } else if (op == ">" && isPunct(i + 1, ">")) {
+        op = ">>";
+        i += 2;
+      } else {
+        ++i;
+      }
+      ConstVal right;
+      if (!evalConstBinary(i, members, right, prec + 1, depth)) return false;
+      if (left.is_string || right.is_string) {
+        errorAt(op_tok, "string values are not valid in enum member initializers");
+        return false;
+      }
+      const double a = left.num;
+      const double b = right.num;
+      if (op == "+") left.num = a + b;
+      else if (op == "-") left.num = a - b;
+      else if (op == "*") left.num = a * b;
+      else if (op == "/") left.num = b == 0 ? 0 : a / b;
+      else if (op == "%") left.num = b == 0 ? 0 : std::fmod(a, b);
+      else if (op == "<<") {
+        left.num = static_cast<double>(static_cast<long long>(a)
+                                       << (static_cast<long long>(b) & 63));
+      } else if (op == ">>") {
+        left.num = static_cast<double>(static_cast<long long>(a)
+                                       >> (static_cast<long long>(b) & 63));
+      } else if (op == "&") {
+        left.num = static_cast<double>(static_cast<long long>(a) & static_cast<long long>(b));
+      } else if (op == "|") {
+        left.num = static_cast<double>(static_cast<long long>(a) | static_cast<long long>(b));
+      } else if (op == "^") {
+        left.num = static_cast<double>(static_cast<long long>(a) ^ static_cast<long long>(b));
+      }
+      left.is_string = false;
+    }
+    out = left;
+    return true;
+  }
+
+  bool evalConstExpr(size_t& i, const std::map<std::string, ConstVal>& members, ConstVal& out) {
+    return evalConstBinary(i, members, out, 0, 0);
+  }
+
+  // ------------------------------------------------------------------
+  // enum declarations
+  // ------------------------------------------------------------------
+  void parseEnumDecl(size_t& i, bool exported_to_parent) {
+    const size_t decl_tok = i;
+    if (isIdent(i, "const")) ++i;  // `const enum` keeps a runtime object
+    if (!isIdent(i, "enum")) {
+      errorAt(i, "expected 'enum'");
+      return;
+    }
+    ++i;
+    if (!isIdent(i)) {
+      errorAt(i, "expected enum name");
+      return;
+    }
+    const std::string name(tok(i).text);
+    declared_names_.push_back({i, name});
+    non_ref_idents_.push_back(i);
+    ++i;
+    if (!isPunct(i, "{")) {
+      errorAt(i, "expected '{' in enum declaration");
+      return;
+    }
+    const size_t open = i;
+    const size_t close = skipBalanced(open, "{", "}");
+    if (!error_.empty()) return;
+
+    std::map<std::string, ConstVal> member_values;
+    std::vector<std::string> member_lines;
+    bool have_prev = false;
+    ConstVal prev;
+    size_t m = open + 1;
+    while (m + 1 < close && !eof(m)) {
+      if (isPunct(m, ",")) {
+        ++m;
+        continue;
+      }
+      std::string key_text;
+      std::string key_literal;
+      if (isIdent(m)) {
+        key_text = std::string(tok(m).text);
+        key_literal = quoteJs(key_text);
+        ++m;
+      } else if (tok(m).kind == TokKind::String) {
+        key_text = jsStringContent(std::string(tok(m).text));
+        key_literal = quoteJs(key_text);
+        ++m;
+      } else {
+        errorAt(m, "enum member name must be an identifier or a string literal");
+        return;
+      }
+      if (member_values.count(key_text)) {
+        errorAt(m, "duplicate enum member '" + key_text + "'");
+        return;
+      }
+      ConstVal value;
+      if (isPunct(m, "=")) {
+        ++m;
+        if (!evalConstExpr(m, member_values, value)) return;
+      } else if (!have_prev) {
+        value.num = 0;
+      } else if (prev.is_string) {
+        errorAt(m, "enum member '" + key_text + "' must have an initializer");
+        return;
+      } else {
+        value.num = prev.num + 1;
+      }
+      member_values[key_text] = value;
+      if (value.is_string) {
+        member_lines.push_back(name + "[" + key_literal + "] = " + value.literal + ";");
+      } else {
+        member_lines.push_back(name + "[" + name + "[" + key_literal + "] = " +
+                               formatNumber(value.num) + "] = " + key_literal + ";");
+      }
+      prev = value;
+      have_prev = true;
+    }
+
+    const bool nested = !ns_stack_.empty();
+    std::string arg;
+    if (nested && exported_to_parent) {
+      const NsFrame& parent = frames_[ns_stack_.back()];
+      arg = name + " = " + parent.simple_name + "." + name + " || (" + parent.simple_name + "." +
+            name + " = {})";
+    } else {
+      arg = name + " || (" + name + " = {})";
+    }
+    std::string code = (nested ? "let " : "var ") + name + ";\n(function (" + name + ") {\n";
+    for (const std::string& line : member_lines) code += "    " + line + "\n";
+    code += "})(" + arg + ");\n";
+
+    blankTokens(decl_tok, close);
+    insertions_.push_back({tok(decl_tok).start, code});
+    i = close;
+  }
+
+  // ------------------------------------------------------------------
+  // namespace declarations
+  // ------------------------------------------------------------------
+  void parseNamespaceDecl(size_t& i, bool exported_to_parent) {
+    const size_t kw_tok = i;
+    ++i;  // `namespace` or `module`
+    std::vector<std::string> parts;
+    if (tok(i).kind == TokKind::String) {
+      errorAt(i, "string module names are not supported");
+      return;
+    }
+    if (!isIdent(i)) {
+      errorAt(i, "expected namespace name");
+      return;
+    }
+    parts.push_back(std::string(tok(i).text));
+    ++i;
+    while (isPunct(i, ".") && isIdent(i + 1)) {
+      ++i;
+      parts.push_back(std::string(tok(i).text));
+      ++i;
+    }
+    if (!isPunct(i, "{")) {
+      errorAt(i, "expected '{' in namespace declaration");
+      return;
+    }
+    const size_t open = i;
+    const size_t close = skipBalanced(open, "{", "}");
+    if (!error_.empty()) return;
+
+    const bool nested = !ns_stack_.empty();
+    const bool dotted = parts.size() > 1;
+    const std::string parent_path = nested ? frames_[ns_stack_.back()].path : std::string();
+
+    // Names already declared at the top level must not be declared twice;
+    // TypeScript merges those declarations into a single runtime object.
+    std::vector<bool> skip_decl(parts.size(), false);
+    bool already_declared = false;
+    if (!nested) {
+      for (size_t k = 0; k < parts.size(); ++k) {
+        if (top_level_ns_names_.count(parts[k])) {
+          skip_decl[k] = true;
+          if (k == 0) already_declared = true;
+        } else {
+          top_level_ns_names_.insert(parts[k]);
+        }
+      }
+    }
+
+    if (nested && exported_to_parent) {
+      // The `export` modifier becomes the namespace member assignment.
+      if (kw_tok > 0) blankToken(kw_tok - 1);
+    } else if (!nested && exported_to_parent && already_declared) {
+      // A merged namespace cannot be re-exported; TypeScript emits `export {}`.
+      if (kw_tok > 0) blankToken(kw_tok - 1);
+    }
+
+    std::string open_code;
+    std::string indent;
+    std::string prev_path = parent_path;
+    std::string chain_parent = parent_path;
+    std::vector<std::string> args;
+    for (size_t k = 0; k < parts.size(); ++k) {
+      const std::string& p = parts[k];
+      const bool use_p_form = (k == 0) ? (nested && (exported_to_parent || dotted)) : true;
+      if (use_p_form) {
+        args.push_back(p + " = " + chain_parent + "." + p + " || (" + chain_parent + "." + p +
+                       " = {})");
+      } else {
+        args.push_back(p + " || (" + p + " = {})");
+      }
+      if (!skip_decl[k]) {
+        const bool use_var = dotted || !nested;
+        open_code += indent + (use_var ? "var " : "let ") + p + ";\n";
+      }
+      open_code += indent + "(function (" + p + ") {\n";
+      indent += "    ";
+      chain_parent = p;
+      prev_path = prev_path.empty() ? p : prev_path + "." + p;
+    }
+    std::string close_code;
+    for (size_t k = parts.size(); k-- > 0;) {
+      close_code += std::string(k * 4, ' ') + "})(" + args[k] + ");\n";
+    }
+
+    std::string full_path;
+    for (size_t k = 0; k < parts.size(); ++k) {
+      if (k) full_path += ".";
+      full_path += parts[k];
+    }
+    if (!parent_path.empty()) full_path = parent_path + "." + full_path;
+
+    NsFrame frame;
+    frame.simple_name = parts.back();
+    frame.path = full_path;
+    frame.exported_to_parent = exported_to_parent;
+    frame.body_start_tok = open;
+    frame.body_end_tok = close - 1;
+    frame.parent = nested ? ns_stack_.back() : -1;
+    frames_.push_back(frame);
+    const int frame_index = static_cast<int>(frames_.size()) - 1;
+    ns_stack_.push_back(frame_index);
+
+    size_t j = open + 1;
+    parseProgram(j, true);
+    if (isPunct(j, "}")) ++j;
+    ns_stack_.pop_back();
+    i = j;
+
+    blankTokens(kw_tok, open + 1);
+    insertions_.push_back({tok(kw_tok).start, open_code});
+    blankToken(close - 1);
+    insertions_.push_back({tok(close - 1).start, close_code});
+  }
+
+  // ------------------------------------------------------------------
+  // exported members inside a namespace body
+  // ------------------------------------------------------------------
+  void parseNamespaceExport(size_t& i) {
+    const std::string ns = frames_[ns_stack_.back()].simple_name;
+    if (isIdent(i + 1, "type")) {
+      // `export type X = ...` and `export type { ... }` are type only.
+      const size_t start = i;
+      size_t j = i + 1;
+      if (isPunct(j + 1, "{") || isPunct(j + 1, "*")) {
+        skipStatementEnd(j);
+        blankTokens(start, j);
+        i = j;
+        return;
+      }
+      if (isIdent(j + 1)) {
+        size_t probe = j + 2;
+        if (isPunct(probe, "<")) probe = skipBalanced(probe, "<", ">");
+        if (isPunct(probe, "=")) {
+          size_t j2 = j;
+          parseTypeAliasDecl(j2, start);
+          i = j2;
+          return;
+        }
+      }
+    }
+    if (isIdent(i + 1, "interface") && isIdent(i + 2)) {
+      size_t j = i + 1;
+      parseInterfaceDecl(j, i);
+      i = j;
+      return;
+    }
+    if (isIdent(i + 1, "const") || isIdent(i + 1, "let") || isIdent(i + 1, "var")) {
+      parseNamespaceVarExport(i, ns);
+      return;
+    }
+    if (isIdent(i + 1, "function") ||
+        (isIdent(i + 1, "async") && isIdent(i + 2, "function"))) {
+      parseNamespaceFunctionExport(i, ns);
+      return;
+    }
+    if (isIdent(i + 1, "class")) {
+      parseNamespaceClassExport(i, ns);
+      return;
+    }
+    if (isIdent(i + 1, "enum") || (isIdent(i + 1, "const") && isIdent(i + 2, "enum"))) {
+      blankToken(i);
+      size_t j = i + 1;
+      parseEnumDecl(j, true);
+      i = j;
+      return;
+    }
+    if (isIdent(i + 1, "namespace") || (isIdent(i + 1, "module") && isIdent(i + 2))) {
+      blankToken(i);
+      size_t j = i + 1;
+      parseNamespaceDecl(j, true);
+      i = j;
+      return;
+    }
+    errorAt(i, "this export form is not supported inside a namespace");
+  }
+
+  void parseNamespaceVarExport(size_t& i, const std::string& ns) {
+    blankToken(i);  // `export`
+    ++i;
+    blankToken(i);  // `const` / `let` / `var`
+    ++i;
+    const int frame_index = ns_stack_.back();
+    for (;;) {
+      if (eof(i)) return;
+      if (isIdent(i)) {
+        const size_t name_tok = i;
+        const std::string name(tok(name_tok).text);
+        ++i;
+        if (isPunct(i, "!") && !tok(i).newline_before) {
+          blankToken(i);
+          ++i;
+        }
+        if (isPunct(i, "?")) {
+          blankToken(i);
+          ++i;
+        }
+        if (isPunct(i, ":")) {
+          const size_t start = i;
+          const size_t end = skipType(i + 1);
+          blankTokens(start, end);
+          i = end;
+        }
+        // `export const x = 1` becomes `N.x = 1`.
+        insertions_.push_back({tok(name_tok).start, ns + "."});
+        frames_[frame_index].exported_vars.push_back(name);
+        frames_[frame_index].exported_var_decl_toks.push_back(name_tok);
+        non_ref_idents_.push_back(name_tok);
+        declared_names_.push_back({name_tok, name});
+      } else if (isPunct(i, "{") || isPunct(i, "[")) {
+        errorAt(i, "destructuring exports are not supported inside namespaces");
+        return;
+      } else {
+        break;
+      }
+      if (isPunct(i, "=")) {
+        ++i;
+        parseExpression(i, {",", ";"}, true);
+      }
+      if (isPunct(i, ",")) {
+        ++i;
+        continue;
+      }
+      break;
+    }
+    if (isPunct(i, ";")) ++i;
+  }
+
+  void parseNamespaceFunctionExport(size_t& i, const std::string& ns) {
+    const size_t export_tok = i;
+    blankToken(i);
+    size_t j = i + 1;
+    if (isIdent(j, "async")) j += 1;
+    size_t name_tok = 0;
+    if (isIdent(j + 1)) {
+      name_tok = j + 1;
+    } else if (isPunct(j + 1, "*") && isIdent(j + 2)) {
+      name_tok = j + 2;
+    }
+    std::string name;
+    if (name_tok) {
+      name = std::string(tok(name_tok).text);
+      non_ref_idents_.push_back(name_tok);
+      declared_names_.push_back({name_tok, name});
+    }
+    size_t j2 = j;
+    const bool signature_only = parseFunctionAt(j2, true, export_tok);
+    i = j2;
+    if (!signature_only && !name.empty()) {
+      insertions_.push_back({tok(i - 1).end, "\n" + ns + "." + name + " = " + name + ";"});
+    }
+  }
+
+  void parseNamespaceClassExport(size_t& i, const std::string& ns) {
+    blankToken(i);
+    size_t j = i + 1;  // `class`
+    std::string name;
+    if (isIdent(j + 1)) {
+      name = std::string(tok(j + 1).text);
+      non_ref_idents_.push_back(j + 1);
+      declared_names_.push_back({j + 1, name});
+    }
+    size_t j2 = j;
+    parseClass(j2, false);
+    i = j2;
+    if (!name.empty()) {
+      insertions_.push_back({tok(i - 1).end, "\n" + ns + "." + name + " = " + name + ";"});
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // namespace reference rewriting
+  // ------------------------------------------------------------------
+  bool isNonRefIdent(size_t t) const {
+    for (const size_t idx : non_ref_idents_) {
+      if (idx == t) return true;
+    }
+    return false;
+  }
+
+  bool isInsideBlankedRange(size_t t) const {
+    const size_t s = tok(t).start;
+    const size_t e = tok(t).end;
+    for (const Range& r : ranges_) {
+      if (s >= r.start && e <= r.end) return true;
+    }
+    return false;
+  }
+
+  bool isInsideObjectLiteral(size_t t) const {
+    for (const auto& r : obj_literal_ranges_) {
+      if (t > r.first && t < r.second) return true;
+    }
+    return false;
+  }
+
+  bool isPropertyAccess(size_t t) const {
+    if (t == 0) return false;
+    const size_t prev = t - 1;
+    return isPunct(prev, ".") || isPunct(prev, "?.") || isPunct(prev, "#");
+  }
+
+  // A `:` after an identifier is an object literal key, a label or the middle
+  // operand of a conditional expression. Only the conditional expression and
+  // `case` labels denote a value reference.
+  // `{ x }` is a shorthand property; the identifier sits in the property
+  // name position, i.e. directly after `{` or `,`.
+  bool isObjectShorthand(size_t t) const {
+    if (!isInsideObjectLiteral(t)) return false;
+    if (!isPunct(t + 1, ",") && !isPunct(t + 1, "}")) return false;
+    if (t == 0) return false;
+    const size_t prev = t - 1;
+    return isPunct(prev, "{") || isPunct(prev, ",");
+  }
+
+  bool isValueBeforeColon(size_t t) const {
+    if (t == 0) return false;
+    const size_t prev = t - 1;
+    return isPunct(prev, "?") || isIdent(prev, "case") || isIdent(prev, "default");
+  }
+
+  void rewriteNamespaceReferences() {
+    if (frames_.empty()) return;
+    std::vector<char> claimed(tokens_.size(), 0);
+    for (size_t fi = frames_.size(); fi-- > 0;) {
+      NsFrame& frame = frames_[fi];
+      for (const std::string& name : frame.exported_vars) {
+        for (size_t t = frame.body_start_tok + 1; t < frame.body_end_tok && t < tokens_.size();
+             ++t) {
+          if (claimed[t]) continue;
+          if (tok(t).kind != TokKind::Ident || tok(t).text != name) continue;
+          if (isNonRefIdent(t)) continue;
+          if (isInsideBlankedRange(t)) continue;
+          if (isPropertyAccess(t)) continue;
+          if (isPunct(t + 1, ":") && !isValueBeforeColon(t)) continue;
+          claimed[t] = 1;
+          if (isObjectShorthand(t)) {
+            // Shorthand property: `{ x }` becomes `{ x: N.x }`.
+            insertions_.push_back({tok(t).end, ": " + frame.simple_name + "." + name});
+            continue;
+          }
+          insertions_.push_back({tok(t).start, frame.simple_name + "."});
+        }
+      }
+    }
+  }
+
+  int ownerFrameOf(size_t t) const {
+    int best = -1;
+    size_t best_start = 0;
+    for (size_t fi = 0; fi < frames_.size(); ++fi) {
+      const NsFrame& f = frames_[fi];
+      if (t > f.body_start_tok && t < f.body_end_tok) {
+        if (best < 0 || f.body_start_tok > best_start) {
+          best = static_cast<int>(fi);
+          best_start = f.body_start_tok;
+        }
+      }
+    }
+    return best;
+  }
+
+  void checkNamespaceShadows() {
+    for (size_t fi = 0; fi < frames_.size(); ++fi) {
+      const NsFrame& frame = frames_[fi];
+      for (size_t vi = 0; vi < frame.exported_vars.size(); ++vi) {
+        const std::string& name = frame.exported_vars[vi];
+        const size_t decl_tok = frame.exported_var_decl_toks[vi];
+        for (const auto& d : declared_names_) {
+          if (d.second != name) continue;
+          if (d.first == decl_tok) continue;
+          if (d.first <= frame.body_start_tok || d.first >= frame.body_end_tok) continue;
+          const int owner = ownerFrameOf(d.first);
+          if (owner >= 0 && owner != static_cast<int>(fi)) continue;
+          errorAt(d.first, "namespace export '" + name +
+                               "' is shadowed and cannot be transformed by type stripping");
+          return;
+        }
+      }
+    }
+  }
+
   const std::string& src_;
   std::vector<Token> tokens_;
   std::vector<Range> ranges_;
   std::vector<std::pair<size_t, std::string>> insertions_;
   std::string error_;
+
+  // ------------------------------------------------------------------
+  // enum / namespace code generation state
+  // ------------------------------------------------------------------
+
+  // One frame per namespace declaration. `simple_name` is the object name
+  // used to reach the namespace members (`N.x`), `path` is the full dotted
+  // path from the file root (`Outer.Inner`).
+  struct NsFrame {
+    std::string simple_name;
+    std::string path;
+    bool exported_to_parent = false;
+    size_t body_start_tok = 0;
+    size_t body_end_tok = 0;
+    std::vector<std::string> exported_vars;
+    std::vector<size_t> exported_var_decl_toks;
+    int parent = -1;
+  };
+
+  std::vector<NsFrame> frames_;
+  std::vector<int> ns_stack_;
+  // (token index, name) of every value binding introduced in the file.
+  std::vector<std::pair<size_t, std::string>> declared_names_;
+  // Token indices that never denote a value reference (object literal keys,
+  // class member names, declaration names).
+  std::vector<size_t> non_ref_idents_;
+  // Token ranges of object literals, used to tell shorthand properties and
+  // property keys apart from ordinary expressions.
+  std::vector<std::pair<size_t, size_t>> obj_literal_ranges_;
+  std::set<std::string> top_level_ns_names_;
 };
+
 
 }  // namespace
 

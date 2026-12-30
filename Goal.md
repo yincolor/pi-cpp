@@ -78,6 +78,46 @@ pi agent 实现。
 - **记录维护**：Goal 定义合约不改进度；ToDo 使用 `todo / doing / done / blocked` 四态并记录
   Observation；Done 只追加不删改，保存验证命令、结果与遗留风险；三者不互相自动生成。
 
+- **对齐状态来源（2026-12-29）**：`docs/parity-status-2026-12-29.md` 是「实施状态 + 剩余差距」的
+  唯一现行来源，取代 `docs/parity-audit-2026-12-28.md` 的状态性结论；`ToDo.md` 只是会话交接快照，
+  可能滞后于该文档。§1/§2/§4 的合约条款不随日常开发修改。
+- **范围约定（2026-12-29 用户确认，追加至 §3）**：
+  - **不做 bug 上传服务**（`T4`）：`/bug` 只做 consent 提示、是否带 transcript、可选 LLM 摘要与
+    **zip 本地导出**；不接入上游的 bug 上传服务，缺失时给出明确的离线回退提示，不静默失败。
+  - **ts-strip 只补 `enum` + 运行时 `namespace`**（`X11`）：decorator 与 JSX 保持显式诊断后回退 Node，不做。
+  - **部分完成项保持现状并标注，不再补齐**：`warnings.anthropicExtraUsage`（无对应告警源可抑制）、
+    树选择器的搜索过滤与折叠/展开（`S5`）、主题与 fullscreen 的视觉运行时（`S12`/`C1`/`C2`，
+    只接收/校验参数并输出诊断，不伪装生效）。
+  - **真实凭据暂不提供**：`E2`（真实 provider）与 `E6`（真实 MCP/OAuth）只能 `--dry-run`，
+    不计入可验收范围；真实验收仍由用户按 §4.4 执行。
+  - **不做遥测**：不实现 `enableAnalytics` / `trackingId` / `deviceId`（`S11`）。
+  - **不与原版 pi 共用/迁移凭据目录**：换用 pi-cpp 时重新输入 API key（`A5` 已撤回）。
+- **范围约定（2026-12-29 用户确认，批次 G 追加至 §3）**：
+  - **ts-strip 的代码生成范围**（`X11`）：只做 `enum` 与运行时 `namespace`（含嵌套、点号形式与
+    导出成员上提/引用重写）；decorator 与 JSX 仍显式诊断后回退 Node。**需要代码生成的构造不再保证
+    字节长度/换行数不变**（与既有「参数属性」codegen 一致）；纯类型语料仍保持该不变性。
+  - **`const enum` 保留运行时对象**：与 `tsc` 的「内联并擦除」不同，与 swc/esbuild/Node
+    `stripTypeScriptTypes` 一致（读取语义等价）；如需与 `tsc` 逐字节一致需另行约定。
+  - **对拍基线以仓库内录制件为准**（`E1`）：`tests/fixtures/rpc-baseline/default.json`（上游 pi 1.11.0）
+    为对拍事实来源，`scripts/install_pi_baseline.sh` 只是可选刷新手段；离线即可复现对拍。
+  - **批次顺序**：`G → H → I → J`；`T6`+`S10`（CHANGELOG 数据源与版本提示）**暂不纳入**，
+    `A6` 按上游实际范围做（上游只有 `core/billing.ts` 的 `(sub)`/`(payg)` 标签与 radius credit pool，
+    **不存在 provider composer**）。
+- **范围约定（2026-12-29 用户确认，批次 H 追加至 §3）**：
+  - **`/bug` 只做本地导出**（`T4`）：consent → 是否带 transcript → 可选 LLM 摘要 → **zip 本地导出**；
+    **不接入上游的 bug 上传服务**，交付方式只保留「导出为 zip」，并给出明确的离线提示，不静默失败。
+  - **图片粘贴的边界**（`T2`）：Ctrl+V 读取系统剪贴板（文件/图片/文本），图片复用 `images.fit`
+    同一条图像管线校验后落盘为临时文件；终端内联图片支持 iTerm2 的 `OSC 1337`。
+  - **`/scoped-models` 的 Esc 语义**（`T5`）：pi-cpp 保留「关闭即写入 `enabledModels`」的既有行为，
+    与上游「Esc 取消且不落盘」不同；上游的 `app.models.save`（Ctrl+S）另提供显式保存入口。
+- **范围约定（2026-12-30 用户确认，批次 I 追加至 §3）**：
+  - **`pi config` 用行式交互实现**（`C3`）：上游是全屏 TUI，pi-cpp 以行式列表 + 编号切换实现，
+    作用域通过 `-l/--local` 选择而非运行时切换；只覆盖**顶层**资源，不做包内资源切换。
+  - **`/share` 的目标由设置驱动**（`S9`）：`sessionShareDestination`（`auto`/`gist`/`radius`）为唯一入口，
+    `--gist`/`--output` 为显式覆盖；`auto` 在缺少 `gh` 时退化为本地导出并明确提示，不静默失败。
+  - **usage 汇总独立成模型**（`A4`）：会话统计不再内联累加，按模型分组的成本分解作为
+    `costBreakdown` 一并输出。
+
 ## 4. 完成标准（可验证）
 
 项目整体收口需同时满足：

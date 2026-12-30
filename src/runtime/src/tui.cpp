@@ -24,6 +24,7 @@
 #include <reproc++/reproc.hpp>
 
 #include "auth_cli.hpp"
+#include "clipboard.hpp"
 #include "ecosystem_cli.hpp"
 #include "keybindings.hpp"
 #include "pi/ai/image.hpp"
@@ -188,6 +189,10 @@ std::vector<std::string> buildRpcArgs(const CliOptions& options) {
   for (const auto& value : options.skillPaths) add("--skill", value);
   for (const auto& value : options.promptTemplatePaths) add("--prompt-template", value);
   for (const auto& value : options.extensionPaths) add("--extension", value);
+  for (const auto& value : options.themePaths) add("--theme", value);
+  add("--use-theme", options.useTheme);
+  if (options.noThemes) args.push_back("--no-themes");
+  add("--tui-mode", options.tuiMode);
   add("--session", options.sessionPath);
   add("--session-id", options.sessionId);
   add("--session-dir", options.sessionDir);
@@ -334,6 +339,13 @@ std::string keyIdFromEvent(const Event& event) {
     if (input == "\x1b[B") return "down";
     if (input == "\x1b[C") return "right";
     if (input == "\x1b[D") return "left";
+    // xterm-style modifier sequences: Alt+Arrow is `\x1b[1;3<dir>`.
+    if (input == "\x1b[1;3A") return "alt+up";
+    if (input == "\x1b[1;3B") return "alt+down";
+    if (input == "\x1b[1;3C") return "alt+right";
+    if (input == "\x1b[1;3D") return "alt+left";
+    if (input == "\x1b[1;5A") return "shift+alt+up";
+    if (input == "\x1b[1;5B") return "shift+alt+down";
     if (input == "\x1b[5~") return "pageUp";
     if (input == "\x1b[6~") return "pageDown";
     if (input == "\x1b[H" || input == "\x1b[1~") return "home";
@@ -459,6 +471,8 @@ struct TranscriptItem {
   bool streaming = false;
   bool isError = false;
   bool toolHasResult = false;
+  // Set when another tool (for example a codemode script) made this call.
+  std::string parentToolCallId;
 };
 
 struct PendingUi {
@@ -473,6 +487,63 @@ struct PendingUi {
   bool inputModal = false;
   std::string savedDraft;
 };
+
+// ---------------------------------------------------------------------------
+// /scoped-models selection model
+//
+// Mirrors upstream `ScopedModelsSelectorComponent`: the enabled set is either
+// "all" (upstream's null state) or an ordered list of `provider/id` keys.
+// ---------------------------------------------------------------------------
+
+std::string scopedModelProvider(const std::string& key) {
+  const size_t sep = key.find('/');
+  return sep == std::string::npos ? std::string() : key.substr(0, sep);
+}
+
+// Matches a configured scope pattern against a `provider/id` key. Patterns may
+// carry a thinking-level suffix (`provider/id:high`) and may be provider globs
+// (`provider/*`).
+bool scopedModelPatternMatches(const std::string& pattern, const std::string& key) {
+  std::string base = pattern;
+  const size_t colon = base.rfind(':');
+  if (colon != std::string::npos && base.find('/', colon) == std::string::npos) {
+    base = base.substr(0, colon);
+  }
+  if (base == key) return true;
+  if (base.size() > 2 && base.compare(base.size() - 2, 2, "/*") == 0) {
+    return scopedModelProvider(key) == base.substr(0, base.size() - 2);
+  }
+  return false;
+}
+
+bool scopedListContains(const std::vector<std::string>& list, const std::string& key) {
+  return std::find(list.begin(), list.end(), key) != list.end();
+}
+
+// Upstream `normalizeEnabled`: an explicit list covering every model collapses
+// back to the "all enabled" state.
+bool scopedListCoversAll(const std::vector<std::string>& enabled,
+                         const std::vector<std::string>& all) {
+  if (enabled.size() != all.size()) return false;
+  for (const auto& key : all) {
+    if (!scopedListContains(enabled, key)) return false;
+  }
+  return true;
+}
+
+// Case-insensitive subsequence match, used as the /scoped-models search filter.
+bool scopedSearchMatches(const std::string& needle, const std::string& haystack) {
+  if (needle.empty()) return true;
+  size_t pos = 0;
+  for (const char c : haystack) {
+    if (pos < needle.size() &&
+        std::tolower(static_cast<unsigned char>(c)) ==
+            std::tolower(static_cast<unsigned char>(needle[pos]))) {
+      ++pos;
+    }
+  }
+  return pos == needle.size();
+}
 
 struct SelectorItem {
   std::string label;
@@ -702,10 +773,40 @@ struct TuiState {
   bool hideThinkingBlock = false;
   // `externalEditor`: Ctrl+G editor command; empty → $VISUAL/$EDITOR/nano.
   std::string externalEditor;
+  // `doubleEscapeAction`: empty-editor double Escape behavior.
+  std::string doubleEscapeAction = "tree";
+  // `treeFilterMode`: default `/tree` filter from settings, and the active
+  // selector-local filter (toggleable with app.tree.filter.* keys).
+  std::string treeFilterModeSetting = "default";
+  std::string treeFilterMode = "default";
+  // `warnings`: display switches synced from get_ui_settings.
+  bool warningsTrust = true;
+  bool warningsSettings = true;
+  bool warningsAnthropicExtraUsage = true;
+  // Raw `get_tree` payload used to rebuild the filtered /tree selector.
+  Json treeData = Json::array();
+  // Timestamp of the previous empty-editor Escape for double-escape detection.
+  std::chrono::steady_clock::time_point lastEscapeTime{};
   // `enabledModels`: model scope patterns shown as `[x]` in /scoped-models.
   std::vector<std::string> enabledModels;
-  // Draft toggles for the /scoped-models selector (provider/model keys).
-  std::set<std::string> scopedModelsChecked;
+  // Draft selection for the /scoped-models selector. `scopedModelsAll` is the
+  // upstream "null" state (every model enabled); otherwise
+  // `scopedModelsEnabled` holds the ordered list of enabled `provider/id` keys.
+  bool scopedModelsAll = true;
+  std::vector<std::string> scopedModelsEnabled;
+  // Every known model key in catalog order (enableAll/clearAll operate on it).
+  std::vector<std::string> scopedModelsAllKeys;
+  // Model catalog entries (`provider/id` + display name) for /scoped-models.
+  std::vector<std::pair<std::string, std::string>> scopedModelsCatalog;
+  // Configured scope patterns that matched no available model; kept so saving
+  // does not silently drop them (upstream keeps them as "unavailable" ids).
+  std::vector<std::string> scopedModelsUnmatched;
+  // Search filter for the /scoped-models selector.
+  std::string scopedModelsSearch;
+  // `/bug` flow: the user hint and the selected bundle options.
+  std::string bugHint;
+  bool bugIncludeTranscript = false;
+  bool bugIncludeSummary = false;
   // `/import` path awaiting confirmation.
   std::string pendingImportPath;
   bool showImages = true;
@@ -1236,6 +1337,27 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
                 "edit:enableSkillCommands", "Enter to toggle");
     addEditable("Image width (cells): " + settingText(data.find("imageWidthCells")),
                 "cycle:imageWidthCells", "Enter to cycle");
+    addEditable("Double-escape action: " + data.stringOr("doubleEscapeAction", "tree"),
+                "cycle:doubleEscapeAction", "Enter to cycle");
+    addEditable("Tree filter mode: " + data.stringOr("treeFilterMode", "default"),
+                "cycle:treeFilterMode", "Enter to cycle");
+    addEditable("Session share destination: " + data.stringOr("sessionShareDestination", "auto"),
+                "cycle:sessionShareDestination", "Enter to cycle");
+    const Json* warningsData = data.find("warnings");
+    auto warningRow = [&](const char* key, const std::string& label) {
+      const bool enabled = warningsData && warningsData->isObject()
+                               ? warningsData->boolOr(key, true)
+                               : true;
+      addEditable(label + (enabled ? ": true" : ": false"),
+                  std::string("edit:warnings.") + key, "Enter to toggle");
+    };
+    warningRow("anthropicExtraUsage", "Warning: anthropic extra usage");
+    warningRow("trust", "Warning: trust");
+    warningRow("settings", "Warning: settings");
+    warningRow("packages", "Warning: package");
+    warningRow("extensions", "Warning: extension");
+    warningRow("themes", "Warning: theme");
+    warningRow("tui", "Warning: TUI");
     auto sectionInt = [&](const char* section, const char* key, int64_t fallback) {
       const Json* value = data.find(section);
       return value && value->isObject() ? value->intOr(key, fallback) : fallback;
@@ -1321,11 +1443,150 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     addReadOnly("mcpServers", data.find("mcpServerCount"));
     addReadOnly("mcpTools", data.find("mcpToolCount"));
     addReadOnly("trustDiagnostics", data.find("trustDiagnostics"));
+    addReadOnly("settingsDiagnostics", data.find("settingsDiagnostics"));
+    addReadOnly("fullscreenExitOutput", data.find("fullscreenExitOutput"));
+    addReadOnly("fullscreenScrollbar", data.find("fullscreenScrollbar"));
+    addReadOnly("fullscreenCopyOnSelect", data.find("fullscreenCopyOnSelect"));
+    addReadOnly("fullscreenWheelScrollLines", data.find("fullscreenWheelScrollLines"));
+    addReadOnly("editorPaddingX", data.find("editorPaddingX"));
+    addReadOnly("outputPad", data.find("outputPad"));
+    addReadOnly("autocompleteMaxVisible", data.find("autocompleteMaxVisible"));
+    addReadOnly("showHardwareCursor", data.find("showHardwareCursor"));
     if (!selector.items.empty()) {
       const int maxIndex = static_cast<int>(selector.items.size()) - 1;
       selector.selected = std::max(0, std::min(state.settingsSelectedIndex, maxIndex));
     }
     ensureSelectorVisible(selector);
+    return selector;
+  };
+
+  auto buildTreeSelectorLocked = [&]() -> Selector {
+    Selector selector;
+    selector.active = true;
+    selector.kind = "tree";
+    std::string title = "Session Tree";
+    if (state.treeFilterMode == "no-tools") title += " [no-tools]";
+    else if (state.treeFilterMode == "user-only") title += " [user]";
+    else if (state.treeFilterMode == "labeled-only") title += " [labeled]";
+    else if (state.treeFilterMode == "all") title += " [all]";
+    selector.title = title;
+    const std::string leafId = state.treeLeafId;
+    state.treeEntryKinds.clear();
+    state.treeLabels.clear();
+    auto isSettingsEntryType = [](const std::string& type) {
+      return type == "label" || type == "context_edit" || type == "custom" ||
+             type == "model_change" || type == "thinking_level_change" ||
+             type == "session_info";
+    };
+    auto messageHasText = [](const Json& message) {
+      const Json* content = message.find("content");
+      if (!content) return false;
+      if (content->isString()) return !content->asString().empty();
+      if (!content->isArray()) return false;
+      for (const auto& block : content->asArray()) {
+        if (block.isString() && !block.asString().empty()) return true;
+        if (!block.isObject()) continue;
+        if (block.stringOr("type") != "text") continue;
+        const Json* textValue = block.find("text");
+        if (textValue && textValue->isString() && !textValue->asString().empty()) return true;
+      }
+      return false;
+    };
+    auto nodeHasLabel = [](const Json& node) {
+      const Json* label = node.find("label");
+      return label && label->isString() && !label->asString().empty();
+    };
+    auto entryKindOf = [](const Json& entry) {
+      const std::string entryType = entry.stringOr("type");
+      if (const Json* message = entry.find("message"); message && message->isObject()) {
+        return std::string("message:") + message->stringOr("role");
+      }
+      return entryType;
+    };
+    std::function<void(const Json&)> collectMeta = [&](const Json& nodes) {
+      if (!nodes.isArray()) return;
+      for (const auto& node : nodes.asArray()) {
+        if (!node.isObject()) continue;
+        const Json* entry = node.find("entry");
+        if (!entry || !entry->isObject()) continue;
+        const std::string entryId = entry->stringOr("id");
+        state.treeEntryKinds[entryId] = entryKindOf(*entry);
+        if (nodeHasLabel(node)) state.treeLabels[entryId] = node.find("label")->asString();
+        if (const Json* children = node.find("children"); children && children->isArray()) {
+          collectMeta(*children);
+        }
+      }
+    };
+    if (state.treeData.isArray()) collectMeta(state.treeData);
+    std::function<void(const Json&, int)> walk = [&](const Json& nodes, int depth) {
+      if (!nodes.isArray()) return;
+      for (const auto& node : nodes.asArray()) {
+        if (!node.isObject()) continue;
+        const Json* entry = node.find("entry");
+        if (!entry || !entry->isObject()) continue;
+        const std::string entryId = entry->stringOr("id");
+        const std::string entryType = entry->stringOr("type");
+        const bool isLeaf = !leafId.empty() && entryId == leafId;
+        const Json* message = entry->find("message");
+        const std::string role =
+            message && message->isObject() ? message->stringOr("role") : std::string();
+        const bool isSettingsEntry = isSettingsEntryType(entryType);
+        const bool labeled = nodeHasLabel(node);
+        bool passes = entryType != "usage";
+        if (passes && message && message->isObject() && role == "assistant" && !isLeaf) {
+          const std::string stopReason = message->stringOr("stopReason");
+          const bool hasText = messageHasText(*message);
+          const bool errorOrAborted = !stopReason.empty() && stopReason != "stop" &&
+                                      stopReason != "toolUse";
+          if (!hasText && !errorOrAborted) passes = false;
+        }
+        if (passes) {
+          if (state.treeFilterMode == "user-only") {
+            passes = entryType == "message" && role == "user";
+          } else if (state.treeFilterMode == "no-tools") {
+            passes = (!isSettingsEntry || isLeaf) &&
+                     !(entryType == "message" && role == "toolResult");
+          } else if (state.treeFilterMode == "labeled-only") {
+            passes = labeled;
+          } else if (state.treeFilterMode == "all") {
+            passes = true;
+          } else {
+            // Keep the current leaf visible even when it is a metadata entry
+            // (e.g. model_change/thinking_level_change) so selecting it is a no-op.
+            passes = !isSettingsEntry || isLeaf;
+          }
+        }
+        if (passes) {
+          std::string summary;
+          if (message && message->isObject()) {
+            std::string textValue = trim(messageText(*message));
+            for (char& c : textValue) {
+              if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+            }
+            if (textValue.size() > 80) textValue = textValue.substr(0, 80) + "...";
+            summary = (role.empty() ? std::string("message") : role) +
+                      (textValue.empty() ? std::string() : ": " + textValue);
+          } else if (labeled) {
+            summary = entryType + " [" + node.find("label")->asString() + "]";
+          } else if (const Json* summaryValue = entry->find("summary");
+                     summaryValue && summaryValue->isString()) {
+            summary = entryType + ": " + summaryValue->asString();
+          } else {
+            summary = entryType.empty() ? entryId : entryType;
+          }
+          std::string indent(static_cast<size_t>(depth) * 2, ' ');
+          SelectorItem item;
+          item.label = (isLeaf ? "* " : "  ") + indent + summary;
+          item.value = entryId;
+          if (isLeaf) selector.selected = static_cast<int>(selector.items.size());
+          selector.items.push_back(std::move(item));
+        }
+        if (const Json* children = node.find("children"); children && children->isArray()) {
+          walk(*children, depth + 1);
+        }
+      }
+    };
+    if (state.treeData.isArray()) walk(state.treeData, 0);
     return selector;
   };
 
@@ -1348,8 +1609,10 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     if (startup) {
       if (projectTrusted || !hasResources) return;
       if (hasSaved) {
-        addNoticeLocked("This project is not trusted. Project resources and packages are ignored. Use /trust to save a trust decision, then restart pi-cpp.",
-                        false);
+        if (state.warningsTrust) {
+          addNoticeLocked("This project is not trusted. Project resources and packages are ignored. Use /trust to save a trust decision, then restart pi-cpp.",
+                          false);
+        }
         return;
       }
     }
@@ -1404,6 +1667,22 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     if (data.find("externalEditor") && data.find("externalEditor")->isString()) {
       state.externalEditor = data.find("externalEditor")->asString();
     }
+    if (const Json* doubleEscape = data.find("doubleEscapeAction");
+        doubleEscape && doubleEscape->isString()) {
+      state.doubleEscapeAction = doubleEscape->asString();
+    }
+    if (const Json* treeFilter = data.find("treeFilterMode");
+        treeFilter && treeFilter->isString()) {
+      state.treeFilterModeSetting = treeFilter->asString();
+      if (!state.selector.active || state.selector.kind != "tree") {
+        state.treeFilterMode = state.treeFilterModeSetting;
+      }
+    }
+    if (const Json* warnings = data.find("warnings"); warnings && warnings->isObject()) {
+      state.warningsTrust = warnings->boolOr("trust", true);
+      state.warningsSettings = warnings->boolOr("settings", true);
+      state.warningsAnthropicExtraUsage = warnings->boolOr("anthropicExtraUsage", true);
+    }
     if (const Json* enabled = data.find("enabledModels"); enabled && enabled->isArray()) {
       state.enabledModels.clear();
       for (const auto& item : enabled->asArray()) {
@@ -1437,6 +1716,230 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
   // the initial get_ui_settings response precedes the first render.
   state.keybindings.setUserBindings(Json::object());
 
+  // Opens the final `/bug` step: the delivery choice. The upstream upload
+  // service is not implemented, so the archive is always exported locally.
+  auto openBugDeliverySelectorLocked = [&]() {
+    Selector selector;
+    selector.active = true;
+    selector.kind = "bug_delivery";
+    selector.title = "Bug report";
+    selector.items = {
+        {"Export as Zip", "zip", "Writes a zip archive to the current directory"},
+        {"Cancel", "cancel", ""},
+    };
+    ensureSelectorVisible(selector);
+    state.selector = std::move(selector);
+    state.notice.clear();
+    addNoticeLocked(
+        "Bug reports are exported locally; the upstream upload service is not available in "
+        "pi-cpp.",
+        false);
+  };
+
+  // Builds the /scoped-models selector from the current draft selection.
+  // Must be called with `stateMutex` held.
+  auto buildScopedModelsSelectorLocked = [&]() {
+    const auto enabledNow = [&](const std::string& key) {
+      return state.scopedModelsAll || scopedListContains(state.scopedModelsEnabled, key);
+    };
+    // Upstream `getSortedIds`: enabled models first, then the remaining ones.
+    std::vector<std::pair<std::string, std::string>> ordered;
+    for (const auto& entry : state.scopedModelsCatalog) {
+      if (!state.scopedModelsAll && scopedListContains(state.scopedModelsEnabled, entry.first)) {
+        ordered.push_back(entry);
+      }
+    }
+    for (const auto& entry : state.scopedModelsCatalog) {
+      if (state.scopedModelsAll || !scopedListContains(state.scopedModelsEnabled, entry.first)) {
+        ordered.push_back(entry);
+      }
+    }
+    Selector rebuilt;
+    rebuilt.active = true;
+    rebuilt.kind = "scoped_models";
+    rebuilt.title = "Enable Models for Cycling";
+    for (const auto& entry : ordered) {
+      if (!state.scopedModelsSearch.empty() &&
+          !scopedSearchMatches(state.scopedModelsSearch, entry.first) &&
+          !scopedSearchMatches(state.scopedModelsSearch, entry.second)) {
+        continue;
+      }
+      SelectorItem item;
+      item.label = (enabledNow(entry.first) ? "[x] " : "[ ] ") + entry.first;
+      item.value = entry.first;
+      item.secondary = entry.second;
+      rebuilt.items.push_back(std::move(item));
+    }
+    return rebuilt;
+  };
+
+  // Rebuilds the /scoped-models selector, keeping the selected entry selected.
+  // Must be called with `stateMutex` held.
+  auto rebuildScopedModelsLocked = [&]() {
+    if (!state.selector.active || state.selector.kind != "scoped_models") return;
+    std::string selectedKey;
+    if (state.selector.selected >= 0 &&
+        state.selector.selected < static_cast<int>(state.selector.items.size())) {
+      selectedKey = state.selector.items[static_cast<size_t>(state.selector.selected)].value;
+    }
+    Selector rebuilt = buildScopedModelsSelectorLocked();
+    rebuilt.selected = 0;
+    for (size_t i = 0; i < rebuilt.items.size(); ++i) {
+      if (rebuilt.items[i].value == selectedKey) {
+        rebuilt.selected = static_cast<int>(i);
+        break;
+      }
+    }
+    ensureSelectorVisible(rebuilt);
+    state.selector = std::move(rebuilt);
+  };
+
+  // The keys currently visible in the /scoped-models selector.
+  auto scopedModelsVisibleKeys = [&]() {
+    std::vector<std::string> keys;
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    for (const auto& item : state.selector.items) keys.push_back(item.value);
+    return keys;
+  };
+
+  // Upstream `toggle`: flip one model in the enabled set.
+  auto scopedModelsToggle = [&](const std::string& key) {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    if (state.scopedModelsAll) {
+      state.scopedModelsAll = false;
+      state.scopedModelsEnabled.clear();
+      for (const auto& entry : state.scopedModelsCatalog) {
+        if (entry.first != key) state.scopedModelsEnabled.push_back(entry.first);
+      }
+    } else {
+      auto it = std::find(state.scopedModelsEnabled.begin(), state.scopedModelsEnabled.end(), key);
+      if (it != state.scopedModelsEnabled.end()) {
+        state.scopedModelsEnabled.erase(it);
+      } else {
+        state.scopedModelsEnabled.push_back(key);
+      }
+    }
+    if (!state.scopedModelsAll &&
+        scopedListCoversAll(state.scopedModelsEnabled, state.scopedModelsAllKeys)) {
+      state.scopedModelsAll = true;
+      state.scopedModelsEnabled.clear();
+    }
+    rebuildScopedModelsLocked();
+  };
+
+  // Upstream `enableAll`: enable every model (or only the filtered ones).
+  auto scopedModelsEnableAll = [&](const std::vector<std::string>& targets) {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    if (state.scopedModelsAll) return;  // Already all enabled.
+    for (const auto& key : targets) {
+      if (!scopedListContains(state.scopedModelsEnabled, key)) {
+        state.scopedModelsEnabled.push_back(key);
+      }
+    }
+    if (scopedListCoversAll(state.scopedModelsEnabled, state.scopedModelsAllKeys)) {
+      state.scopedModelsAll = true;
+      state.scopedModelsEnabled.clear();
+    }
+    rebuildScopedModelsLocked();
+  };
+
+  // Upstream `clearAll`: disable every model (or only the filtered ones).
+  auto scopedModelsClearAll = [&](const std::vector<std::string>& targets) {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    if (state.scopedModelsAll) {
+      state.scopedModelsAll = false;
+      state.scopedModelsEnabled.clear();
+      for (const auto& entry : state.scopedModelsCatalog) {
+        if (std::find(targets.begin(), targets.end(), entry.first) == targets.end()) {
+          state.scopedModelsEnabled.push_back(entry.first);
+        }
+      }
+      rebuildScopedModelsLocked();
+      return;
+    }
+    state.scopedModelsEnabled.erase(
+        std::remove_if(state.scopedModelsEnabled.begin(), state.scopedModelsEnabled.end(),
+                       [&](const std::string& key) {
+                         return std::find(targets.begin(), targets.end(), key) != targets.end();
+                       }),
+        state.scopedModelsEnabled.end());
+    rebuildScopedModelsLocked();
+  };
+
+  // Upstream `app.models.toggleProvider`: flip every model of one provider.
+  auto scopedModelsToggleProvider = [&](const std::string& provider) {
+    std::vector<std::string> providerKeys;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      for (const auto& entry : state.scopedModelsCatalog) {
+        if (scopedModelProvider(entry.first) == provider) providerKeys.push_back(entry.first);
+      }
+    }
+    if (providerKeys.empty()) return;
+    bool allEnabled = true;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      for (const auto& key : providerKeys) {
+        if (!state.scopedModelsAll && !scopedListContains(state.scopedModelsEnabled, key)) {
+          allEnabled = false;
+          break;
+        }
+      }
+    }
+    if (allEnabled) scopedModelsClearAll(providerKeys);
+    else scopedModelsEnableAll(providerKeys);
+  };
+
+  // Upstream `app.models.reorderUp` / `reorderDown`: move a model in the order.
+  auto scopedModelsReorder = [&](const std::string& key, int delta) {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    if (state.scopedModelsAll) return;
+    auto it = std::find(state.scopedModelsEnabled.begin(), state.scopedModelsEnabled.end(), key);
+    if (it == state.scopedModelsEnabled.end()) return;
+    const long index = static_cast<long>(it - state.scopedModelsEnabled.begin());
+    const long target = index + delta;
+    if (target < 0 || target >= static_cast<long>(state.scopedModelsEnabled.size())) return;
+    std::swap(state.scopedModelsEnabled[static_cast<size_t>(index)],
+              state.scopedModelsEnabled[static_cast<size_t>(target)]);
+    // Keep the cursor on the moved entry.
+    if (state.selector.selected >= 0 &&
+        state.selector.selected < static_cast<int>(state.selector.items.size())) {
+      state.selector.selected += delta;
+      if (state.selector.selected < 0) state.selector.selected = 0;
+    }
+    rebuildScopedModelsLocked();
+  };
+
+  // Persists the /scoped-models draft selection to the settings file.
+  auto persistScopedModels = [&](const std::string& noticeText) {
+    bool all = true;
+    std::vector<std::string> enabled;
+    std::vector<std::string> unmatched;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      all = state.scopedModelsAll;
+      enabled = state.scopedModelsEnabled;
+      unmatched = state.scopedModelsUnmatched;
+    }
+    Json array = Json::array();
+    if (!all) {
+      for (const auto& key : enabled) array.push(key);
+      // Keep scope patterns that matched no available model.
+      for (const auto& pattern : unmatched) array.push(pattern);
+    }
+    Json patch = Json::object();
+    patch.set("enabledModels", std::move(array));
+    Json request = Json::object();
+    request.set("id", "sync_ui_settings_scoped");
+    request.set("type", "update_settings");
+    request.set("patch", std::move(patch));
+    sendRaw(request);
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked(noticeText, false);
+    }
+  };
+
   std::function<void(const Json&)> handleRecord = nullptr;
   handleRecord = [&](const Json& record) {
     if (!record.isObject()) return;
@@ -1462,6 +1965,13 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       if (!success) {
         std::string error = record.stringOr("error", "RPC command failed");
         addNoticeLocked(error, true);
+        return;
+      }
+      if (id.rfind("bug_report", 0) == 0) {
+        if (data && data->isObject()) {
+          const std::string path = data->stringOr("path");
+          if (!path.empty()) addNoticeLocked("Bug report written to: " + path, false);
+        }
         return;
       }
       if ((id.rfind("init_state", 0) == 0 || id.rfind("sync_state", 0) == 0 ||
@@ -1561,11 +2071,12 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           state.notice.clear();
         }
       } else if (id == "sel_scoped_models" && data && data->isObject()) {
-        Selector selector;
-        selector.active = true;
-        selector.kind = "scoped_models";
-        selector.title = "Enable Models for Cycling";
-        state.scopedModelsChecked.clear();
+        state.scopedModelsSearch.clear();
+        state.scopedModelsAll = true;
+        state.scopedModelsEnabled.clear();
+        state.scopedModelsAllKeys.clear();
+        state.scopedModelsCatalog.clear();
+        state.scopedModelsUnmatched.clear();
         if (const Json* models = data->find("models"); models && models->isArray()) {
           for (const auto& model : models->asArray()) {
             if (!model.isObject()) continue;
@@ -1573,25 +2084,35 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
             const std::string modelId = model.stringOr("id");
             if (modelId.empty()) continue;
             const std::string key = (provider.empty() ? std::string() : provider + "/") + modelId;
-            selector.items.push_back({"[x] " + key, key, model.stringOr("name")});
+            state.scopedModelsCatalog.push_back({key, model.stringOr("name")});
+            state.scopedModelsAllKeys.push_back(key);
           }
         }
+        // Resolve the configured scope patterns into an ordered enabled list.
+        std::vector<std::string> patterns;
         if (const Json* enabled = data->find("enabledModels"); enabled && enabled->isArray()) {
           for (const auto& pattern : enabled->asArray()) {
-            if (pattern.isString()) state.scopedModelsChecked.insert(pattern.asString());
+            if (pattern.isString()) patterns.push_back(pattern.asString());
           }
         }
-        const bool unscoped = state.scopedModelsChecked.empty();
-        for (auto& item : selector.items) {
-          if (unscoped || state.scopedModelsChecked.count(item.value) > 0) {
-            state.scopedModelsChecked.insert(item.value);
-            item.label = "[x] " + item.value;
-          } else {
-            item.label = "[ ] " + item.value;
+        if (!patterns.empty()) {
+          state.scopedModelsAll = false;
+          for (const auto& pattern : patterns) {
+            bool matched = false;
+            for (const auto& entry : state.scopedModelsCatalog) {
+              if (scopedModelPatternMatches(pattern, entry.first) &&
+                  !scopedListContains(state.scopedModelsEnabled, entry.first)) {
+                state.scopedModelsEnabled.push_back(entry.first);
+                matched = true;
+              }
+            }
+            if (!matched) state.scopedModelsUnmatched.push_back(pattern);
           }
         }
+        Selector selector = buildScopedModelsSelectorLocked();
         if (selector.items.empty()) {
           addNoticeLocked("No models available", true);
+          state.selector = Selector{};
         } else {
           ensureSelectorVisible(selector);
           state.selector = std::move(selector);
@@ -1649,6 +2170,16 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         std::ostringstream cost;
         cost << "$" << data->doubleOr("cost", 0.0);
         add("Cost", cost.str());
+        // Cost/token totals per provider/model actually used.
+        if (const Json* breakdown = data->find("costBreakdown"); breakdown && breakdown->isArray()) {
+          for (const auto& row : breakdown->asArray()) {
+            if (!row.isObject()) continue;
+            std::ostringstream line;
+            line << row.stringOr("key") << ": $" << row.doubleOr("cost", 0.0) << " ("
+                 << row.intOr("tokens", 0) << " tokens)";
+            add("Usage", line.str());
+          }
+        }
         ensureSelectorVisible(selector);
         state.selector = std::move(selector);
         state.notice.clear();
@@ -1666,59 +2197,18 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           }
         }
       } else if (id == "sel_tree" && data && data->isObject()) {
-        Selector selector;
-        selector.active = true;
-        selector.kind = "tree";
-        selector.title = "Session Tree";
         const std::string leafId = data->stringOr("leafId");
+        const bool reopening = !state.treeReturnSelection.empty();
         state.treeLeafId = leafId;
         state.branchSummarySkipPrompt = data->boolOr("branchSummarySkipPrompt", false);
-        state.treeEntryKinds.clear();
-        state.treeLabels.clear();
-        std::function<void(const Json&, int)> walk = [&](const Json& nodes, int depth) {
-          if (!nodes.isArray()) return;
-          for (const auto& node : nodes.asArray()) {
-            if (!node.isObject()) continue;
-            const Json* entry = node.find("entry");
-            if (!entry || !entry->isObject()) continue;
-            const std::string entryId = entry->stringOr("id");
-            const std::string entryType = entry->stringOr("type");
-            std::string treeKind = entryType;
-            std::string summary;
-            if (const Json* message = entry->find("message"); message && message->isObject()) {
-              const std::string role = message->stringOr("role");
-              treeKind = "message:" + role;
-              std::string textValue = messageText(*message);
-              textValue = trim(textValue);
-              for (char& c : textValue) {
-                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
-              }
-              if (textValue.size() > 80) textValue = textValue.substr(0, 80) + "...";
-              summary = (role.empty() ? std::string("message") : role) +
-                        (textValue.empty() ? std::string() : ": " + textValue);
-            } else if (const Json* label = node.find("label"); label && label->isString()) {
-              state.treeLabels[entryId] = label->asString();
-              summary = entryType + " [" + label->asString() + "]";
-            } else if (const Json* summaryValue = entry->find("summary");
-                       summaryValue && summaryValue->isString()) {
-              summary = entryType + ": " + summaryValue->asString();
-            } else {
-              summary = entryType.empty() ? entryId : entryType;
-            }
-            std::string indent(static_cast<size_t>(depth) * 2, ' ');
-            const bool isLeaf = !leafId.empty() && entryId == leafId;
-            state.treeEntryKinds[entryId] = treeKind;
-            SelectorItem item;
-            item.label = (isLeaf ? "* " : "  ") + indent + summary;
-            item.value = entryId;
-            if (isLeaf) selector.selected = static_cast<int>(selector.items.size());
-            selector.items.push_back(std::move(item));
-            if (const Json* children = node.find("children"); children && children->isArray()) {
-              walk(*children, depth + 1);
-            }
-          }
-        };
-        if (const Json* tree = data->find("tree"); tree && tree->isArray()) walk(*tree, 0);
+        if (const Json* tree = data->find("tree"); tree && tree->isArray()) {
+          state.treeData = *tree;
+        } else {
+          state.treeData = Json::array();
+        }
+        if (!reopening) state.treeFilterMode = state.treeFilterModeSetting;
+        Selector selector = buildTreeSelectorLocked();
+        if (selector.selected >= static_cast<int>(selector.items.size())) selector.selected = 0;
         if (!state.treeReturnSelection.empty()) {
           for (size_t i = 0; i < selector.items.size(); ++i) {
             if (selector.items[i].value == state.treeReturnSelection) {
@@ -1729,7 +2219,8 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           state.treeReturnSelection.clear();
         }
         if (selector.items.empty()) {
-          addNoticeLocked("Session tree is empty", false);
+          state.selector = Selector{};
+          addNoticeLocked("No entries found", false);
         } else {
           ensureSelectorVisible(selector);
           state.selector = std::move(selector);
@@ -1833,8 +2324,17 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       } else if (id == "sel_share_session" && data && data->isObject()) {
         const std::string url = data->stringOr("url");
         const std::string path = data->stringOr("path");
-        if (!url.empty()) addNoticeLocked("Share URL: " + url, false);
-        else addNoticeLocked("Session HTML exported: " + path, false);
+        const std::string destination = data->stringOr("destination");
+        const bool localFallback = data->stringOr("fallback") == "local";
+        if (!url.empty()) {
+          addNoticeLocked("Share URL: " + url +
+                              (destination == "radius" ? " (Radius)" : " (GitHub gist)"),
+                          false);
+        } else if (localFallback) {
+          addNoticeLocked("GitHub CLI unavailable; exported the session to " + path, false);
+        } else {
+          addNoticeLocked("Session HTML exported: " + path, false);
+        }
       } else if (id == "sel_switch_leaf") {
         const bool cancelled = data && data->isObject() && data->boolOr("cancelled", false);
         const bool aborted = data && data->isObject() && data->boolOr("aborted", false);
@@ -2006,6 +2506,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       item.role = "tool";
       item.toolName = record.stringOr("toolName");
       item.toolCallId = record.stringOr("toolCallId");
+      item.parentToolCallId = record.stringOr("parentToolCallId");
       if (const Json* args = record.find("args"); args) item.text = args->dump();
       item.raw = record;
       const int index = addItemLocked(std::move(item));
@@ -2408,19 +2909,83 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       }
       return;
     }
-    if (selector.kind == "scoped_models") {
+    if (selector.kind == "bug_consent") {
       std::lock_guard<std::recursive_mutex> lock(stateMutex);
-      if (state.selector.active && state.selector.selected >= 0 &&
-          state.selector.selected < static_cast<int>(state.selector.items.size())) {
-        SelectorItem& entry = state.selector.items[static_cast<size_t>(state.selector.selected)];
-        if (state.scopedModelsChecked.count(entry.value) > 0) {
-          state.scopedModelsChecked.erase(entry.value);
-          entry.label = "[ ] " + entry.value;
-        } else {
-          state.scopedModelsChecked.insert(entry.value);
-          entry.label = "[x] " + entry.value;
-        }
+      if (item.value != "yes") {
+        state.selector = Selector{};
+        addNoticeLocked("Bug report cancelled", false);
+        return;
       }
+      Selector next;
+      next.active = true;
+      next.kind = "bug_transcript";
+      next.title = "Include the session transcript?";
+      next.items = {
+          {"Yes, include the transcript", "yes",
+           "Messages, model output, tool calls and their results"},
+          {"No", "no", ""},
+      };
+      ensureSelectorVisible(next);
+      state.selector = std::move(next);
+      state.notice.clear();
+      return;
+    }
+    if (selector.kind == "bug_transcript") {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      state.bugIncludeTranscript = item.value == "yes";
+      if (!state.bugIncludeTranscript) {
+        Selector next;
+        next.active = true;
+        next.kind = "bug_summary";
+        next.title = "Attach a summary written by the current model?";
+        next.items = {
+            {"Yes, generate a summary", "yes",
+             "The transcript stays on this machine; only the summary is attached"},
+            {"No", "no", ""},
+        };
+        ensureSelectorVisible(next);
+        state.selector = std::move(next);
+        state.notice.clear();
+        return;
+      }
+      openBugDeliverySelectorLocked();
+      return;
+    }
+    if (selector.kind == "bug_summary") {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      state.bugIncludeSummary = item.value == "yes";
+      openBugDeliverySelectorLocked();
+      return;
+    }
+    if (selector.kind == "bug_delivery") {
+      std::string hint;
+      bool includeTranscript = false;
+      bool includeSummary = false;
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        if (item.value != "zip") {
+          state.selector = Selector{};
+          addNoticeLocked("Bug report cancelled", false);
+          return;
+        }
+        hint = state.bugHint;
+        includeTranscript = state.bugIncludeTranscript;
+        includeSummary = state.bugIncludeSummary;
+        state.selector = Selector{};
+        addNoticeLocked("Creating bug report...", false);
+      }
+      Json request = Json::object();
+      request.set("id", "bug_report");
+      request.set("type", "create_bug_report");
+      request.set("hint", hint);
+      request.set("includeTranscript", includeTranscript);
+      request.set("includeSummary", includeSummary);
+      sendRaw(request);
+      return;
+    }
+    if (selector.kind == "scoped_models") {
+      // Upstream `tui.select.confirm` toggles the selected model.
+      scopedModelsToggle(item.value);
       return;
     }
     if (selector.kind == "import_confirm") {
@@ -2510,6 +3075,49 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           patch.set("hideThinkingBlock", !data.boolOr("hideThinkingBlock", false));
         } else if (item.value == "edit:enableSkillCommands") {
           patch.set("enableSkillCommands", !data.boolOr("enableSkillCommands", true));
+        } else if (item.value == "cycle:doubleEscapeAction") {
+          const std::string current = data.stringOr("doubleEscapeAction", "tree");
+          std::vector<std::string> values = {"tree", "fork", "none"};
+          size_t next = 0;
+          for (size_t i = 0; i < values.size(); ++i) {
+            if (values[i] == current) {
+              next = (i + 1) % values.size();
+              break;
+            }
+          }
+          patch.set("doubleEscapeAction", values[next]);
+        } else if (item.value == "cycle:treeFilterMode") {
+          const std::string current = data.stringOr("treeFilterMode", "default");
+          std::vector<std::string> values = {"default", "no-tools", "user-only",
+                                             "labeled-only", "all"};
+          size_t next = 0;
+          for (size_t i = 0; i < values.size(); ++i) {
+            if (values[i] == current) {
+              next = (i + 1) % values.size();
+              break;
+            }
+          }
+          patch.set("treeFilterMode", values[next]);
+        } else if (item.value == "cycle:sessionShareDestination") {
+          const std::string current = data.stringOr("sessionShareDestination", "auto");
+          const std::vector<std::string> values = {"auto", "gist", "radius"};
+          size_t next = 0;
+          for (size_t i = 0; i < values.size(); ++i) {
+            if (values[i] == current) {
+              next = (i + 1) % values.size();
+              break;
+            }
+          }
+          patch.set("sessionShareDestination", values[next]);
+        } else if (item.value.rfind("edit:warnings.", 0) == 0) {
+          const std::string key = item.value.substr(std::string("edit:warnings.").size());
+          const Json* warnings = data.find("warnings");
+          const bool current = warnings && warnings->isObject()
+                                   ? warnings->boolOr(key, true)
+                                   : true;
+          Json patchedWarnings = Json::object();
+          patchedWarnings.set(key, !current);
+          patch.set("warnings", std::move(patchedWarnings));
         } else if (item.value == "cycle:steeringMode") {
           const std::string current = data.stringOr("steeringMode", "one-at-a-time");
           patch.set("steeringMode", current == "all" ? "one-at-a-time" : "all");
@@ -2618,14 +3226,33 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           addNoticeLocked("Unsupported setting.", true);
           return;
         }
-        state.selector = Selector{};
         addNoticeLocked("Saving setting...", false);
       }
+      // Synchronous update so the selector keeps consistent data and Esc/next
+      // input cannot race a late `update_settings` response reopening it.
       Json request = Json::object();
-      request.set("id", "sel_setting_update");
-      request.set("type", "update_settings");
       request.set("patch", std::move(patch));
-      sendRaw(request);
+      Json response = requestSync("update_settings", request, 2000);
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      const Json* data = response.isObject() ? response.find("data") : nullptr;
+      if (response.isObject() && response.boolOr("success", false) && data && data->isObject()) {
+        state.settingsData = *data;
+        applyUiSettingsLocked(*data);
+        if (state.selector.active && state.selector.kind == "settings") {
+          state.selector = buildSettingsSelector(*data);
+        }
+        // `enableSkillCommands` changes command discovery: refresh help/autocomplete.
+        sendSimpleRequest("sync_commands", "get_commands");
+        addNoticeLocked("Settings updated.", false);
+      } else {
+        const std::string error = response.isObject()
+                                      ? response.stringOr("error", "Failed to update settings")
+                                      : std::string("Timed out updating settings");
+        if (state.selector.active && state.selector.kind == "settings") {
+          state.selector = buildSettingsSelector(state.settingsData);
+        }
+        addNoticeLocked(error, true);
+      }
       return;
     }
     if (selector.kind == "trust") {
@@ -2893,15 +3520,19 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       return;
     }
     if (text == "/session") {
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Loading session info...", false);
+      }
       sendSimpleRequest("sel_session_stats", "get_session_stats");
-      std::lock_guard<std::recursive_mutex> lock(stateMutex);
-      addNoticeLocked("Loading session info...", false);
       return;
     }
     if (text == "/tree") {
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Loading session tree...", false);
+      }
       sendSimpleRequest("sel_tree", "get_tree");
-      std::lock_guard<std::recursive_mutex> lock(stateMutex);
-      addNoticeLocked("Loading session tree...", false);
       return;
     }
     if (text == "/settings") {
@@ -2909,9 +3540,11 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       return;
     }
     if (text == "/mcp") {
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Loading MCP status...", false);
+      }
       sendSimpleRequest("sel_mcp", "get_mcp_status");
-      std::lock_guard<std::recursive_mutex> lock(stateMutex);
-      addNoticeLocked("Loading MCP status...", false);
       return;
     }
     if (text == "/copy") {
@@ -2919,9 +3552,11 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       return;
     }
     if (text == "/fork") {
+      {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Loading user messages...", false);
+      }
       sendSimpleRequest("sel_fork", "get_fork_messages");
-      std::lock_guard<std::recursive_mutex> lock(stateMutex);
-      addNoticeLocked("Loading user messages...", false);
       return;
     }
     if (text == "/clone") {
@@ -3066,6 +3701,35 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         addNoticeLocked("Usage: /bug [message] [--json] [--output <file>]", true);
         return;
       }
+      if (!jsonOutput) {
+        // Interactive flow: consent, transcript, optional summary, local zip.
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.bugHint = hint;
+          state.bugIncludeTranscript = false;
+          state.bugIncludeSummary = false;
+        }
+        Selector selector;
+        selector.active = true;
+        selector.kind = "bug_consent";
+        selector.title = "Report a bug";
+        selector.items = {
+            {"Yes, create a bug report", "yes", "Exported locally as a zip archive"},
+            {"No, cancel", "no", ""},
+        };
+        ensureSelectorVisible(selector);
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.selector = std::move(selector);
+          state.notice.clear();
+          addNoticeLocked(
+              "This report includes your pi-cpp version, operating system, the current model and "
+              "provider configuration (without API keys), loaded extensions, settings and "
+              "provider error diagnostics. It is written to this machine and is not uploaded.",
+              false);
+        }
+        return;
+      }
       std::error_code cwdEc;
       const fs::path cwdPath = fs::current_path(cwdEc);
       const std::string cwd = cwdEc ? std::string(".") : cwdPath.string();
@@ -3097,6 +3761,134 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       return;
     }
     sendPrompt(text);
+  };
+
+  // Inserts text at the editor cursor.
+  auto insertIntoEditor = [&](const std::string& text) {
+    if (text.empty()) return;
+    const int position = std::max(0, std::min(inputCursor, static_cast<int>(input.size())));
+    input.insert(static_cast<size_t>(position), text);
+    inputCursor = position + static_cast<int>(text.size());
+  };
+
+  // Writes pasted image bytes to a temporary file and returns its path.
+  auto writeClipboardImage = [&](const std::string& bytes,
+                                 const std::string& extension) -> std::string {
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec);
+    if (ec) return std::string();
+    const std::string name = "pi-clipboard-" +
+                             std::to_string(std::chrono::steady_clock::now()
+                                               .time_since_epoch()
+                                               .count()) +
+                             "." + extension;
+    const fs::path path = dir / name;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return std::string();
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    if (!out) return std::string();
+    return path.string();
+  };
+
+  // Terminal image paste: iTerm2 sends inline images as an OSC 1337
+  // `File=` payload. The image is stored in a temporary file and its path is
+  // inserted into the editor.
+  auto handleTerminalImagePaste = [&](const std::string& data) -> bool {
+    const std::string prefix = "\x1b]1337;File=";
+    if (data.rfind(prefix, 0) != 0) return false;
+    std::string body = data.substr(prefix.size());
+    while (!body.empty() && (body.back() == '\x07' || body.back() == '\x1b')) body.pop_back();
+    const size_t colon = body.find(':');
+    if (colon == std::string::npos) return false;
+    const std::string args = body.substr(0, colon);
+    const std::string payload = body.substr(colon + 1);
+    if (payload.empty()) return false;
+    std::string bytes;
+    if (!pi::ai::imageBase64Decode(payload, &bytes) || bytes.empty()) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Failed to paste terminal image: invalid image data", true);
+      return true;
+    }
+    std::string extension;
+    const size_t namePos = args.find("name=");
+    if (namePos != std::string::npos) {
+      const size_t end = args.find(';', namePos);
+      const std::string encodedName =
+          args.substr(namePos + 5, end == std::string::npos ? std::string::npos : end - namePos - 5);
+      std::string decodedName;
+      if (pi::ai::imageBase64Decode(encodedName, &decodedName)) {
+        const size_t dot = decodedName.rfind('.');
+        if (dot != std::string::npos) extension = decodedName.substr(dot + 1);
+      }
+    }
+    if (extension.empty() || extension.size() > 5) {
+      extension = pi::runtime::extensionForImageMimeType(pi::ai::detectImageMimeType(bytes));
+      if (extension.empty()) extension = "png";
+    }
+    const std::string path = writeClipboardImage(bytes, extension);
+    if (path.empty()) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      addNoticeLocked("Failed to paste terminal image: could not write the temporary file", true);
+      return true;
+    }
+    insertIntoEditor(path);
+    return true;
+  };
+
+  // Upstream `app.clipboard.pasteImage`: paste files, an image or plain text
+  // from the system clipboard. Images go through the shared image pipeline
+  // (`images.fit`) so unsupported formats are normalized before they are
+  // written to disk.
+  auto pasteFromClipboard = [&]() {
+    const std::vector<std::string> paths =
+        pi::runtime::readClipboardFilePaths().value_or(std::vector<std::string>());
+    if (!paths.empty()) {
+      std::string text;
+      for (const auto& path : paths) {
+        if (!text.empty()) text += "\n";
+        text += path;
+      }
+      insertIntoEditor(text);
+      return;
+    }
+    const auto image = pi::runtime::readClipboardImage();
+    if (image) {
+      std::string mimeType = image->mimeType;
+      if (mimeType.empty()) mimeType = pi::ai::detectImageMimeType(image->bytes);
+      const pi::ai::ImageSize size = pi::ai::probeImageSize(image->bytes, mimeType);
+      if (!size.valid()) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Failed to paste image: unsupported image type", true);
+        return;
+      }
+      std::string bytes = image->bytes;
+      std::string extension = pi::runtime::extensionForImageMimeType(mimeType);
+      if (extension.empty()) {
+        std::string error;
+        if (!pi::ai::convertImageToPng(image->bytes, mimeType, &bytes, &error)) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          addNoticeLocked("Failed to paste image: " + error, true);
+          return;
+        }
+        extension = "png";
+      }
+      const std::string path = writeClipboardImage(bytes, extension);
+      if (path.empty()) {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex);
+        addNoticeLocked("Failed to paste image: could not write the temporary file", true);
+        return;
+      }
+      insertIntoEditor(path);
+      return;
+    }
+    const auto text = pi::runtime::readClipboardText();
+    if (text && !text->empty()) {
+      insertIntoEditor(*text);
+      return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(stateMutex);
+    addNoticeLocked("Clipboard is empty", false);
   };
 
   auto matchesKey = [&](const Event& event, const std::string& action) -> bool {
@@ -3504,8 +4296,6 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       if (matchesKey(event, "tui.select.cancel")) {
         bool reopenTree = false;
         bool saveScoped = false;
-        std::vector<std::string> scopedValues;
-        std::set<std::string> scopedChecked;
         {
           std::lock_guard<std::recursive_mutex> lock(stateMutex);
           if (state.selector.kind == "branch_summary_choice") {
@@ -3514,31 +4304,11 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           }
           if (state.selector.kind == "scoped_models") {
             saveScoped = true;
-            scopedChecked = state.scopedModelsChecked;
-            for (const auto& entry : state.selector.items) scopedValues.push_back(entry.value);
           }
           state.selector = Selector{};
         }
         if (reopenTree) sendSimpleRequest("sel_tree", "get_tree");
-        if (saveScoped) {
-          Json array = Json::array();
-          const bool allSelected =
-              !scopedValues.empty() && scopedChecked.size() == scopedValues.size();
-          if (!allSelected) {
-            for (const auto& value : scopedValues) {
-              if (scopedChecked.count(value) > 0) array.push(value);
-            }
-          }
-          Json patch = Json::object();
-          patch.set("enabledModels", std::move(array));
-          Json request = Json::object();
-          request.set("id", "sync_ui_settings_scoped");
-          request.set("type", "update_settings");
-          request.set("patch", std::move(patch));
-          sendRaw(request);
-          std::lock_guard<std::recursive_mutex> lock(stateMutex);
-          addNoticeLocked("Scoped models updated.", false);
-        }
+        if (saveScoped) persistScopedModels("Scoped models updated.");
         return true;
       }
       if (matchesKey(event, "tui.select.up")) {
@@ -3584,6 +4354,143 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         }
         activateSelector(current);
         return true;
+      }
+      if (selectorCopy.kind == "scoped_models") {
+        // Upstream `app.models.*` actions of the /scoped-models selector.
+        const auto selectedScopedKey = [&]() {
+          std::string key;
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (state.selector.selected >= 0 &&
+              state.selector.selected < static_cast<int>(state.selector.items.size())) {
+            key = state.selector.items[static_cast<size_t>(state.selector.selected)].value;
+          }
+          return key;
+        };
+        if (matchesKey(event, "app.models.enableAll")) {
+          scopedModelsEnableAll(scopedModelsVisibleKeys());
+          return true;
+        }
+        if (matchesKey(event, "app.models.clearAll")) {
+          scopedModelsClearAll(scopedModelsVisibleKeys());
+          return true;
+        }
+        if (matchesKey(event, "app.models.toggleProvider")) {
+          scopedModelsToggleProvider(scopedModelProvider(selectedScopedKey()));
+          return true;
+        }
+        if (matchesKey(event, "app.models.reorderUp") || matchesKey(event, "app.models.reorderDown")) {
+          const int delta = matchesKey(event, "app.models.reorderUp") ? -1 : 1;
+          scopedModelsReorder(selectedScopedKey(), delta);
+          return true;
+        }
+        if (matchesKey(event, "app.models.save")) {
+          persistScopedModels("Model selection saved to settings");
+          return true;
+        }
+        // Search input: printable characters filter the model list.
+        if (keyIdFromEvent(event) == "backspace") {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (!state.scopedModelsSearch.empty()) {
+            state.scopedModelsSearch.pop_back();
+            rebuildScopedModelsLocked();
+            state.selector.selected = 0;
+            ensureSelectorVisible(state.selector);
+          }
+          return true;
+        }
+        const std::string typed = keyDataFromEvent(event);
+        if (typed.size() == 1 && typed[0] >= 32 && typed[0] < 127) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.scopedModelsSearch += typed;
+          rebuildScopedModelsLocked();
+          state.selector.selected = 0;
+          ensureSelectorVisible(state.selector);
+          return true;
+        }
+        if (event == Event::CtrlC) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (!state.scopedModelsSearch.empty()) {
+            state.scopedModelsSearch.clear();
+            rebuildScopedModelsLocked();
+            state.selector.selected = 0;
+            ensureSelectorVisible(state.selector);
+            return true;
+          }
+        }
+      }
+      if (selectorCopy.kind == "tree" && !selectorCopy.readOnly) {
+        std::string requestedMode;
+        bool isFilterKey = false;
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          const std::string& current = state.treeFilterMode;
+          if (matchesKey(event, "app.tree.filter.default")) {
+            requestedMode = "default";
+            isFilterKey = true;
+          } else if (matchesKey(event, "app.tree.filter.noTools")) {
+            requestedMode = current == "no-tools" ? "default" : "no-tools";
+            isFilterKey = true;
+          } else if (matchesKey(event, "app.tree.filter.userOnly")) {
+            requestedMode = current == "user-only" ? "default" : "user-only";
+            isFilterKey = true;
+          } else if (matchesKey(event, "app.tree.filter.labeledOnly")) {
+            requestedMode = current == "labeled-only" ? "default" : "labeled-only";
+            isFilterKey = true;
+          } else if (matchesKey(event, "app.tree.filter.all")) {
+            requestedMode = current == "all" ? "default" : "all";
+            isFilterKey = true;
+          } else if (matchesKey(event, "app.tree.filter.cycleForward") ||
+                     matchesKey(event, "app.tree.filter.cycleBackward")) {
+            static const std::vector<std::string> modes = {
+                "default", "no-tools", "user-only", "labeled-only", "all"};
+            size_t index = 0;
+            for (size_t i = 0; i < modes.size(); ++i) {
+              if (modes[i] == current) {
+                index = i;
+                break;
+              }
+            }
+            if (matchesKey(event, "app.tree.filter.cycleForward")) {
+              requestedMode = modes[(index + 1) % modes.size()];
+            } else {
+              requestedMode = modes[(index + modes.size() - 1) % modes.size()];
+            }
+            isFilterKey = true;
+          }
+        }
+        if (isFilterKey) {
+          std::string selectedId;
+          {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            const Selector& current = state.selector;
+            if (current.selected >= 0 &&
+                current.selected < static_cast<int>(current.items.size())) {
+              selectedId = current.items[static_cast<size_t>(current.selected)].value;
+            }
+            state.treeFilterMode = requestedMode;
+            Selector rebuilt = buildTreeSelectorLocked();
+            if (!selectedId.empty()) {
+              for (size_t i = 0; i < rebuilt.items.size(); ++i) {
+                if (rebuilt.items[i].value == selectedId) {
+                  rebuilt.selected = static_cast<int>(i);
+                  break;
+                }
+              }
+            }
+            if (rebuilt.items.empty()) {
+              state.selector = Selector{};
+              addNoticeLocked("No entries found", false);
+            } else {
+              if (rebuilt.selected >= static_cast<int>(rebuilt.items.size())) {
+                rebuilt.selected = 0;
+              }
+              ensureSelectorVisible(rebuilt);
+              state.selector = std::move(rebuilt);
+              state.notice.clear();
+            }
+          }
+          return true;
+        }
       }
       if (selectorCopy.kind == "tree" && !selectorCopy.readOnly &&
           event == Event::Character('r')) {
@@ -3883,14 +4790,43 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         streaming = state.streaming || state.compacting;
       }
       if (streaming) {
+        state.lastEscapeTime = {};
         Json abort = Json::object();
         abort.set("id", "ui_abort");
         abort.set("type", "abort");
         sendRaw(abort);
       } else if (!input.empty()) {
+        state.lastEscapeTime = {};
         setInput("");
       } else {
-        screen.Exit();
+        std::string action;
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          action = state.doubleEscapeAction;
+        }
+        if (action == "tree" || action == "fork") {
+          const auto now = std::chrono::steady_clock::now();
+          const bool doubleEscape =
+              state.lastEscapeTime.time_since_epoch().count() != 0 &&
+              now - state.lastEscapeTime < std::chrono::milliseconds(500);
+          if (doubleEscape) {
+            state.lastEscapeTime = {};
+            {
+              std::lock_guard<std::recursive_mutex> lock(stateMutex);
+              if (action == "tree") addNoticeLocked("Loading session tree...", false);
+              else state.notice.clear();
+            }
+            if (action == "tree") {
+              sendSimpleRequest("sel_tree", "get_tree");
+            } else {
+              sendSimpleRequest("sel_fork", "get_fork_messages");
+            }
+          } else {
+            state.lastEscapeTime = now;
+          }
+        } else {
+          state.lastEscapeTime = {};
+        }
       }
       return true;
     }
@@ -3921,8 +4857,19 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       if (!busy && input.empty()) screen.Exit();
       return true;
     }
-    if (matchesKey(event, "app.editor.external") ||
-        matchesKey(event, "app.clipboard.pasteImage") || matchesKey(event, "app.suspend")) {
+    if (matchesKey(event, "app.clipboard.pasteImage")) {
+      pasteFromClipboard();
+      return true;
+    }
+    {
+      // Terminal inline image paste (iTerm2 OSC 1337).
+      const std::string eventData = event.input();
+      if (!eventData.empty() && eventData.rfind("\x1b]1337;", 0) == 0) {
+        handleTerminalImagePaste(eventData);
+        return true;
+      }
+    }
+    if (matchesKey(event, "app.editor.external") || matchesKey(event, "app.suspend")) {
       return true;
     }
     if (event == Event::ArrowUp) {
@@ -4213,6 +5160,11 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       } else if (item.role == "tool") {
         std::string header = "Tool: " + (item.toolName.empty() ? std::string("tool")
                                                                : item.toolName);
+        // Nested calls (made by another tool, e.g. a codemode script) are shown
+        // indented under their parent with the parent id, matching the
+        // `parentToolCallId` carried on the events.
+        const bool nested = !item.parentToolCallId.empty();
+        if (nested) header = "  ↳ " + header + "  (from " + item.parentToolCallId + ")";
         const std::string phase = item.toolHasResult ? "result" : "call";
         const std::string cacheKey = "tool|" + item.toolName + "|" + phase + "|" +
                                      std::to_string(std::hash<std::string>{}(item.text));
@@ -4237,6 +5189,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         Json context = Json::object();
         context.set("toolCallId", item.toolCallId);
         context.set("expanded", state.toolsExpanded);
+        if (nested) context.set("parentToolCallId", item.parentToolCallId);
         Json params = Json::object();
         params.set("toolName", item.toolName);
         params.set("phase", phase);
@@ -4416,7 +5369,25 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       if (end < total) {
         inputArea.push_back(text("   ↓ " + std::to_string(total - end) + " more") | dim);
       }
-      if (state.labelEditActive) {
+      if (selector.kind == "scoped_models") {
+        // Search field, action hints and the enabled counter.
+        const std::string search = state.scopedModelsSearch;
+        inputArea.push_back(
+            text(" Search: " + (search.empty() ? std::string("(type to filter)") : search) +
+                 " · showing " + std::to_string(selector.items.size()) + "/" +
+                 std::to_string(state.scopedModelsAllKeys.size())) |
+            dim);
+        size_t enabledCount = 0;
+        if (state.scopedModelsAll) {
+          enabledCount = state.scopedModelsAllKeys.size();
+        } else {
+          enabledCount = state.scopedModelsEnabled.size();
+        }
+        inputArea.push_back(text("Enter toggle, Ctrl+A all, Ctrl+X clear, Ctrl+P provider, "
+                                 "Alt+Up/Down reorder, Ctrl+S save, Esc close") | dim);
+        inputArea.push_back(text(" " + std::to_string(enabledCount) + "/" +
+                                 std::to_string(state.scopedModelsAllKeys.size()) + " enabled") | dim);
+      } else if (state.labelEditActive) {
         inputArea.push_back(text("Edit label (Enter save, Esc cancel):") | bold |
                             color(Color::Cyan));
         inputArea.push_back(hbox({text(" > ") | bold, inputComponent->Render() | flex}));

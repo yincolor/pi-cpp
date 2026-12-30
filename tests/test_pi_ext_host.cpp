@@ -291,6 +291,47 @@ import * as aiBedrockProvider from "@earendil-works/pi-ai/bedrock-provider";
 import * as aiBunOAuth from "@earendil-works/pi-ai/bun-oauth";
 import * as aiLlamaClassify from "@earendil-works/pi-ai/api/llama-cpp-classify.lazy";
 import * as aiTypesafeSystemOne from "@earendil-works/pi-ai/api/typesafe-system-one.lazy";
+import * as aiApiAnthropicMessagesLazy from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+import * as aiApiAzureOpenAIConfig from "@earendil-works/pi-ai/api/azure-openai-config";
+import * as aiApiAzureResponsesLazy from "@earendil-works/pi-ai/api/azure-openai-responses.lazy";
+import * as aiApiBedrock from "@earendil-works/pi-ai/api/bedrock-converse-stream";
+import * as aiApiBedrockLazy from "@earendil-works/pi-ai/api/bedrock-converse-stream.lazy";
+import * as aiApiClassifierShared from "@earendil-works/pi-ai/api/classifier-shared";
+import * as aiApiCloudflare from "@earendil-works/pi-ai/api/cloudflare";
+import * as aiApiCloudflareBinding from "@earendil-works/pi-ai/api/cloudflare-ai-binding";
+import * as aiApiCloudflareSystemOne from "@earendil-works/pi-ai/api/cloudflare-workers-ai-system-one";
+import * as aiApiCloudflareSystemOneLazy from "@earendil-works/pi-ai/api/cloudflare-workers-ai-system-one.lazy";
+import * as aiApiCopilotHeaders from "@earendil-works/pi-ai/api/github-copilot-headers";
+import * as aiApiGoogleGenerativeLazy from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
+import * as aiApiGoogleInteractions from "@earendil-works/pi-ai/api/google-interactions";
+import * as aiApiGoogleInteractionsErrors from "@earendil-works/pi-ai/api/google-interactions-errors";
+import * as aiApiGoogleInteractionsLazy from "@earendil-works/pi-ai/api/google-interactions.lazy";
+import * as aiApiGoogleModelId from "@earendil-works/pi-ai/api/google-model-id";
+import * as aiApiGoogleShared from "@earendil-works/pi-ai/api/google-shared";
+import * as aiApiGoogleVertexLazy from "@earendil-works/pi-ai/api/google-vertex.lazy";
+import * as aiApiJsonRequest from "@earendil-works/pi-ai/api/json-request";
+import * as aiApiLlamaClassifyReal from "@earendil-works/pi-ai/api/llama-cpp-classify";
+import * as aiApiMistralLazy from "@earendil-works/pi-ai/api/mistral-conversations.lazy";
+import * as aiApiOpenAICodexLazy from "@earendil-works/pi-ai/api/openai-codex-responses.lazy";
+import * as aiApiOpenAICompletionsLazy from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import * as aiApiOpenAICompletionsReasoning from "@earendil-works/pi-ai/api/openai-completions-reasoning";
+import * as aiApiOpenAIDecisions from "@earendil-works/pi-ai/api/openai-decisions";
+import * as aiApiOpenAIDecisionsLazy from "@earendil-works/pi-ai/api/openai-decisions.lazy";
+import * as aiApiOpenAIResponsesLazy from "@earendil-works/pi-ai/api/openai-responses.lazy";
+import * as aiApiOpenRouterChatImages from "@earendil-works/pi-ai/api/openrouter-chat-images";
+import * as aiApiOpenRouterChatImagesLazy from "@earendil-works/pi-ai/api/openrouter-chat-images.lazy";
+import * as aiApiOpenRouterImages from "@earendil-works/pi-ai/api/openrouter-images";
+import * as aiApiOpenRouterImagesLazy from "@earendil-works/pi-ai/api/openrouter-images.lazy";
+import * as aiApiOpenRouterImagesShared from "@earendil-works/pi-ai/api/openrouter-images-shared";
+import * as aiApiPiDecision from "@earendil-works/pi-ai/api/pi-decision";
+import * as aiApiPiDecisionLazy from "@earendil-works/pi-ai/api/pi-decision.lazy";
+import * as aiApiPiImage from "@earendil-works/pi-ai/api/pi-image";
+import * as aiApiPiImageLazy from "@earendil-works/pi-ai/api/pi-image.lazy";
+import * as aiApiPiMessagesLazy from "@earendil-works/pi-ai/api/pi-messages.lazy";
+import * as aiApiStrictToolRejections from "@earendil-works/pi-ai/api/strict-tool-rejections";
+import * as aiApiSystemOneShared from "@earendil-works/pi-ai/api/system-one-shared";
+import * as aiApiTransformMessages from "@earendil-works/pi-ai/api/transform-messages";
+import * as aiApiTypesafeSystemOneReal from "@earendil-works/pi-ai/api/typesafe-system-one";
 import * as piImages from "@earendil-works/pi-images";
 import * as durableImages from "@earendil-works/pi-durable/images";
 import * as durableImagesNode from "@earendil-works/pi-durable/images/node";
@@ -1451,6 +1492,91 @@ export default function m3Extension(pi) {
           p1ForkRes && p1ForkRes.cancelled === false,
           Array.isArray(p1Diagnostics) && Array.isArray(p1SecondDiagnostics),
         ];
+        const fauxProviderHandle = aiProvidersFaux.createFauxProvider();
+        const fauxModel = fauxProviderHandle.getModel();
+        fauxProviderHandle.setResponses([
+          aiProvidersFaux.fauxAssistantMessage([
+            aiProvidersFaux.fauxThinking("think"),
+            aiProvidersFaux.fauxText("hello"),
+            aiProvidersFaux.fauxToolCall("tool", { a: 1 }, { id: "call1" }),
+          ]),
+        ]);
+        const fauxStream = fauxProviderHandle.stream(
+          fauxModel,
+          { messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] },
+          {},
+        );
+        const fauxEventTypes = [];
+        let fauxTextAcc = "";
+        let fauxToolArgs = null;
+        for await (const event of fauxStream) {
+          fauxEventTypes.push(event.type);
+          if (event.type === "text_delta") fauxTextAcc += event.delta;
+          if (event.type === "toolcall_end") fauxToolArgs = event.toolCall && event.toolCall.arguments;
+        }
+        const fauxResult = await fauxStream.result();
+        const fauxCore = aiProvidersFaux.createFauxCore();
+        fauxCore.setResponses([aiProvidersFaux.fauxAssistantMessage("core")]);
+        const fauxCoreCount = fauxCore.getPendingResponseCount();
+        const fauxProviderDirect = aiProvidersFaux.fauxProvider();
+        const fauxCompatShapes = aiCompat.anthropicMessagesApi();
+        const fauxChecksOk =
+          !!fauxModel && fauxProviderHandle.id === "faux" && typeof fauxProviderHandle.streamSimple === "function" &&
+          fauxEventTypes.includes("thinking_start") && fauxEventTypes.includes("thinking_delta") && fauxEventTypes.includes("thinking_end") &&
+          fauxEventTypes.includes("text_start") && fauxEventTypes.includes("text_delta") && fauxEventTypes.includes("text_end") &&
+          fauxEventTypes.includes("toolcall_start") && fauxEventTypes.includes("toolcall_delta") && fauxEventTypes.includes("toolcall_end") &&
+          fauxEventTypes.includes("done") && fauxTextAcc === "hello" && !!fauxToolArgs && fauxToolArgs.a === 1 &&
+          !!fauxResult && fauxResult.stopReason === "stop" && fauxResult.content.length === 3 &&
+          fauxResult.content[0].thinking === "think" && fauxResult.content[1].text === "hello" &&
+          fauxResult.content[2].name === "tool" && fauxResult.content[2].id === "call1" &&
+          fauxCoreCount === 1 && typeof fauxCore.stream === "function" && typeof fauxCore.fetchDeferred === "function" &&
+          typeof fauxCore.cancelDeferred === "function" && !!fauxProviderDirect.provider && fauxProviderDirect.provider.id === "faux" &&
+          typeof aiProvidersFaux.createFauxCore === "function" && typeof fauxCompatShapes.stream === "function" &&
+          typeof fauxCompatShapes.streamSimple === "function";
+        const apiChecksOk =
+          typeof aiApiBedrock.stream === "function" && typeof aiApiBedrock.streamSimple === "function" &&
+          typeof aiApiGoogleInteractions.stream === "function" && typeof aiApiCloudflareSystemOne.classify === "function" &&
+          typeof aiApiOpenAIDecisions.classify === "function" && typeof aiApiPiDecision.classify === "function" &&
+          typeof aiApiTypesafeSystemOneReal.classify === "function" &&
+          typeof aiApiOpenRouterChatImages.generateImages === "function" && typeof aiApiOpenRouterImages.generateImages === "function" &&
+          typeof aiApiPiImage.generateImages === "function" &&
+          aiApiLlamaClassifyReal.llamaServerRoot("http://localhost:8080/v1/") === "http://localhost:8080" &&
+          aiApiLlamaClassifyReal.labelProbabilities([0, 0], 1).length === 2 &&
+          typeof aiApiLlamaClassifyReal.renderQuestion === "function" && typeof aiApiLlamaClassifyReal.peakConfidence === "function" &&
+          typeof aiApiLlamaClassifyReal.answerFromProbabilities === "function" && typeof aiApiLlamaClassifyReal.classify === "function" &&
+          aiApiAzureOpenAIConfig.resolveDeploymentName({ id: "m" }, { azureDeploymentName: "dep" }) === "dep" &&
+          aiApiClassifierShared.isRecord({}) === true && aiApiClassifierShared.requiredNumber("L", 1, "x") === 1 &&
+          aiApiCloudflare.CLOUDFLARE_WORKERS_AI_BASE_URL.includes("accounts") &&
+          typeof aiApiCloudflareBinding.createAiBindingFetch({ fetch: async () => ({ ok: true }) }) === "function" &&
+          aiApiCopilotHeaders.inferCopilotInitiator([]) === "user" && aiApiGoogleModelId.getGeminiMajorVersion("gemini-3.1-pro") === 3 &&
+          aiApiGoogleInteractionsErrors.classifyGoogleInteractionsError({ status: 401, headers: { get: () => null }, body: "{}", modelId: "m" }).final === false &&
+          typeof aiApiGoogleShared.convertMessages === "function" && typeof aiApiGoogleShared.convertTools === "function" &&
+          aiApiGoogleShared.mapToolChoice("any") === "ANY" && aiApiGoogleShared.mapStopReason("STOP") === "stop" &&
+          aiApiGoogleShared.requiresToolCallId({ id: "gemini-3-pro" }) === true &&
+          aiApiJsonRequest.isRecord([]) === false && typeof aiApiJsonRequest.postJsonRequest === "function" && typeof aiApiJsonRequest.parsePiUsage === "function" &&
+          aiApiOpenAICompletionsReasoning.decodeThinkingSignature("reasoning_content").field === "reasoning_content" &&
+          aiApiOpenRouterImagesShared.parseDataUrl("data:image/png;base64,AAAA").mimeType === "image/png" &&
+          aiApiStrictToolRejections.strictToolRejectionReason("The compiled grammar is too large") === "strict_tool_limits_exceeded" &&
+          typeof aiApiSystemOneShared.classifySystemOne === "function" &&
+          typeof aiApiTransformMessages.transformMessages === "function" && typeof aiApiTransformMessages.splitErrorToolResultImages === "function";
+        const lazyChecksOk =
+          typeof aiApiAnthropicMessagesLazy.anthropicMessagesApi().stream === "function" &&
+          typeof aiApiAzureResponsesLazy.azureOpenAIResponsesApi().streamSimple === "function" &&
+          typeof aiApiBedrockLazy.bedrockConverseStreamApi().stream === "function" && typeof aiApiBedrockLazy.setBedrockProviderModule === "function" &&
+          typeof aiApiCloudflareSystemOneLazy.cloudflareWorkersAISystemOneApi().classify === "function" &&
+          typeof aiApiGoogleGenerativeLazy.googleGenerativeAIApi().stream === "function" &&
+          typeof aiApiGoogleInteractionsLazy.googleInteractionsApi().stream === "function" &&
+          typeof aiApiGoogleVertexLazy.googleVertexApi().stream === "function" &&
+          typeof aiApiMistralLazy.mistralConversationsApi().stream === "function" &&
+          typeof aiApiOpenAICodexLazy.openAICodexResponsesApi().stream === "function" &&
+          typeof aiApiOpenAICompletionsLazy.openAICompletionsApi().stream === "function" &&
+          typeof aiApiOpenAIDecisionsLazy.openAIDecisionsApi().classify === "function" &&
+          typeof aiApiOpenAIResponsesLazy.openAIResponsesApi().stream === "function" &&
+          typeof aiApiOpenRouterChatImagesLazy.openrouterChatImagesApi().generateImages === "function" &&
+          typeof aiApiOpenRouterImagesLazy.openrouterImagesApi().generateImages === "function" &&
+          typeof aiApiPiDecisionLazy.piDecisionApi().classify === "function" &&
+          typeof aiApiPiImageLazy.piImageApi().generateImages === "function" &&
+          typeof aiApiPiMessagesLazy.piMessagesApi().stream === "function";
         out.p0_extra = [
           p0DurableDoc && p0DurableDoc.count === 3,
           p0DurableReader && p0DurableRead && p0DurableRead.count === 3,
@@ -1561,6 +1687,9 @@ export default function m3Extension(pi) {
           p0ClassifyOk,
           p0AgentCoreOk,
           p0ModelsOk,
+          fauxChecksOk,
+          apiChecksOk,
+          lazyChecksOk,
         ];
         out.p0 = [
           p0DirLoaded.skills.length, p0DirLoaded.skills[0] && p0DirLoaded.skills[0].name,
@@ -2208,7 +2337,7 @@ export default function m3Extension(pi) {
                   ah[2].asString() == "call:ctx_tool,result:ctx_tool" && ah[3].asBool(),
               "pi-agent-core AgentHarness/InMemorySessionRepo hooks");
         const auto& p0x = parsed.at("p0_extra").asArray();
-        bool p0ExtraAllTrue = p0x.size() == 109;
+        bool p0ExtraAllTrue = p0x.size() == 112;
         for (size_t i = 0; i < p0x.size(); ++i) {
           const auto& item = p0x[i];
           if (!item.isBool() || !item.asBool()) {

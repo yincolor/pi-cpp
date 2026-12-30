@@ -89,6 +89,8 @@ class SessionStore {
                              std::string* error = nullptr);
 
   bool saveToFile(const std::filesystem::path& path, std::string* error = nullptr) const;
+  // Serializes the header and all entries as JSONL (same shape as saveToFile).
+  std::string toJsonl() const;
   bool writeHeaderToFile(const std::filesystem::path& path, std::string* error = nullptr) const;
   bool appendToFile(const std::filesystem::path& path, const SessionEntry& entry,
                     std::string* error = nullptr) const;

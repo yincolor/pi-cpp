@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -600,8 +601,55 @@ CliOptions parseCli(int argc, char** argv) {
       options.toolPatterns.clear();
     } else if (arg == "--no-builtin-tools" || arg == "-nbt") {
       options.noBuiltinTools = true;
+    } else if (arg.rfind("--no-themes=", 0) == 0) {
+      options.cliDiagnostics.push_back("--no-themes does not take a value");
     } else if (arg == "--no-themes") {
-      // Accepted for CLI compatibility; themes are intentionally unsupported.
+      options.noThemes = true;
+    } else if (arg == "--theme" || arg.rfind("--theme=", 0) == 0) {
+      std::string value;
+      bool missing = false;
+      if (arg.rfind("--theme=", 0) == 0) {
+        value = arg.substr(8);
+        if (value.empty()) missing = true;
+      } else if (i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-') {
+        value = argv[++i];
+      } else {
+        missing = true;
+      }
+      if (missing) options.cliDiagnostics.push_back("--theme requires a path");
+      else options.themePaths.push_back(value);
+    } else if (arg == "--use-theme" || arg.rfind("--use-theme=", 0) == 0) {
+      std::string value;
+      bool missing = false;
+      if (arg.rfind("--use-theme=", 0) == 0) {
+        value = arg.substr(12);
+        if (value.empty()) missing = true;
+      } else if (i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-') {
+        value = argv[++i];
+      } else {
+        missing = true;
+      }
+      if (missing) options.cliDiagnostics.push_back("--use-theme requires a theme name");
+      else options.useTheme = value;
+    } else if (arg == "--tui-mode" || arg.rfind("--tui-mode=", 0) == 0) {
+      std::string value;
+      bool missing = false;
+      if (arg.rfind("--tui-mode=", 0) == 0) {
+        value = arg.substr(11);
+        if (value.empty()) missing = true;
+      } else if (i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-') {
+        value = argv[++i];
+      } else {
+        missing = true;
+      }
+      if (missing) {
+        options.cliDiagnostics.push_back("--tui-mode requires regular or fullscreen");
+      } else if (value != "regular" && value != "fullscreen") {
+        options.cliDiagnostics.push_back("Invalid TUI mode \"" + value +
+                                         "\". Valid values: regular, fullscreen");
+      } else {
+        options.tuiMode = value;
+      }
     } else if ((arg == "--tools" || arg == "-t") && i + 1 < argc) {
       options.noTools = false;
       options.toolPatterns.clear();
@@ -1655,7 +1703,21 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     *out = static_cast<int64_t>(raw);
     return true;
   };
+  bool steeringModeExplicitlySet = false;
+  std::set<std::string> unsupportedSettingNoted;
   auto applySettings = [&](const Json& settings, bool isProject) {
+    const std::string scopeName = isProject ? "project settings.json" : "settings.json";
+    auto renderedValue = [](const Json* value) {
+      std::string rendered = value ? value->dump() : std::string("undefined");
+      if (rendered.size() > 60) rendered = rendered.substr(0, 60) + "...";
+      return rendered;
+    };
+    auto noteUnsupported = [&](const std::string& key) {
+      if (!unsupportedSettingNoted.insert(key).second) return;
+      config.settingsDiagnostics.push_back(
+          key + " is not supported by pi-cpp's line-based TUI; configured value is recorded " +
+          "but has no effect");
+    };
     if (!settings.isObject()) return;
     if (const std::string value = settings.stringOr("defaultProvider"); !value.empty()) {
       defaultProvider = value;
@@ -1722,12 +1784,238 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
             "; using false");
       }
     }
-    std::string steering = settings.stringOr("steeringMode");
-    if (steering == "all") config.steeringMode = pi::agent::QueueMode::All;
-    else if (steering == "one-at-a-time") config.steeringMode = pi::agent::QueueMode::OneAtATime;
-    std::string followUp = settings.stringOr("followUpMode");
-    if (followUp == "all") config.followUpMode = pi::agent::QueueMode::All;
-    else if (followUp == "one-at-a-time") config.followUpMode = pi::agent::QueueMode::OneAtATime;
+    if (const Json* themeSetting = settings.find("theme")) {
+      if (themeSetting->isString()) {
+        config.theme = trimValue(themeSetting->asString());
+      } else {
+        std::string rendered = themeSetting->dump();
+        if (rendered.size() > 60) rendered = rendered.substr(0, 60) + "...";
+        config.settingsDiagnostics.push_back(
+            std::string("theme: expected a string, got ") + rendered + " in " +
+            (isProject ? "project settings.json" : "settings.json") + "; ignoring");
+      }
+    }
+    if (const Json* tuiModeSetting = settings.find("tuiMode")) {
+      if (tuiModeSetting->isString() &&
+          (tuiModeSetting->asString() == "regular" || tuiModeSetting->asString() == "fullscreen")) {
+        config.tuiMode = tuiModeSetting->asString();
+      } else {
+        std::string rendered = tuiModeSetting->dump();
+        if (rendered.size() > 60) rendered = rendered.substr(0, 60) + "...";
+        config.tuiMode = "regular";
+        config.settingsDiagnostics.push_back(
+            std::string("tuiMode: expected \"regular\" or \"fullscreen\", got ") + rendered +
+            " in " + (isProject ? "project settings.json" : "settings.json") +
+            "; using regular");
+      }
+    }
+    if (const Json* doubleEscape = settings.find("doubleEscapeAction")) {
+      if (doubleEscape->isString() &&
+          (doubleEscape->asString() == "fork" || doubleEscape->asString() == "tree" ||
+           doubleEscape->asString() == "none")) {
+        config.doubleEscapeAction = doubleEscape->asString();
+      } else {
+        config.doubleEscapeAction = "tree";
+        config.settingsDiagnostics.push_back(
+            std::string("doubleEscapeAction: expected \"fork\", \"tree\", or \"none\", got ") +
+            renderedValue(doubleEscape) + " in " + scopeName + "; using tree");
+      }
+    }
+    if (const Json* shareDestination = settings.find("sessionShareDestination")) {
+      if (shareDestination->isString() &&
+          (shareDestination->asString() == "auto" || shareDestination->asString() == "gist" ||
+           shareDestination->asString() == "radius")) {
+        config.sessionShareDestination = shareDestination->asString();
+      } else {
+        config.sessionShareDestination = "auto";
+        config.settingsDiagnostics.push_back(
+            std::string("sessionShareDestination: expected \"auto\", \"gist\", or \"radius\", got ") +
+            renderedValue(shareDestination) + " in " + scopeName + "; using auto");
+      }
+    }
+    if (const Json* treeFilter = settings.find("treeFilterMode")) {
+      if (treeFilter->isString() &&
+          (treeFilter->asString() == "default" || treeFilter->asString() == "no-tools" ||
+           treeFilter->asString() == "user-only" || treeFilter->asString() == "labeled-only" ||
+           treeFilter->asString() == "all")) {
+        config.treeFilterMode = treeFilter->asString();
+      } else {
+        config.treeFilterMode = "default";
+        config.settingsDiagnostics.push_back(
+            std::string("treeFilterMode: expected \"default\", \"no-tools\", \"user-only\", "
+                        "\"labeled-only\", or \"all\", got ") +
+            renderedValue(treeFilter) + " in " + scopeName + "; using default");
+      }
+    }
+    if (const Json* warnings = settings.find("warnings")) {
+      if (!warnings->isObject()) {
+        config.warnings = {
+            {"anthropicExtraUsage", true}, {"trust", true}, {"settings", true},
+            {"packages", true}, {"extensions", true}, {"themes", true}, {"tui", true},
+        };
+        config.settingsDiagnostics.push_back(
+            std::string("warnings: expected an object, got ") + renderedValue(warnings) +
+            " in " + scopeName + "; using defaults");
+      } else {
+        for (const auto& kv : warnings->asObject()) {
+          if (kv.second.isBool()) {
+            config.warnings[kv.first] = kv.second.asBool();
+          } else {
+            config.warnings[kv.first] = true;
+            config.settingsDiagnostics.push_back(
+                "warnings." + kv.first + ": expected a boolean, got " +
+                renderedValue(&kv.second) + " in " + scopeName + "; using true");
+          }
+        }
+      }
+    }
+    if (settings.find("steeringMode")) {
+      steeringModeExplicitlySet = true;
+      const Json* steeringValue = settings.find("steeringMode");
+      if (steeringValue->isString() &&
+          (steeringValue->asString() == "all" || steeringValue->asString() == "one-at-a-time")) {
+        config.steeringMode = steeringValue->asString() == "all" ? pi::agent::QueueMode::All
+                                                                 : pi::agent::QueueMode::OneAtATime;
+      } else {
+        config.steeringMode = pi::agent::QueueMode::OneAtATime;
+        config.settingsDiagnostics.push_back(
+            std::string("steeringMode: expected \"all\" or \"one-at-a-time\", got ") +
+            renderedValue(steeringValue) + " in " + scopeName + "; using one-at-a-time");
+      }
+    }
+    if (const Json* queueMode = settings.find("queueMode")) {
+      const bool validQueue = queueMode->isString() &&
+                              (queueMode->asString() == "all" ||
+                               queueMode->asString() == "one-at-a-time");
+      if (!validQueue) {
+        config.settingsDiagnostics.push_back(
+            std::string("queueMode is deprecated; expected \"all\" or \"one-at-a-time\", got ") +
+            renderedValue(queueMode) + " in " + scopeName + "; ignoring");
+      } else if (!steeringModeExplicitlySet) {
+        config.steeringMode = queueMode->asString() == "all" ? pi::agent::QueueMode::All
+                                                              : pi::agent::QueueMode::OneAtATime;
+        steeringModeExplicitlySet = true;
+        config.settingsDiagnostics.push_back(
+            "queueMode is deprecated; migrated to steeringMode=\"" +
+            queueMode->asString() + "\"");
+      } else {
+        config.settingsDiagnostics.push_back(
+            "queueMode is deprecated; ignoring because steeringMode is also set");
+      }
+    }
+    if (const Json* followUpValue = settings.find("followUpMode")) {
+      if (followUpValue->isString() &&
+          (followUpValue->asString() == "all" || followUpValue->asString() == "one-at-a-time")) {
+        config.followUpMode = followUpValue->asString() == "all" ? pi::agent::QueueMode::All
+                                                                  : pi::agent::QueueMode::OneAtATime;
+      } else {
+        config.followUpMode = pi::agent::QueueMode::OneAtATime;
+        config.settingsDiagnostics.push_back(
+            std::string("followUpMode: expected \"all\" or \"one-at-a-time\", got ") +
+            renderedValue(followUpValue) + " in " + scopeName + "; using one-at-a-time");
+      }
+    }
+    if (const Json* exitOutput = settings.find("fullscreenExitOutput")) {
+      noteUnsupported("fullscreenExitOutput");
+      if (exitOutput->isString() &&
+          (exitOutput->asString() == "transcript" || exitOutput->asString() == "resume-hint")) {
+        config.fullscreenExitOutput = exitOutput->asString();
+      } else {
+        config.fullscreenExitOutput = "transcript";
+        config.settingsDiagnostics.push_back(
+            std::string("fullscreenExitOutput: expected \"transcript\" or \"resume-hint\", got ") +
+            renderedValue(exitOutput) + " in " + scopeName + "; using transcript");
+      }
+    }
+    if (const Json* scrollbar = settings.find("fullscreenScrollbar")) {
+      noteUnsupported("fullscreenScrollbar");
+      if (scrollbar->isString() &&
+          (scrollbar->asString() == "auto" || scrollbar->asString() == "always" ||
+           scrollbar->asString() == "hidden")) {
+        config.fullscreenScrollbar = scrollbar->asString();
+      } else {
+        config.fullscreenScrollbar = "auto";
+        config.settingsDiagnostics.push_back(
+            std::string("fullscreenScrollbar: expected \"auto\", \"always\", or \"hidden\", got ") +
+            renderedValue(scrollbar) + " in " + scopeName + "; using auto");
+      }
+    }
+    if (const Json* copyOnSelect = settings.find("fullscreenCopyOnSelect")) {
+      noteUnsupported("fullscreenCopyOnSelect");
+      if (copyOnSelect->isBool()) {
+        config.fullscreenCopyOnSelect = copyOnSelect->asBool();
+      } else {
+        config.fullscreenCopyOnSelect = true;
+        config.settingsDiagnostics.push_back(
+            std::string("fullscreenCopyOnSelect: expected a boolean, got ") +
+            renderedValue(copyOnSelect) + " in " + scopeName + "; using true");
+      }
+    }
+    if (const Json* wheelLines = settings.find("fullscreenWheelScrollLines")) {
+      noteUnsupported("fullscreenWheelScrollLines");
+      if (wheelLines->isString() && wheelLines->asString() == "auto") {
+        config.fullscreenWheelScrollLines = "auto";
+      } else if (wheelLines->isNumber()) {
+        const double raw = wheelLines->asDouble();
+        const int64_t clamped = std::max<int64_t>(
+            1, std::min<int64_t>(100, static_cast<int64_t>(std::floor(raw))));
+        config.fullscreenWheelScrollLines = std::to_string(clamped);
+      } else {
+        config.fullscreenWheelScrollLines = "auto";
+        config.settingsDiagnostics.push_back(
+            std::string("fullscreenWheelScrollLines: expected a number or \"auto\", got ") +
+            renderedValue(wheelLines) + " in " + scopeName + "; using auto");
+      }
+    }
+    if (const Json* editorPadding = settings.find("editorPaddingX")) {
+      noteUnsupported("editorPaddingX");
+      if (editorPadding->isNumber()) {
+        const double raw = editorPadding->asDouble();
+        config.editorPaddingX = std::max<int64_t>(
+            0, std::min<int64_t>(3, static_cast<int64_t>(std::floor(raw))));
+      } else {
+        config.editorPaddingX = 0;
+        config.settingsDiagnostics.push_back(
+            std::string("editorPaddingX: expected a number, got ") +
+            renderedValue(editorPadding) + " in " + scopeName + "; using 0");
+      }
+    }
+    if (const Json* outputPad = settings.find("outputPad")) {
+      noteUnsupported("outputPad");
+      if (outputPad->isNumber() &&
+          (outputPad->asDouble() == 0 || outputPad->asDouble() == 1)) {
+        config.outputPad = static_cast<int64_t>(outputPad->asDouble());
+      } else {
+        config.outputPad = 1;
+        config.settingsDiagnostics.push_back(
+            std::string("outputPad: expected 0 or 1, got ") + renderedValue(outputPad) +
+            " in " + scopeName + "; using 1");
+      }
+    }
+    if (const Json* autocomplete = settings.find("autocompleteMaxVisible")) {
+      noteUnsupported("autocompleteMaxVisible");
+      if (autocomplete->isNumber()) {
+        const double raw = autocomplete->asDouble();
+        config.autocompleteMaxVisible = std::max<int64_t>(
+            3, std::min<int64_t>(20, static_cast<int64_t>(std::floor(raw))));
+      } else {
+        config.autocompleteMaxVisible = 5;
+        config.settingsDiagnostics.push_back(
+            std::string("autocompleteMaxVisible: expected a number, got ") +
+            renderedValue(autocomplete) + " in " + scopeName + "; using 5");
+      }
+    }
+    if (const Json* cursor = settings.find("showHardwareCursor")) {
+      noteUnsupported("showHardwareCursor");
+      if (cursor->isBool()) {
+        config.showHardwareCursor = cursor->asBool();
+      } else {
+        config.showHardwareCursor = false;
+        config.settingsDiagnostics.push_back(
+            std::string("showHardwareCursor: expected a boolean, got ") +
+            renderedValue(cursor) + " in " + scopeName + "; using false");
+      }
+    }
     if (const Json* level = settings.find("defaultThinkingLevel"); level && level->isString()) {
       pi::agent::ThinkingLevel parsed;
       if (pi::agent::parseThinkingLevel(level->asString(), parsed)) {
@@ -2003,6 +2291,60 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
       config.extensionDiagnostics.push_back("Extension path does not exist: " + path.string());
     }
     config.cliExtensionPaths.push_back(path.string());
+  }
+
+  // `--theme <path>` / `--use-theme <name>` / `--no-themes`: CLI values
+  // override settings (`theme`, `tuiMode`); `--no-themes` disables configured
+  // theme discovery while explicit `--theme` paths are still recorded.
+  config.noThemes = options.noThemes;
+  if (options.noThemes) config.themes.clear();
+  for (const auto& rawEntry : options.themePaths) {
+    const std::string entry = trimValue(rawEntry);
+    if (entry.empty()) continue;
+    fs::path path(expandHomeValue(entry));
+    if (path.is_relative()) path = fs::path(config.cwd) / path;
+    path = path.lexically_normal();
+    std::error_code themeEc;
+    if (!fs::exists(path, themeEc)) {
+      config.themeDiagnostics.push_back("Theme path does not exist: " + path.string());
+    } else if (fs::is_regular_file(path, themeEc) && path.extension() != ".json") {
+      config.themeDiagnostics.push_back("Theme path is not a JSON file: " + path.string());
+    }
+    const std::string resolved = path.string();
+    if (std::find(config.themes.begin(), config.themes.end(), resolved) == config.themes.end()) {
+      config.themes.push_back(resolved);
+    }
+  }
+  if (options.noThemes && !options.themePaths.empty()) {
+    config.themeDiagnostics.push_back(
+        "--no-themes disables configured themes; explicit --theme paths are still recorded");
+  }
+  if (options.noThemes && !options.useTheme.empty()) {
+    config.themeDiagnostics.push_back(
+        "--no-themes disables configured themes; --use-theme \"" + options.useTheme +
+        "\" is still recorded as the requested theme");
+  }
+  if (!options.useTheme.empty()) config.theme = options.useTheme;
+  if (!options.themePaths.empty()) {
+    config.themeDiagnostics.push_back(
+        "theme runtime is not implemented in pi-cpp; --theme paths are recorded but not rendered");
+  }
+  if (!options.useTheme.empty()) {
+    config.themeDiagnostics.push_back(
+        "theme runtime is not implemented in pi-cpp; --use-theme \"" + options.useTheme +
+        "\" is recorded but not applied");
+  }
+  if (options.noThemes) {
+    config.themeDiagnostics.push_back(
+        "theme runtime is not implemented in pi-cpp; --no-themes disables configured themes (no visual change)");
+  }
+  if (!options.tuiMode.empty()) config.tuiMode = options.tuiMode;
+  config.tuiModeEffective = "regular";
+  if (config.tuiMode == "fullscreen") {
+    config.tuiDiagnostics.push_back(
+        !options.tuiMode.empty()
+            ? "--tui-mode fullscreen is not supported by pi-cpp's line-based TUI; using regular mode"
+            : "tuiMode \"fullscreen\" from settings is not supported by pi-cpp's line-based TUI; using regular mode");
   }
   {
     const fs::path keybindingsPath = fs::path(config.agentDir) / "keybindings.json";
@@ -2512,7 +2854,9 @@ Json modelToJson(const Model& model) {
   }
   ensure("contextWindow", Json(model.contextWindow));
   ensure("maxTokens", Json(model.maxTokens));
-  out.set("type", Json(model.type.empty() ? "chat" : model.type));
+  // Upstream's `Model.type` is optional and chat models do not carry one, so
+  // the RPC payloads only keep the marker for the other model kinds.
+  if (out.stringOr("type", "chat") == "chat") out.erase("type");
   return out;
 }
 

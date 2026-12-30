@@ -127,6 +127,26 @@ def run_fixture(rt, binary: str, server, fixture: dict[str, Any]) -> dict[str, A
             delay_ms = command.get("delay_before_ms")
             if delay_ms:
                 time.sleep(float(delay_ms) / 1000.0)
+            wait_event = command.get("wait_event")
+            if wait_event:
+                # Wait for a specific event before sending the command, so the
+                # recorded event stream does not depend on how fast the provider
+                # answers.
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    record = rpc.next_record(max(0.5, deadline - time.time()))
+                    rtype = record.get("type")
+                    if rtype == "extension_ui_request":
+                        continue
+                    if rtype and rtype != "response":
+                        event_types.append(str(rtype))
+                    if rtype == wait_event.get("type"):
+                        role = wait_event.get("role")
+                        if not role or (record.get("message") or {}).get("role") == role:
+                            break
+                else:
+                    raise AssertionError(
+                        f"fixture {fixture.get('name')}: wait_event {wait_event!r} never arrived")
             rpc.send(command)
             request_id = command.get("id")
             is_prompt = command.get("type") == "prompt"
@@ -157,6 +177,15 @@ def run_fixture(rt, binary: str, server, fixture: dict[str, Any]) -> dict[str, A
                     response_record = record
                     if not wait_settle or not record.get("success"):
                         settled = True
+                        # The pipe read may have delivered more records in the
+                        # same chunk. Keep them, otherwise the recorded event
+                        # stream depends on how the reads were split.
+                        for pending in rpc.drain_buffered():
+                            pending_type = pending.get("type")
+                            if pending_type == "extension_ui_request":
+                                continue
+                            if pending_type and pending_type != "response":
+                                event_types.append(str(pending_type))
                         break
                     if settled:
                         break

@@ -3029,3 +3029,223 @@
   `docs/pi-extensions.md`、`docs/rpc-conformance.md` 与相关测试夹具。
 - **测试与验证**：新增 `tests/test_keybindings.cpp`（平台默认/迁移/覆盖/禁用/冲突/resolved）；构建无告警，
   `ctest --test-dir build --output-on-failure` 14/14 通过；`git diff --check` 通过；已还原 tracked pyc。
+
+## 2026-12-29 — 批次 A1/A2/E5：嵌套工具调用、AgentOptions 钩子、C++ SDK 文档
+
+- **范围**：由用户确认只做 `A1` → `A2` → `E5` + 文档同步；`X11`/`P1`/`T5` 等留后续批次。
+  深度为「C++ 完整嵌套管道 + shim 转发」；`nestedCalls` 写入会话；`parentToolCallId` 全链路透出；
+  `A2` 钩子全部可选 + 双 `prepareNextTurn` 变体；`E5` 覆盖全部五层。
+- **`A1` 嵌套工具调用**：新增 `src/agent/include/pi/agent/nested_tool_calls.hpp` 与
+  `src/agent/src/nested_tool_calls.cpp`（`NestedCallRecorder` / `NestedToolCallRunner` /
+  `NestedCallLimits` / `NestedCallSummary`），并在 `CMakeLists.txt` 的 `pi-cpp-agent` 注册。
+  子调用走完整工具管道（参数校验 + `beforeToolCall`/`afterToolCall`，钩子上下文带
+  `parentToolCallId`），id 为 `<parent>/<n>`，发射带 `parentToolCallId` 的
+  `tool_execution_start/update/end`，按上游 `NESTED_CALL_LIMITS`（256 调用 / 8KiB 单调用 /
+  32KiB 总量 / 500 错误字符）截断并标记 `complete=false`，子调用 usage 经 `combineUsage()`
+  汇总到父 tool result。`ToolResultMessage.nestedCalls` 序列化进 session（读取端向后兼容旧会话）。
+  `parentToolCallId` 全链路透出：C++ 事件 → RPC 事件流 → 扩展 `tool_call`/`tool_result`/
+  `tool_execution_*` 事件 → TUI 缩进渲染（`  ↳ Tool: … (from <parent>)`）。
+  `rpc.cpp` 的 `tools.execute` 宿主桥改为 `agent_->executeNestedToolCall()`（删除原内联管道 124 行），
+  并用 `setNestedToolsProvider()` 保留 catalog/deferred 工具可达性；run 结束清理残留 scope。
+- **`A2` `AgentOptions` 钩子下沉**：`pi::agent::AgentOptions` 补 `convertToLlm` /
+  `transformContext` / `prepareRequest` / `finishTurn` / `prepareNextTurn` /
+  `prepareNextTurnWithContext` / `transport` / `identity` / `maxRetryDelayMs`，全部可选
+  （缺省走内置 `toChatMessage()`，不破坏现有调用方）；`prepareNextTurnWithContext` 与
+  `prepareNextTurn` 同时设置时前者优先；`runLoop()` 按上游语义编排（`prepareNextTurn` 在
+  `turn_end` 之后、下一轮 `turn_start` 之前；`prepareRequest` 在每次会话式请求之前含第一次；
+  `finishTurn` 在 assistant + 全部 tool-result 发射之后、`turn_end` 之前，`End` 结束 run、
+  `Continue` 保证一次后续请求、error/aborted 仍是硬退出但 `finishTurn` 仍被调用）；
+  钩子契约「不得抛异常」，实现捕获并回退默认行为；配套 9 个 setter。
+- **`E5` C++ SDK 文档**：新增 `docs/sdk.md`，覆盖全部五层（`pi::ai` / `pi::agent` / `pi::tools` /
+  `pi::session` / `pi::runtime`）公开头、依赖方向、线程模型、嵌套调用与循环钩子语义、
+  ABI/稳定性约定（静态库交付、公开头即契约、异常边界、UTF-8、无遥测）。
+- **范围决定（用户确认，已写入 parity-status §4.3/§4.4/§5 与 Goal.md §3）**：
+  `T4` 不做 bug 上传服务（只做 consent / transcript / 摘要 / zip 本地导出，缺失时明确离线回退）；
+  `X11` 只补 `enum` + 运行时 `namespace`（decorator/JSX 保持显式诊断）；
+  部分完成项保持现状并标注（`S7` `anthropicExtraUsage`、`S5` 树选择器搜索/折叠、
+  `S12`/`C1`/`C2` 主题与 fullscreen 视觉 no-op）；`E2`/`E6` 无真实凭据只能 `--dry-run`。
+- **验证**：`cmake -S . -B build && cmake --build build -j` 无告警；
+  `ctest --test-dir build --output-on-failure` **14/14 通过**（309.7s）；
+  `tests/test_agent.cpp` 新增 11 个用例
+  （`testNestedToolCallsRecordAndUsage`、`testNestedToolCallErrorsAndLimits`、
+  `testNestedRecorderLimits`、`testCombineUsage`、`testNestedHooksSeeParentId`、
+  `testConvertToLlmAndTransformContext`、`testHooksMustNotThrow`、
+  `testPrepareRequestAndFinishTurnEnd`、`testFinishTurnContinueAddsOneRequest`、
+  `testPrepareNextTurnVariants`、`testTransportIdentityAndRetryDelay`）；
+  `tests/rpc_test.py::test_nested_tool_calls` 端到端通过；
+  `python3 scripts/audit_pi_ext_exports.py --stubs` = 250 模块 / 0 missing /
+  30 stubs（functions 16, methods 14, hard 21）。
+- **测试环境注记**：无 `/dev/pts` 的容器中直接跑 `ctest` 会得 12/14 ——
+  `ai_mock_sse` 因 `HTTP_PROXY` 破坏 WebSocket Upgrade 头（`env -u http_proxy...` 后通过）、
+  `rpc` 因 `out of pty devices`；`test_run_limits_and_output_schema` 在子进程继承未关闭 stdin 时
+  阻塞于 print 模式的 `readAllStdin()`（`ctest ... < /dev/null` 即通过；该行为在 HEAD 已存在，
+  非本轮引入）。用 `unshare --user --map-root-user --mount` 挂载 devpts + 禁用代理 +
+  `< /dev/null` 可复现 14/14。
+- **遗留风险**：
+  - JS shim 的 `pi-agent-core` 循环（`Agent` / `runAgentLoop`）是扩展自建 agent 的兼容面，
+    仍保留其既有 JS 实现；宿主路径以 C++ 实现为准，两者钩子语义对齐但不是同一份代码。
+  - 扩展侧 `ctx.executeTool` 的 `options.signal` / `options.onUpdate` 无法跨越 JSON 桥
+    （函数与 AbortSignal 不可序列化）；嵌套调用的部分结果通过 `tool_execution_update` 事件可观测。
+  - `AgentOptions.identity` / `maxRetryDelayMs` 在宿主路径上仍由运行时 `piStreamFn` 与
+    `config_.transport` 决定，库级选项主要面向直接使用 C++ SDK 的调用方。
+  - `E2`/`E6` 真实 provider 与 MCP/OAuth 实机验收仍未完成（用户暂不提供凭据）。
+  - 本轮与此前批次 A/B/E7 的改动**均未提交**（用户要求直接改、不提交）。
+
+## 2026-12-29 — 批次 G：`X11` ts-strip enum/namespace 代码生成 + `E1` 基线可复现
+
+- **范围（用户确认）**：批次顺序 `G → H → I → J`；本轮做批次 G。`X11` 只补 `enum` + 运行时 `namespace`
+  （decorator/JSX 保持显式诊断后回退 Node，不做）；`E1` 以「(b) 仓库内提交录制基线」为主、
+  「(a) 可选刷新脚本」为辅。本轮改动**未提交**。
+- **`X11` 完成内容**（`third_party/ts-strip/ts_strip.cpp` / `ts_strip.hpp`）：
+  - `parseEnumDecl()`：按 `tsc` 形状生成 `enum` 运行时对象
+    （`var E; (function (E) { E[E["A"] = 0] = "A"; })(E || (E = {}));`）。
+    支持数值/字符串/混合成员、字符串成员名、`const enum`（保留运行时对象，同 swc/esbuild/Node）；
+    初值常量折叠支持数字字面量（含 `0x`/`0b`/`0o`/分隔符）、一元 `-`/`+`/`~`、括号、
+    二元 `+ - * / % << >> & | ^`（按优先级）、引用前序成员。
+  - `parseNamespaceDecl()`：生成 `namespace` IIFE 包装
+    （`var N; (function (N) { … })(N || (N = {}));`），支持嵌套、点号 `namespace A.B.C`、
+    `module Foo {}` 旧写法；顶层同名命名空间合并时不重复声明（与 `tsc` 合并语义一致）。
+  - `parseNamespaceExport()` / `parseNamespaceVarExport()` / `parseNamespaceFunctionExport()` /
+    `parseNamespaceClassExport()`：命名空间内导出成员按 `tsc` 语义上提
+    （`export const/let/var x` → `N.x = …`；`export function/class` → 追加 `N.f = f;`；
+    `export enum` → `E = N.E || (N.E = {})`）；`export interface` / `export type` 为纯类型，擦除。
+  - `rewriteNamespaceReferences()`：命名空间体内对导出变量的引用改写为 `N.<name>`，
+    覆盖三元表达式、数组、对象字面量（简写属性 `{ x }` → `{ x: N.x }`）与嵌套函数体内引用；
+    类型位置（已擦除区间）、属性访问（`.`/`?.`/`#`）、对象键、类成员名不会被误改写。
+  - `checkNamespaceShadows()`：导出变量被内层作用域遮蔽时报 `shadowed` 诊断（避免生成错误代码）。
+  - 明确诊断并失败（交由 Node 后端兜底）：命名空间内 `export {}` / `export default`（TS 本身报错）、
+    计算成员名的枚举、无法折叠的枚举初值、命名空间内解构导出、`module "name" {}`。
+  - 字节长度/换行不变性在需要代码生成的构造上不成立（与既有「参数属性」codegen 一致）；
+    纯类型语料的既有严格断言未放宽。
+- **`E1` 完成内容**：仓库内提交上游 pi 1.11.0 录制基线 `tests/fixtures/rpc-baseline/default.json`
+  （6 条命令 / 6 个 `pi` 形状）；`scripts/compare_rpc.py` 新增 `--baseline` 模式（只跑 pi-cpp
+  与基线做结构形状对拍，**离线可复现**）；新增可选刷新脚本 `scripts/install_pi_baseline.sh`
+  （`--record` / `--print-path`，默认装到 `tmp/pi-baseline`）；`CMakeLists.txt` 注册
+  `rpc_upstream_parity` ctest（本机无 `pi` 亦可跑）。
+- **测试**：
+  - `tests/test_ts_strip.cpp`：新增 9 个 `enum`/`namespace` 内联用例（含遮蔽诊断）；
+    测试程序支持第二个语料目录 `tests/fixtures/ts-strip-codegen/`（10 个夹具），
+    对该目录只做 compact 结构差分（不做长度/换行断言）。
+  - `tests/fixtures/ts-strip-codegen/`：10 个 `.ts` + `tsc 5.9` 生成的 `.expected.js`
+    （`const enum` 夹具用 `--preserveConstEnums` 生成）。
+  - `tests/test_js_module.cpp`：把原先依赖「`enum` 必须报错」的断言改为「decorator 必须报错」
+    （`enum`/`namespace` 现已支持），并新增 QuickJS 端到端用例——生成的代码在 QuickJS 中实际执行，
+    校验运行时值 `N.f() + Color.Green == 6`、`Color.Red === 0`、`N.x === 1`。
+  - 另用 Node 22 对 10 个 codegen 夹具做运行时行为对拍（我们的输出 vs `tsc` 输出），10/10 一致。
+  - 全量 `ctest` **15/15 通过**（301.3s；`rpc` 263.5s、`rpc_upstream_parity` 20.5s）。
+- **测试环境注记**：无 `/dev/pts` 的容器中直接跑 `ctest` 会得 12/15 ——
+  `ai_mock_sse` 因 `HTTP_PROXY` 破坏 WebSocket Upgrade 头（`env -u http_proxy...` 后通过）、
+  `rpc` 因 `out of pty devices`；`test_run_limits_and_output_schema` 在子进程继承未关闭 stdin 时
+  阻塞于 print 模式的 `readAllStdin()`（`ctest ... < /dev/null` 即通过，该行为在 HEAD 已存在，
+  非本轮引入）。用 `unshare --user --map-root-user --mount` + `mkdir -p /dev/pts` +
+  `mount -t devpts devpts /dev/pts` + 禁用代理 + `< /dev/null` 可复现 15/15。
+- **遗留风险**：
+  - 命名空间导出变量的**遮蔽**（内层同名参数/局部变量）当前报诊断而非精确处理；
+    实测 pi 生态扩展中 `namespace` 用量为 0（80 个 `.ts` 文件），影响面极小。
+  - `const enum` 与 `tsc` 不完全一致：`tsc` 内联并擦除，`pi-cpp` 保留运行时对象
+    （与 swc/esbuild/Node `stripTypeScriptTypes` 一致，读取语义等价）。
+  - `A6` 的「provider composer」在上游并不存在（只有 `core/billing.ts` 的 `(sub)`/`(payg)` 标签与
+    radius credit pool），批次 J 按实际范围做，原描述在 parity-status 中更正。
+  - 本轮与此前所有批次的改动**均未提交**（用户要求直接改、不提交）。
+
+## 2026-12-29 — 批次 H：`T5` `/scoped-models` 交互子集 + `T2` 图片粘贴 + `T4` `/bug` 流程
+
+- **范围（用户确认）**：批次顺序 `G → H → I → J`；本轮做批次 H。`T4` **不做上传服务**，
+  `/bug` 只做 consent 提示、是否带 transcript、可选 LLM 摘要与 **zip 本地导出**。
+  本轮改动**未提交**。
+- **`T5` `/scoped-models` 交互子集**（`src/runtime/src/tui.cpp`）：
+  - 导出集合改为上游的「`null`（全选）/ 有序列表」双态，顺序即 Ctrl+P 轮询顺序；
+    配置里的 scope pattern 按 `provider/id`、`provider/*`、带 thinking 后缀（`provider/id:high`）
+    解析为模型键，未匹配的 pattern 保留（不静默丢弃）。
+  - 搜索过滤：选择器内直接输入，大小写不敏感子序列匹配（命中 `provider/id` 与模型名）；
+    Backspace 删除字符、Ctrl+C 先清空搜索再退出；新查询把光标复位到首行。
+  - `app.models.enableAll`（Ctrl+A）、`app.models.clearAll`（Ctrl+X）、`app.models.toggleProvider`（Ctrl+P）、
+    `app.models.reorderUp`/`reorderDown`（Alt+↑/↓）、`app.models.save`（Ctrl+S）全部接线；
+    有搜索时 `enableAll`/`clearAll` 只作用于筛选结果（与上游一致）。
+  - 新增 `alt+↑/↓` 键位识别（xterm 的 `ESC [ 1 ; 3 A/B`）。
+  - 与上游的差异：上游 Esc 为「取消且不落盘」，pi-cpp 保留既有行为（关闭即写入 `enabledModels`）；
+    Ctrl+S 额外提供显式保存并提示 `Model selection saved to settings`。
+- **`T2` 剪贴板/终端图片粘贴**：
+  - 新增 `src/runtime/src/clipboard.{hpp,cpp}`：按 Wayland（`wl-paste`）→ X11（`xclip`）→
+    macOS（`pngpaste`/`pbpaste`）→ Windows/WSL（PowerShell）顺序读取剪贴板的**文件路径 / 图片 / 文本**；
+    子进程用 `reproc` + deadline 执行，避免无响应时挂住 TUI。
+  - 图片经 `pi::ai` 图像管线（与 `images.fit` 同一套 `probeImageSize` / `detectImageMimeType` /
+    `convertImageToPng`）校验与归一化，写入 `pi-clipboard-<ts>.<ext>` 临时文件并把路径插入编辑器。
+  - 终端内联图片：支持 iTerm2 的 `OSC 1337 ; File=…` 载荷（base64 → 临时文件 → 插入路径）；
+    为此在 pi-cpp 的 ftxui overlay（`cmake/patches/ftxui/.../terminal_input_parser.cpp`）
+    补了 **BEL 终止的 OSC** 解析——否则该序列会吞掉后续按键。
+- **`T4` `/bug` 流程**：
+  - TUI 侧交互流程：consent（免责声明 + 「仅本地导出、不上传」）→ 是否带会话 transcript →
+    （不带 transcript 时）是否由当前模型生成摘要 → 交付方式（只保留「导出为 zip」/「取消」，
+    并明确提示上游上传服务在 pi-cpp 不可用）。
+  - 新增 RPC 命令 `create_bug_report`（`hint` / `includeTranscript` / `includeSummary` / `outputPath`）：
+    复用 `callSummarizationModel()` 生成摘要，按当前会话分支序列化 transcript（JSONL）。
+  - 新增 `src/runtime/src/zip_writer.{hpp,cpp}`（存储方式 ZIP、无压缩、自带 CRC-32）与
+    `buildBugReportArchive()`：zip 内含 `bug-report.json`（脱敏元数据）、可选 `summary.md`、
+    可选 `session.jsonl`。
+  - `--json` 参数保留旧的单文件（md/json）报告路径，便于脚本化使用。
+- **测试**：
+  - `tests/rpc_test.py` 新增 3 个 PTY 用例：
+    - `test_tui_scoped_models_actions`：搜索过滤 / 全选 / 清空 / 按 provider 切换 / 重排 / 保存落盘，
+      断言 `settings.json` 的 `enabledModels == ["alpha/a2","alpha/a1"]`（含顺序）。
+    - `test_tui_clipboard_image_paste`：用假 `xclip` 提供剪贴板图片，断言图片被写入临时文件且字节一致；
+      另测 OSC 1337 终端图片粘贴。
+    - `test_tui_bug_report_flow`：consent → 不带 transcript → 生成摘要 → 导出 zip，
+      断言 zip 内含 `bug-report.json` 与 `summary.md`、不含 `session.jsonl`。
+  - 全量 `ctest` **15/15 通过**（333.2s）。
+- **已知问题（既有、非本轮引入）**：`rpc_conformance` 的 `06_async_queue_cancel_recovery` 夹具存在时序竞争
+  （`clear_queue` 与排队中的 `steer` 的先后），在 HEAD（未含本轮改动）上同样约 1/5 概率失败。
+- **遗留风险**：
+  - 剪贴板读取依赖平台命令（`wl-paste` / `xclip` / `pngpaste` / PowerShell），缺失时按无内容处理；
+    macOS 剪贴板**文件路径**依赖 `osascript`，不可用时回退到图片/文本。
+  - `/scoped-models` 的 Esc 语义与上游不同（pi-cpp 关闭即落盘，上游为取消）。
+  - `T4` 的 zip 采用**存储方式**（不压缩），体积大于上游，但无额外依赖。
+  - 本轮与此前所有批次的改动**均未提交**（用户要求直接改、不提交）。
+
+## 2026-12-30 — 批次 I：`S9` `/share` 目标分支 + `C3` `pi config` + `A4` usage 汇总模型
+
+- **范围（用户确认）**：批次顺序 `G → H → I → J`；本轮做批次 I。`T6`+`S10`（CHANGELOG 数据源与
+  版本提示）按用户决定继续暂缓。本轮改动**未提交**。
+- **`S9` `sessionShareDestination` 与 `/share` 分支**：
+  - 新增设置 `sessionShareDestination`（`auto`/`gist`/`radius`，默认 `auto`）：
+    `config.{hpp,cpp}` 解析并校验（非法值回退 `auto` + `pi-cpp: settings:` 行级诊断），
+    经 `get_ui_settings`/`update_settings` 暴露，`/settings` 增加可循环切换的行。
+  - `/share` 的目标解析：`--gist` 强制 gist；`--output <file>` 为本地导出；否则取设置值。
+    `auto` → 先试 Radius → 再退 gist → 无 `gh` 时退本地导出并提示；
+    `gist` → 只走 gist（缺 `gh` 报错）；`radius` → 只走 Radius，未登录时提示
+    `Radius authentication is not configured. Run '/login radius' first.`（与上游同款文案）。
+  - Radius 上传：复用 `resolveProviderCredential("radius")`（含 OAuth 刷新）取令牌，
+    `POST <gateway>/v1/artifacts?visibility=organization&title=Pi%20session`，
+    `Content-Type: application/x-ndjson`，请求体为会话 JSONL（新增 `SessionStore::toJsonl()`），
+    解析响应 `artifact.canonical_url`；网关解析导出为 `resolveRadiusGatewayUrl()`。
+  - TUI 的分享结果区分 Radius / GitHub gist / 本地导出，退化为本地导出时明确提示。
+- **`C3` `pi config` 资源开关**：新增 `src/runtime/src/config_cli.{hpp,cpp}` 与子命令
+  `pi config [-l/--local] [-a/--approve] [-na/--no-approve] [--json]`：
+  - 列出所选作用域（user / project）的 extensions/skills/prompts/themes 资源与启用状态
+    （settings 中已配置的条目 + 标准目录发现：扩展文件、技能目录（含 `SKILL.md`）、prompt 的 `.md`、
+    主题文件）；被 `-path` / `!pattern` 排除的资源显示为未启用。
+  - 交互式按编号切换，写入对应 settings 数组的 `+path`/`-path` 模式（保留其他字段）；
+    `--json` 输出机器可读列表；非 TTY 时打印列表而不阻塞（管道输入也可驱动切换）。
+  - 项目未信任时 `-l` 报 `Project is not trusted. Use --approve to modify local resource config.`。
+  - 与上游差异：上游是全屏 TUI（`Tab` 切换作用域），pi-cpp 用**行式交互**实现；
+    上游还能按 package 来源切换包内资源，pi-cpp 未实现（只覆盖顶层资源）。
+- **`A4` `usage` 汇总模型**：新增 `src/session/{include/pi/session,src}/usage_totals.{hpp,cpp}`：
+  `UsageTotals`（input/output/cacheRead/cacheWrite/cost）、`createUsageTotals()`、
+  `addUsageToTotals()`、`getUsageCostBreakdown()`（按 `provider/model` 分组，
+  工具结果与摘要用量归入 `Tools/summaries` 桶，按 cost 倒序，只保留 cost>0 或 tokens>0 的条目）。
+  `get_session_stats` 改为使用该模型（不再内联累加），并新增 `costBreakdown` 字段；
+  TUI 的 Session Info 同步展示分模型用量。
+- **测试**：
+  - `tests/test_session.cpp::testUsageTotals`：累加、按模型分组、`Tools/summaries` 桶、排序。
+  - `tests/rpc_test.py::test_session_share_destination`：默认值、非法值被 `update_settings` 拒绝、
+    合法值落盘到 `settings.json`、`radius` 未登录报错、`auto` 退化为本地导出且文件存在。
+  - `tests/rpc_test.py::test_pi_config_cli`：`--help`、`--json` 列表、交互切换写入 `-path`、
+    状态回读、`-l` 作用域、非法选项拒绝。
+  - 全量 `ctest` **15/15 通过**（401.1s）。
+- **已知问题（既有、非本轮引入）**：`rpc_conformance` 的 `06_async_queue_cancel_recovery` 夹具存在时序竞争，
+  在 HEAD（未含本轮改动）上同样偶发失败。
+- **遗留风险**：
+  - Radius 分享需要有效的 Radius OAuth 凭据，本轮无法实机验收（与 `E2`/`E6` 同因）。
+  - `pi config` 的资源发现规则按 pi-cpp 的目录约定实现，与上游的 package 资源解析不是同一套；
+    包内资源切换未实现。
+- 本轮与此前所有批次的改动**均未提交**（用户要求直接改、不提交）。

@@ -486,16 +486,24 @@ TerminalInputParser::Output TerminalInputParser::ParseCSI() {
 }
 
 TerminalInputParser::Output TerminalInputParser::ParseOSC() {
-  // Parse until the string terminator ST.
+  // Parse until the string terminator ST (ESC \) or BEL.
+  // pi-cpp patch: iTerm2 terminates OSC 1337 (inline images) with BEL, so the
+  // sequence must not swallow the following keystrokes.
   while (true) {
     if (!Eat()) {
       return UNCOMPLETED;
+    }
+    if (Current() == '\x07') {
+      return SPECIAL;
     }
     if (Current() != '\x1B') {
       continue;
     }
     if (!Eat()) {
       return UNCOMPLETED;
+    }
+    if (Current() == '\x07') {
+      return SPECIAL;
     }
     if (Current() != '\\') {
       continue;

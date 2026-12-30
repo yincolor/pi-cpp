@@ -411,14 +411,222 @@ def _strip_comments(text: str) -> str:
     return re.sub(r"//[^\n]*", "", text)
 
 
+JS_KEYWORDS = {
+    "if", "for", "while", "switch", "catch", "else", "do", "try", "function",
+    "return", "new", "throw", "typeof", "delete", "void", "in", "of", "await",
+    "with", "class", "extends", "super", "this", "yield", "case", "default",
+}
+MEMBER_MODIFIER_RE = re.compile(r"(?:(?:static|async|get|set)\s+|\*\s*)*")
+MEMBER_NAME_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def _find_matching(source: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Return the index of the delimiter matching `source[open_idx]`, skipping JS strings/comments."""
+    depth = 0
+    i = open_idx
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in "'\"`":
+            quote = ch
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == quote:
+                    break
+                i += 1
+        elif ch == "/" and i + 1 < n and source[i + 1] == "/":
+            newline = source.find("\n", i)
+            if newline < 0:
+                return -1
+            i = newline
+        elif ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            if end < 0:
+                return -1
+            i = end + 1
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _skip_balanced(source: str, start: int, end: int) -> int:
+    """Skip one property value up to the next `,` or `;` at nesting depth 0."""
+    depth = 0
+    i = start
+    while i < end:
+        ch = source[i]
+        if ch in "'\"`":
+            quote = ch
+            i += 1
+            while i < end:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == quote:
+                    break
+                i += 1
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif ch in ",;" and depth == 0:
+            return i + 1
+        i += 1
+    return end
+
+
+def _iter_member_methods(source: str, open_brace: int, close_brace: int, owner: str):
+    """Yield `(owner, name, body)` for class/object methods in `{...}` at member depth."""
+    i = open_brace + 1
+    end = close_brace
+    while i < end:
+        ch = source[i]
+        if ch.isspace() or ch in ",;":
+            i += 1
+            continue
+        if ch == "/" and i + 1 < end and source[i + 1] == "/":
+            newline = source.find("\n", i)
+            i = end if newline < 0 or newline > end else newline + 1
+            continue
+        if ch == "/" and i + 1 < end and source[i + 1] == "*":
+            close = source.find("*/", i + 2)
+            i = end if close < 0 else close + 2
+            continue
+        # `static { ... }` static initialization block.
+        static_block = re.match(r"static\s*\{", source[i:end])
+        if static_block:
+            brace = i + static_block.end() - 1
+            close = _find_matching(source, brace, "{", "}")
+            if close < 0:
+                return
+            i = close + 1
+            continue
+        j = MEMBER_MODIFIER_RE.match(source, i, end).end()
+        name_match = MEMBER_NAME_RE.match(source, j, end)
+        if not name_match:
+            i += 1
+            continue
+        name = name_match.group(0)
+        if name in JS_KEYWORDS:
+            i = name_match.end()
+            continue
+        k = name_match.end()
+        while k < end and source[k] in " \t":
+            k += 1
+        if k < end and source[k] == "(":
+            close_paren = _find_matching(source, k, "(", ")")
+            if close_paren < 0:
+                return
+            body_at = close_paren + 1
+            while body_at < end and source[body_at] in " \t\r\n":
+                body_at += 1
+            if body_at < end and source[body_at] == "{":
+                close_body = _find_matching(source, body_at, "{", "}")
+                if close_body < 0:
+                    return
+                yield owner, name, source[body_at + 1:close_body]
+                i = close_body + 1
+                continue
+            # Method signature without a body (e.g. class field arrow function):
+            # skip the remainder of the member.
+            i = _skip_balanced(source, close_paren + 1, end)
+            continue
+        # Property or field: skip to the next member separator.
+        i = _skip_balanced(source, k, end)
+
+
+def _enclosing_exported_function(source: str, position: int) -> str | None:
+    """Best-effort owner name for object literals returned from an exported function."""
+    head = source[:position]
+    matches = list(re.finditer(
+        r"^[ \t]*export[ \t]+(?:async[ \t]+)?function[ \t]+([A-Za-z_$][\w$]*)", head, re.MULTILINE
+    ))
+    if not matches:
+        return None
+    return matches[-1].group(1)
+
+
+def _method_stub_report(module: str, source: str) -> list[dict]:
+    """Find class/object-literal methods that only throw or declare an unsupported capability."""
+    stubs: list[dict] = []
+    containers: list[tuple[int, int, str]] = []
+    for m in re.finditer(r"\bclass[ \t]+([A-Za-z_$][\w$]*)\b", source):
+        owner = m.group(1)
+        brace = source.find("{", m.end())
+        if brace < 0:
+            continue
+        close = _find_matching(source, brace, "{", "}")
+        if close > 0:
+            containers.append((brace, close, owner))
+    for m in re.finditer(
+        r"^[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][\w$]*)[ \t]*=\s*\{",
+        source, re.MULTILINE,
+    ):
+        owner = m.group(1)
+        brace = source.find("{", m.end() - 1)
+        close = _find_matching(source, brace, "{", "}")
+        if close > 0:
+            containers.append((brace, close, owner))
+    for m in re.finditer(r"^[ \t]*export[ \t]+default[ \t]*\{", source, re.MULTILINE):
+        brace = source.find("{", m.end() - 1)
+        close = _find_matching(source, brace, "{", "}")
+        if close > 0:
+            containers.append((brace, close, "default"))
+    for m in re.finditer(r"\breturn[ \t]*\{", source):
+        owner = _enclosing_exported_function(source, m.start())
+        if not owner:
+            continue
+        brace = source.find("{", m.end() - 1)
+        close = _find_matching(source, brace, "{", "}")
+        if close > 0:
+            containers.append((brace, close, owner))
+
+    seen_ranges: set[tuple[int, int]] = set()
+    for brace, close, owner in containers:
+        if (brace, close) in seen_ranges:
+            continue
+        seen_ranges.add((brace, close))
+        for method_owner, name, raw_body in _iter_member_methods(source, brace, close, owner):
+            body = _strip_comments(raw_body).strip()
+            if not body:
+                continue
+            qualified = f"{method_owner}.{name}" if method_owner else name
+            only_throws = re.sub(r"throw[^;]*;?", "", body).strip() == ""
+            if only_throws:
+                stubs.append({
+                    "module": module, "export": qualified, "name": name, "owner": method_owner,
+                    "kind": "stub", "symbol": "method",
+                    "reason": " ".join(body.split())[:160],
+                })
+                continue
+            marker = UNSUPPORTED_MARKER_RE.search(body)
+            if marker:
+                stubs.append({
+                    "module": module, "export": qualified, "name": name, "owner": method_owner,
+                    "kind": "partial", "symbol": "method",
+                    "reason": "mentions " + repr(marker.group(0)),
+                })
+    return stubs
+
+
 def stub_report(sources: dict[str, str], aliases: dict[str, str]) -> list[dict]:
     """Find modules whose exports exist but only throw / are marked unsupported.
 
-    The name-level audit cannot see these: the export is present, but calling it
-    fails (e.g. `throw new Error("... is not supported in pi-cpp")`).
+    Scans exported functions and class/object-literal methods. Method entries carry
+    `symbol: "method"` and `owner` (the enclosing class or object-literal name).
     """
     stubs: list[dict] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
     for module, source in sources.items():
         for m in EXPORT_FUNC_BODY_RE.finditer(source):
             name = m.group(1)
@@ -428,25 +636,30 @@ def stub_report(sources: dict[str, str], aliases: dict[str, str]) -> list[dict]:
             # Unambiguous stub: the body does nothing but throw.
             only_throws = re.sub(r"throw[^;]*;?", "", body).strip() == ""
             if only_throws:
-                key = (module, name, "stub")
+                key = (module, name, "stub", "function")
                 if key not in seen:
                     seen.add(key)
                     stubs.append({
-                        "module": module, "export": name, "kind": "stub",
+                        "module": module, "export": name, "kind": "stub", "symbol": "function",
                         "reason": " ".join(body.split())[:160],
                     })
                 continue
             # Partial stub: the export advertises an unsupported capability.
             marker = UNSUPPORTED_MARKER_RE.search(body)
             if marker:
-                key = (module, name, "partial")
+                key = (module, name, "partial", "function")
                 if key not in seen:
                     seen.add(key)
                     stubs.append({
-                        "module": module, "export": name, "kind": "partial",
+                        "module": module, "export": name, "kind": "partial", "symbol": "function",
                         "reason": "mentions " + repr(marker.group(0)),
                     })
-    return sorted(stubs, key=lambda s: (s["module"], s["export"], s["kind"]))
+        for item in _method_stub_report(module, source):
+            key = (module, item["export"], item["kind"], "method")
+            if key not in seen:
+                seen.add(key)
+                stubs.append(item)
+    return sorted(stubs, key=lambda s: (s["module"], s["export"], s["kind"], s["symbol"]))
 
 
 def main() -> int:
@@ -503,12 +716,15 @@ def main() -> int:
                     print(f"  {ex}")
         if stubs:
             hard = sum(1 for s in stubs if s["kind"] == "stub")
-            print(f"STUBS: {len(stubs)} exported symbol(s) throw or are unsupported "
-                  f"({hard} hard stub(s))")
+            functions = sum(1 for s in stubs if s.get("symbol", "function") == "function")
+            methods = sum(1 for s in stubs if s.get("symbol") == "method")
+            print(f"STUBS: {len(stubs)} symbol(s) throw or are unsupported "
+                  f"(functions: {functions}, methods: {methods}, hard: {hard})")
             for s in stubs:
-                print(f"  {s['kind'].upper()} {s['module']}: {s['export']} — {s['reason']}")
+                symbol = "method" if s.get("symbol") == "method" else "function"
+                print(f"  {s['kind'].upper()} {symbol} {s['module']}: {s['export']} — {s['reason']}")
         elif args.stubs:
-            print("OK: no throw-only / unsupported exports")
+            print("OK: no throw-only / unsupported exports (functions: 0, methods: 0)")
     if grouped:
         return 1
     if args.fail_on_stubs and stubs:

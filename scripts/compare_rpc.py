@@ -8,6 +8,12 @@ This is the executable acceptance gate for Phase 0 protocol alignment.
 Usage:
   scripts/compare_rpc.py --pi-bin pi --pi-cpp-bin ./build/pi-cpp-runtime
   scripts/compare_rpc.py --scenario scenario.json --record baseline.json
+  scripts/compare_rpc.py --baseline tests/fixtures/rpc-baseline/default.json \
+      --pi-cpp-bin ./build/pi-cpp
+
+`--baseline` compares pi-cpp against a recorded upstream baseline and needs no
+`pi` executable, so the gate also runs offline. Record a baseline with
+`scripts/install_pi_baseline.sh`.
 
 Exit codes: 0 identical structure, 1 structural diff, 2 setup/execution error.
 """
@@ -217,6 +223,61 @@ def index_by_type_and_id(records: list[dict[str, Any]], include_all: bool = Fals
     return result
 
 
+def compare_against_baseline(args: argparse.Namespace) -> int:
+    """Compare pi-cpp against a recorded upstream baseline (no pi needed)."""
+    with open(args.baseline, "r", encoding="utf-8") as handle:
+        baseline = json.load(handle)
+
+    commands = baseline.get("commands") or DEFAULT_COMMANDS
+    recorded = baseline.get("pi")
+    if not isinstance(recorded, list) or not recorded:
+        print(f"error: baseline has no recorded upstream shapes: {args.baseline}", file=sys.stderr)
+        return 2
+
+    pi_cpp_bin = args.pi_cpp_bin
+    if not os.path.exists(pi_cpp_bin) and os.sep in pi_cpp_bin:
+        print(f"error: pi-cpp binary not found: {pi_cpp_bin}", file=sys.stderr)
+        return 2
+
+    print(f"running pi-cpp: {pi_cpp_bin}")
+    cpp_records, cpp_errors = collect_records([pi_cpp_bin], commands, args.cwd, args.timeout,
+                                             args.extra_arg)
+    for error in cpp_errors:
+        print(f"[pi-cpp] {error}", file=sys.stderr)
+    if not cpp_records:
+        print("error: pi-cpp produced no RPC records; check binary/args", file=sys.stderr)
+        return 2
+
+    cpp_shapes = index_by_type_and_id(cpp_records, args.include_extension_events)
+    recorded_shapes = [(entry["label"], entry["shape"]) for entry in recorded]
+
+    def grouped(items: list[tuple[str, Any]]) -> dict[str, list[Any]]:
+        out: dict[str, list[Any]] = {}
+        for label, value in items:
+            out.setdefault(label, []).append(value)
+        return out
+
+    base_grouped = grouped(recorded_shapes)
+    cpp_grouped = grouped(cpp_shapes)
+    diffs: list[str] = []
+    for label in sorted(set(base_grouped) | set(cpp_grouped)):
+        a = base_grouped.get(label, [])
+        b = cpp_grouped.get(label, [])
+        if len(a) != len(b):
+            diffs.append(f"{label}: record count {len(a)} (pi) vs {len(b)} (pi-cpp)")
+        for i in range(min(len(a), len(b))):
+            diffs.extend(diff_shapes(a[i], b[i], f"{label}[{i}]"))
+
+    if diffs:
+        print(f"FAIL: {len(diffs)} structural difference(s):")
+        for diff in diffs:
+            print("  " + diff)
+        return 1
+    print(f"OK: {len(cpp_records)} records compared against baseline "
+          f"{os.path.basename(args.baseline)}, structures match")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi-bin", default="pi", help="ground-truth pi executable")
@@ -224,6 +285,9 @@ def main() -> int:
                         help="pi-cpp executable (P0-5)")
     parser.add_argument("--scenario", help="JSON file containing a command list")
     parser.add_argument("--record", help="write normalized records to this JSON file")
+    parser.add_argument("--baseline",
+                        help="recorded upstream baseline JSON; compares pi-cpp only "
+                             "(no pi executable required)")
     parser.add_argument("--cwd", default=os.getcwd())
     parser.add_argument("--timeout", type=float, default=20.0)
     parser.add_argument("--extra-arg", action="append", default=[],
@@ -235,6 +299,9 @@ def main() -> int:
     parser.add_argument("--include-extension-events", action="store_true",
                         help="also compare extension_ui_request/entry_appended records")
     args = parser.parse_args()
+
+    if args.baseline:
+        return compare_against_baseline(args)
 
     commands = DEFAULT_COMMANDS
     if args.scenario:

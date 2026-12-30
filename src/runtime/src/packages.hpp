@@ -89,5 +89,7 @@ std::string canonicalPackagePath(const std::filesystem::path& path);
 
 int runPackagesCli(int argc, char** argv);
 int runExtensionsCli(int argc, char** argv);
+// `pi config`: interactive resource switcher (declared in config_cli.hpp).
+int runConfigCli(int argc, char** argv);
 
 }  // namespace pi::runtime::detail

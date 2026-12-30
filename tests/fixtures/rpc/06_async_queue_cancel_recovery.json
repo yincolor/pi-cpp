@@ -11,7 +11,11 @@
       "id": "aq02",
       "type": "steer",
       "message": "queued steer during stream",
-      "await_settle": false
+      "await_settle": false,
+      "wait_event": {
+        "type": "message_start",
+        "role": "assistant"
+      }
     },
     {
       "id": "aq03",
@@ -28,7 +32,7 @@
       "id": "aq05",
       "type": "abort",
       "await_settle": true,
-      "delay_before_ms": 150
+      "delay_before_ms": 100
     },
     {
       "id": "aq06",
@@ -155,8 +159,7 @@
               "maxTokens": "number",
               "name": "string",
               "provider": "string",
-              "reasoning": "bool",
-              "type": "string"
+              "reasoning": "bool"
             },
             "pendingMessageCount": "number",
             "sessionId": "<str>",
@@ -280,8 +283,7 @@
               "maxTokens": "number",
               "name": "string",
               "provider": "string",
-              "reasoning": "bool",
-              "type": "string"
+              "reasoning": "bool"
             },
             "pendingMessageCount": "number",
             "sessionId": "<str>",
@@ -295,9 +297,6 @@
       }
     ],
     "events": [
-      "queue_update",
-      "queue_update",
-      "queue_update",
       "agent_start",
       "turn_start",
       "message_start",
@@ -305,8 +304,9 @@
       "message_start",
       "message_end",
       "message_start",
-      "message_update",
-      "message_update",
+      "queue_update",
+      "queue_update",
+      "queue_update",
       "message_end",
       "turn_end",
       "agent_end",

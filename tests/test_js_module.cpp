@@ -68,9 +68,9 @@ int main() {
       check(files == 2, "ts cache second entry");
       auto plain = transpiler.transpile("mod.js", "const x = 1;", &diag);
       check(plain && plain->code == "const x = 1;" && !plain->from_cache, "js passthrough");
-      auto bad = transpiler.transpile("bad.ts", "enum E { A }", &diag);
+      auto bad = transpiler.transpile("bad.ts", "@dec class C {}", &diag);
       check(!bad.has_value() && diag.find("bad.ts") != std::string::npos &&
-                diag.find("enum") != std::string::npos,
+                diag.find("decorator") != std::string::npos,
             "ts error diagnostics: " + diag);
     }
 
@@ -142,6 +142,18 @@ int main() {
       if (entry.path().extension() == ".js") ++ts_cache_files;
     }
     check(ts_cache_files >= 3, "ts module used cache");
+
+    // enum / runtime namespace code generation executes in QuickJS.
+    writeFile(work / "gen.ts",
+              "export enum Color { Red, Green = 5 }\n"
+              "export namespace N { export const x: number = 1; "
+              "export function f(): number { return x; } }\n"
+              "export const probe: number = N.f() + Color.Green;\n");
+    Json gen_ns = rt.toJson(modules.importModule("./gen.ts"));
+    check(gen_ns.at("probe").asInt() == 6, "enum/namespace runtime value");
+    check(gen_ns.at("Color").at("Red").asInt() == 0, "enum runtime member");
+    check(gen_ns.at("Color").at("Green").asInt() == 5, "enum runtime member value");
+    check(gen_ns.at("N").at("x").asInt() == 1, "namespace runtime member");
 
     // JSON import default + require parsed value.
     writeFile(work / "data.json", R"({"name":"pi","nums":[1,2]})");
@@ -280,12 +292,12 @@ int main() {
     }
     check(threw, "missing require error");
 
-    writeFile(work / "bad.ts", "enum E { A }\n");
+    writeFile(work / "bad.ts", "@dec class C {}\n");
     threw = false;
     try {
       modules.importModule("./bad.ts");
     } catch (const JsError& e) {
-      threw = std::string(e.what()).find("enum") != std::string::npos;
+      threw = std::string(e.what()).find("decorator") != std::string::npos;
     }
     check(threw, "ts transpile error propagates");
 

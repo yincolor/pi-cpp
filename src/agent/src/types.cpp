@@ -265,6 +265,25 @@ Json toolResultToJson(const ToolResult& result) {
   return out;
 }
 
+Json nestedToolCallsToJson(const NestedToolCalls& nested) {
+  Json calls = Json::array();
+  for (const auto& call : nested.calls) {
+    Json item = Json::object();
+    item.set("id", call.id);
+    item.set("name", call.name);
+    if (call.arguments) item.set("arguments", *call.arguments);
+    if (call.argumentsBytes) item.set("argumentsBytes", *call.argumentsBytes);
+    item.set("status", call.status);
+    if (call.durationMs) item.set("durationMs", *call.durationMs);
+    if (call.error) item.set("error", *call.error);
+    calls.push(std::move(item));
+  }
+  Json out = Json::object();
+  out.set("calls", std::move(calls));
+  out.set("complete", nested.complete);
+  return out;
+}
+
 Json agentMessageToJson(const AgentMessage& message) {
   switch (message.role) {
     case AgentMessage::Role::System: {
@@ -316,6 +335,7 @@ Json agentMessageToJson(const AgentMessage& message) {
         out.set("content", std::move(content));
         if (!result.details.isNull()) out.set("details", result.details);
         if (result.usage) out.set("usage", pi::ai::usageToJson(*result.usage));
+        if (result.nestedCalls) out.set("nestedCalls", nestedToolCallsToJson(*result.nestedCalls));
         out.set("isError", result.isError);
         out.set("timestamp", result.timestamp);
         if (result.durationMs) out.set("durationMs", *result.durationMs);
@@ -417,6 +437,34 @@ Json assistantStreamEventToJson(const pi::ai::StreamEvent& event, const AgentMes
   return out;
 }
 
+pi::ai::Usage combineUsage(const pi::ai::Usage& first, const pi::ai::Usage& second) {
+  pi::ai::Usage out;
+  out.input = first.input + second.input;
+  out.output = first.output + second.output;
+  out.cacheRead = first.cacheRead + second.cacheRead;
+  out.cacheWrite = first.cacheWrite + second.cacheWrite;
+  // Keep the optional splits only when either side reports them.
+  if (first.cacheWrite1h || second.cacheWrite1h) {
+    out.cacheWrite1h = first.cacheWrite1h.value_or(0) + second.cacheWrite1h.value_or(0);
+  }
+  if (first.reasoning || second.reasoning) {
+    out.reasoning = first.reasoning.value_or(0) + second.reasoning.value_or(0);
+  }
+  if (first.imageOutput || second.imageOutput) {
+    out.imageOutput = first.imageOutput.value_or(0) + second.imageOutput.value_or(0);
+  }
+  out.totalTokens = first.totalTokens + second.totalTokens;
+  out.cost.input = first.cost.input + second.cost.input;
+  out.cost.output = first.cost.output + second.cost.output;
+  out.cost.cacheRead = first.cost.cacheRead + second.cost.cacheRead;
+  out.cost.cacheWrite = first.cost.cacheWrite + second.cost.cacheWrite;
+  out.cost.total = first.cost.total + second.cost.total;
+  // A sum is provider-reported only when every part is.
+  out.cost.totalFromProvider =
+      first.cost.totalFromProvider && second.cost.totalFromProvider;
+  return out;
+}
+
 std::string agentEventTypeName(AgentEvent::Type type) {
   switch (type) {
     case AgentEvent::Type::AgentStart:
@@ -480,12 +528,14 @@ Json AgentEvent::toJson() const {
       out.set("toolCallId", toolCallId);
       out.set("toolName", toolName);
       out.set("args", args);
+      if (!parentToolCallId.empty()) out.set("parentToolCallId", parentToolCallId);
       break;
     case Type::ToolExecutionUpdate:
       out.set("toolCallId", toolCallId);
       out.set("toolName", toolName);
       out.set("args", args);
       out.set("partialResult", toolResultToJson(result));
+      if (!parentToolCallId.empty()) out.set("parentToolCallId", parentToolCallId);
       break;
     case Type::ToolExecutionEnd:
       out.set("toolCallId", toolCallId);
@@ -493,6 +543,7 @@ Json AgentEvent::toJson() const {
       out.set("result", toolResultToJson(result));
       out.set("isError", isError);
       if (durationMs) out.set("durationMs", *durationMs);
+      if (!parentToolCallId.empty()) out.set("parentToolCallId", parentToolCallId);
       break;
   }
   return out;

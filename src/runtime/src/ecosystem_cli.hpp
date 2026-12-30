@@ -63,4 +63,11 @@ BugReportResult buildBugReport(const std::string& hint, const std::string& cwdAr
                                const std::string& agentDir, const std::string& outputPath,
                                bool jsonOutput);
 
+// Build the `/bug` zip bundle: the redacted metadata report, an optional LLM
+// summary and an optional session transcript. The archive is written to
+// `outputPath`.
+BugReportResult buildBugReportArchive(const std::string& hint, const std::string& cwdArg,
+                                      const std::string& agentDir, const std::string& outputPath,
+                                      const std::string& summary, const std::string& transcript);
+
 }  // namespace pi::runtime::detail

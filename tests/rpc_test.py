@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.server
 import json
 import os
@@ -315,6 +316,16 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                     if text != "nested:echo:nested":
                         self.server.failures.append(f"adv nested result: {text!r}")
                     send_text("adv nested done")
+                return
+            if "NESTEDCALLS" in last_user:
+                tool_messages = [m for m in messages[last_user_index + 1:] if isinstance(m, dict) and m.get("role") == "tool"]
+                if not tool_messages:
+                    send_tool_call("call_nest_parent", "nest_parent", {})
+                else:
+                    text = content_text(tool_messages[-1].get("content")).strip()
+                    if text != "parent:leaf:a|leaf:b":
+                        self.server.failures.append(f"nested parent result: {text!r}")
+                    send_text("nested done")
                 return
             if "ADV_WRAP" in last_user:
                 tool_messages = [m for m in messages[last_user_index + 1:] if isinstance(m, dict) and m.get("role") == "tool"]
@@ -1074,6 +1085,9 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return
             if "SLOW" in last_user:
+                # Delay the first chunk so the queued commands of the
+                # async-queue fixture are handled before the stream starts.
+                time.sleep(2.0)
                 self.wfile.write(
                     sse_chunk(
                         {
@@ -1592,6 +1606,10 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             reply = "TURN_SECOND"
         elif "P03_TURN" in last_user:
             reply = "TURN_FIRST"
+        if "ORDER_BASE" in last_user:
+            # Give the pipelined steer command time to be handled before the
+            # first turn ends, so the second request deterministically carries it.
+            time.sleep(0.25)
         self._write_sse_events([
             "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": None}]}, separators=(",", ":")) + "\n\n",
             "data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}, separators=(",", ":")) + "\n\n",
@@ -3478,6 +3496,27 @@ class RpcProc:
                 raise EOFError("pi-cpp stdout closed")
             self.buffer += chunk
 
+    def drain_buffered(self) -> list[dict[str, Any]]:
+        """Returns the records that were read from stdout but not consumed yet.
+
+        `next_record` reads from the pipe in chunks, so a single read can pick
+        up several records. A caller that stops at a response would otherwise
+        drop the events that arrived in the same chunk.
+        """
+        records: list[dict[str, Any]] = []
+        while True:
+            idx = self.buffer.find(b"\n")
+            if idx == -1:
+                break
+            line = self.buffer[:idx]
+            self.buffer = self.buffer[idx + 1 :]
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            if not line.strip():
+                continue
+            records.append(json.loads(line.decode("utf-8")))
+        return records
+
     def wait_for(self, predicate: Callable[[dict[str, Any]], bool], timeout: float = 8.0):
         records = []
         deadline = time.time() + timeout
@@ -3584,8 +3623,10 @@ def test_basic_rpc(binary: str, server: MockServer) -> None:
         check(set(data.keys()) == expected_keys, f"get_state keys: {sorted(data.keys())}")
         model = data.get("model", {})
         for key in ("id", "name", "api", "baseUrl", "provider", "reasoning", "input", "cost",
-                    "contextWindow", "maxTokens", "type"):
+                    "contextWindow", "maxTokens"):
             check(key in model, f"get_state model missing key {key}")
+        # Upstream's `Model.type` is optional and chat models do not carry one.
+        check("type" not in model, f"get_state chat model should not carry a type: {model!r}")
         check(model.get("id") == "mock-model", "get_state model id")
         check(data.get("isStreaming") is False, "get_state not streaming")
         check(data.get("messageCount") == 0, "get_state messageCount 0")
@@ -3754,26 +3795,159 @@ def test_basic_rpc(binary: str, server: MockServer) -> None:
         messages = response.get("data", {}).get("messages", [])
         check(len(messages) == 9, f"get_messages after tool loop 9, got {len(messages)}")
 
-        # Pipelined prompt + abort cancels before start: no agent events, no message appended.
-        rpc.send({"id": "13", "type": "prompt", "message": "hello"})
-        rpc.send({"id": "14", "type": "abort"})
+        # Pipelined prompt + abort: upstream cannot stop a run from starting, it
+        # only cancels the request that is already in flight. The run therefore
+        # still announces itself and the prompt stays in the transcript. Send
+        # both lines in one write so the ordering is deterministic.
+        rpc.send_raw((
+            json.dumps({"id": "13", "type": "prompt", "message": "hello"}) + "\n" +
+            json.dumps({"id": "14", "type": "abort"}) + "\n"
+        ).encode("utf-8"))
         response, records = rpc.wait_response("14")
         check(response.get("success") is True, "pipelined abort success")
-        event_records = [r for r in records if not (r.get("type") == "response")]
-        # prompt response itself is a response; check no events before abort response.
         check(
-            not any(
-                r.get("type", "").startswith(("agent_", "turn_", "message_", "tool_"))
-                for r in records
-            ),
-            "pipelined abort produced no agent events",
+            any(r.get("type") == "agent_start" for r in records),
+            "pipelined abort did not stop the run from starting",
+        )
+        check(
+            any(r.get("type") == "agent_settled" for r in records),
+            "pipelined abort run emitted agent_settled",
         )
         rpc.send({"id": "15", "type": "get_messages"})
         response, _ = rpc.wait_response("15")
+        messages = response.get("data", {}).get("messages", [])
         check(
-            len(response.get("data", {}).get("messages", [])) == 9,
-            "pipelined aborted prompt did not append messages",
+            any(content_text(m.get("content")) == "hello" for m in messages),
+            f"pipelined prompt was appended to the transcript: {len(messages)} messages",
         )
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_prompt_initial_steering_order(binary: str, server: MockServer) -> None:
+    """The run's initial steering poll stays ahead of the next RPC command."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-initial-steering-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+
+    # 1) Pipelined prompt + steer in one write: the steer is handled only after
+    #    the run reached its first model request, so the first request excludes
+    #    it and the initial poll cannot have swallowed it.
+    rpc = RpcProc(
+        binary, agent_dir, work_dir, no_session=True,
+        extra_args=["--approve", "--no-extensions", "--no-mcp"],
+    )
+    try:
+        before = len(server.request_bodies)
+        started = time.time()
+        rpc.send_raw((
+            json.dumps({"id": "order-p", "type": "prompt", "message": "ORDER_BASE"}) + "\n" +
+            json.dumps({"id": "order-s", "type": "steer", "message": "ORDER_STEER"}) + "\n"
+        ).encode("utf-8"))
+        records: list[dict[str, Any]] = []
+        agent_start_at = None
+        deadline = time.time() + 5.0
+        saw_settled = False
+        while time.time() < deadline and not (saw_settled and any(
+            r.get("type") == "response" and r.get("id") == "order-s" for r in records
+        )):
+            record = rpc.next_record(max(0.05, deadline - time.time()))
+            if record.get("type") == "agent_start" and agent_start_at is None:
+                agent_start_at = time.time() - started
+            records.append(record)
+            if record.get("type") == "agent_settled":
+                saw_settled = True
+        check(any(
+            r.get("type") == "response" and r.get("id") == "order-p"
+            and r.get("success") is True and r.get("data", {}).get("disposition") == "started"
+            for r in records
+        ), f"prompt response missing: {records!r}")
+        check(agent_start_at is not None, f"agent_start missing: {records!r}")
+        if agent_start_at is not None:
+            check(agent_start_at < 2.0,
+                  f"prompt run start delayed {agent_start_at:.2f}s (expected no 5s wait)")
+        check(saw_settled, f"agent_settled missing: {records!r}")
+
+        def index_of(predicate) -> int:
+            return next((i for i, r in enumerate(records) if predicate(r)), -1)
+
+        prompt_response_at = index_of(
+            lambda r: r.get("type") == "response" and r.get("id") == "order-p")
+        agent_start_index = index_of(lambda r: r.get("type") == "agent_start")
+        steer_response_at = index_of(
+            lambda r: r.get("type") == "response" and r.get("id") == "order-s")
+        queue_update_at = index_of(
+            lambda r: r.get("type") == "queue_update"
+            and "ORDER_STEER" in (r.get("steering") or []))
+        check(prompt_response_at >= 0 and agent_start_index > prompt_response_at,
+              f"prompt response must precede agent_start: {records!r}")
+        check(agent_start_index >= 0 and steer_response_at > agent_start_index,
+              f"steer command handled before run start: {records!r}")
+        check(queue_update_at > agent_start_index,
+              f"steer queue_update preceded run start: {records!r}")
+
+        bodies = server.request_bodies[before:]
+        user_texts = [
+            [content_text(m.get("content")) for m in body.get("messages", [])
+             if isinstance(m, dict) and m.get("role") == "user"]
+            for body in bodies
+        ]
+        check(len(user_texts) >= 2, f"expected two model requests, got {user_texts!r}")
+        if user_texts:
+            check(user_texts[0] == ["ORDER_BASE"],
+                  f"first request must exclude pipelined steer: {user_texts[0]!r}")
+        if len(user_texts) >= 2:
+            check(user_texts[1] == ["ORDER_BASE", "ORDER_STEER"],
+                  f"second request must carry queued steer: {user_texts[1]!r}")
+    finally:
+        rpc.close()
+
+    # 2) Pipelined prompt + abort in one write: the run starts, announces itself
+    #    and settles (aborted), and the abort response follows the settlement.
+    rpc = RpcProc(
+        binary, agent_dir, work_dir, no_session=True,
+        extra_args=["--approve", "--no-extensions", "--no-mcp"],
+    )
+    try:
+        started = time.time()
+        rpc.send_raw((
+            json.dumps({"id": "abort-p", "type": "prompt", "message": "SLOW ORDER_ABORT"}) + "\n" +
+            json.dumps({"id": "abort-a", "type": "abort"}) + "\n"
+        ).encode("utf-8"))
+        records = []
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not (
+            any(r.get("type") == "response" and r.get("id") == "abort-a" for r in records)
+            and any(r.get("type") == "agent_settled" for r in records)
+        ):
+            records.append(rpc.next_record(max(0.05, deadline - time.time())))
+        check(time.time() - started < 4.0,
+              "pipelined prompt + abort waited on a timeout window")
+        check(any(
+            r.get("type") == "response" and r.get("id") == "abort-p"
+            and r.get("success") is True
+            for r in records
+        ), f"prompt response missing: {records!r}")
+        check(any(r.get("type") == "agent_start" for r in records),
+              f"pipelined abort run did not emit agent_start: {records!r}")
+        settled = [r for r in records if r.get("type") == "agent_settled"]
+        check(len(settled) == 1 and settled[0].get("aborted") is True,
+              f"pipelined abort run did not settle as aborted: {settled!r}")
+        check(any(
+            r.get("type") == "response" and r.get("id") == "abort-a"
+            and r.get("success") is True
+            for r in records
+        ), f"abort response missing: {records!r}")
+
+        rpc.send({"id": "abort-m", "type": "get_messages"})
+        response, _ = rpc.wait_response("abort-m")
+        messages = response.get("data", {}).get("messages", [])
+        check(any(content_text(m.get("content")) == "SLOW ORDER_ABORT" for m in messages),
+              f"aborted run transcript missing prompt: {messages!r}")
     finally:
         rpc.close()
         shutil.rmtree(temp, ignore_errors=True)
@@ -4746,6 +4920,179 @@ def test_quiet_startup(binary: str, server: MockServer) -> None:
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def test_theme_and_tui_mode_cli(binary: str, server: MockServer) -> None:
+    """C1/C2: --theme/--use-theme/--no-themes and --tui-mode parsing, validation,
+    precedence over settings, and explicit diagnostics for unsupported runtime parts."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-theme-tui-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    settings_theme = os.path.join(temp, "settings-theme.json")
+    cli_theme = os.path.join(work_dir, "cli-theme.json")
+    missing_theme = os.path.join(work_dir, "missing-theme.json")
+    not_json_theme = os.path.join(work_dir, "theme.txt")
+    for path in (settings_theme, cli_theme, not_json_theme):
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+
+    def write_settings(value: Any) -> None:
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            json.dump(value, handle)
+
+    def run_cli(args: list[str], input_text: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [binary, *args],
+            cwd=work_dir,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=60,
+        )
+
+    def rpc_snapshot(extra_args: list[str], settings: Any) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+        write_settings(settings)
+        request = json.dumps({"id": "ui", "type": "get_ui_settings"}) + "\n"
+        result = run_cli(
+            ["--mode", "rpc", "--agent-dir", agent_dir, "--no-session",
+             "--no-extensions", "--no-mcp", *extra_args],
+            input_text=request,
+        )
+        check(result.returncode == 0,
+              f"rpc {extra_args} rc={result.returncode} stderr={result.stderr!r}")
+        data: dict[str, Any] = {}
+        for line in result.stdout.splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("id") == "ui":
+                data = record.get("data", {})
+        check(isinstance(data, dict) and bool(data),
+              f"get_ui_settings missing for {extra_args}: {result.stdout!r}")
+        print(f"theme/tui-mode parsed: args={extra_args!r} stderr={result.stderr.strip()!r} "
+              f"tuiMode={data.get('tuiMode')!r} effective={data.get('tuiModeEffective')!r} "
+              f"theme={data.get('theme')!r} noThemes={data.get('noThemes')!r} "
+              f"themes={data.get('themes')!r}")
+        return result, data
+
+    try:
+        help_result = run_cli(["--help"])
+        check(help_result.returncode == 0, f"--help rc={help_result.returncode} {help_result.stderr!r}")
+        for flag in ("--theme", "--use-theme", "--no-themes", "--tui-mode"):
+            check(flag in help_result.stdout, f"--help missing {flag}: {help_result.stdout!r}")
+
+        bad_cases = [
+            (["--tui-mode", "bogus", "--help"],
+             'Invalid TUI mode "bogus". Valid values: regular, fullscreen'),
+            (["--tui-mode", "--help"], "--tui-mode requires regular or fullscreen"),
+            (["--use-theme", "--help"], "--use-theme requires a theme name"),
+            (["--theme", "--help"], "--theme requires a path"),
+            (["--theme=", "--help"], "--theme requires a path"),
+            (["--no-themes=1", "--help"], "--no-themes does not take a value"),
+        ]
+        for args, expected in bad_cases:
+            bad = run_cli(args)
+            print(f"theme/tui-mode invalid args={args!r} rc={bad.returncode} stderr={bad.stderr.strip()!r}")
+            check(bad.returncode == 2 and expected in bad.stderr and bad.stdout == "",
+                  f"CLI parse error {args}: rc={bad.returncode} out={bad.stdout!r} err={bad.stderr!r}")
+
+        # Defaults stay silent (no diagnostics on normal invocations).
+        default_result, default_data = rpc_snapshot([], {})
+        check(default_data.get("tuiMode") == "regular" and
+              default_data.get("tuiModeEffective") == "regular" and
+              default_data.get("noThemes") is False and default_data.get("themes") == [],
+              f"default theme/tui settings {default_data!r}")
+        check("pi-cpp: themes:" not in default_result.stderr and
+              "pi-cpp: tui:" not in default_result.stderr,
+              f"default invocation must stay silent {default_result.stderr!r}")
+
+        # `=` forms of the value-taking flags are accepted and validated.
+        eq_result, eq_data = rpc_snapshot(
+            [f"--theme={cli_theme}", "--use-theme=eq-theme", "--tui-mode=regular"], {})
+        check(eq_data.get("theme") == "eq-theme" and eq_data.get("tuiMode") == "regular" and
+              eq_data.get("themes") == [cli_theme],
+              f"--flag=value forms {eq_data!r}")
+        check("pi-cpp: themes:" in eq_result.stderr and "--use-theme" in eq_result.stderr,
+              f"--use-theme notice missing {eq_result.stderr!r}")
+
+        # CLI theme/use-theme override settings and record CLI paths after settings.
+        cli_result, cli_data = rpc_snapshot(
+            ["--theme", cli_theme, "--use-theme", "cli-theme"],
+            {"theme": "settings-theme", "themes": [settings_theme], "tuiMode": "regular"})
+        check(cli_data.get("theme") == "cli-theme" and
+              cli_data.get("themes") == [settings_theme, cli_theme],
+              f"CLI theme precedence {cli_data!r}")
+        check("theme runtime is not implemented" in cli_result.stderr and
+              '--use-theme "cli-theme"' in cli_result.stderr and
+              "--theme paths are recorded" in cli_result.stderr,
+              f"theme runtime notice {cli_result.stderr!r}")
+
+        # `--no-themes` disables configured themes but keeps explicit --theme paths.
+        no_result, no_data = rpc_snapshot(
+            ["--no-themes"], {"themes": [settings_theme], "theme": "settings-theme"})
+        check(no_data.get("noThemes") is True and no_data.get("themes") == [] and
+              no_data.get("theme") == "settings-theme",
+              f"--no-themes clears configured themes {no_data!r}")
+        check("--no-themes disables configured themes" in no_result.stderr,
+              f"--no-themes diagnostic {no_result.stderr!r}")
+
+        combo_result, combo_data = rpc_snapshot(
+            ["--no-themes", "--theme", cli_theme, "--use-theme", "explicit-theme"],
+            {"themes": [settings_theme], "theme": "settings-theme"})
+        check(combo_data.get("themes") == [cli_theme] and
+              combo_data.get("theme") == "explicit-theme",
+              f"--no-themes + explicit theme {combo_data!r}")
+        check("explicit --theme paths are still recorded" in combo_result.stderr and
+              '--no-themes disables configured themes; --use-theme "explicit-theme"' in combo_result.stderr,
+              f"--no-themes/--theme relation diagnostic {combo_result.stderr!r}")
+
+        # Missing / non-JSON theme paths are reported, not swallowed.
+        missing_result, missing_data = rpc_snapshot(["--theme", missing_theme], {})
+        check(f"Theme path does not exist: {missing_theme}" in missing_result.stderr and
+              missing_data.get("themes") == [missing_theme],
+              f"missing theme path {missing_result.stderr!r} {missing_data!r}")
+        notjson_result, _ = rpc_snapshot(["--theme", not_json_theme], {})
+        check(f"Theme path is not a JSON file: {not_json_theme}" in notjson_result.stderr,
+              f"non-json theme path {notjson_result.stderr!r}")
+
+        # TUI mode: CLI overrides settings; fullscreen is accepted with fallback notice.
+        regular_result, regular_data = rpc_snapshot(
+            ["--tui-mode", "regular"], {"tuiMode": "fullscreen"})
+        check(regular_data.get("tuiMode") == "regular" and
+              regular_data.get("tuiModeEffective") == "regular",
+              f"--tui-mode regular overrides settings {regular_data!r}")
+        check("pi-cpp: tui:" not in regular_result.stderr,
+              f"CLI regular override should not warn {regular_result.stderr!r}")
+
+        fullscreen_result, fullscreen_data = rpc_snapshot(
+            ["--tui-mode", "fullscreen"], {"tuiMode": "regular"})
+        check(fullscreen_data.get("tuiMode") == "fullscreen" and
+              fullscreen_data.get("tuiModeEffective") == "regular",
+              f"--tui-mode fullscreen fallback state {fullscreen_data!r}")
+        check("pi-cpp: tui:" in fullscreen_result.stderr and
+              "--tui-mode fullscreen is not supported" in fullscreen_result.stderr and
+              "using regular mode" in fullscreen_result.stderr,
+              f"fullscreen fallback diagnostic {fullscreen_result.stderr!r}")
+
+        settings_warn_result, settings_warn_data = rpc_snapshot([], {"tuiMode": "regular"})
+        check(settings_warn_data.get("tuiMode") == "regular" and
+              "pi-cpp: tui:" not in settings_warn_result.stderr,
+              f"settings regular tui mode {settings_warn_data!r}")
+
+        invalid_result, invalid_data = rpc_snapshot([], {"tuiMode": "bogus", "theme": 123})
+        check(invalid_data.get("tuiMode") == "regular" and invalid_data.get("theme") == "",
+              f"invalid settings fallback {invalid_data!r}")
+        check("pi-cpp: settings:" in invalid_result.stderr and
+              "tuiMode" in invalid_result.stderr and "theme" in invalid_result.stderr,
+              f"invalid settings diagnostic {invalid_result.stderr!r}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def test_hide_thinking_and_skill_commands(binary: str, server: MockServer) -> None:
     """`hideThinkingBlock` (default false) and `enableSkillCommands` (default true)."""
     temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-thinking-skills-")
@@ -4879,6 +5226,286 @@ def test_hide_thinking_and_skill_commands(binary: str, server: MockServer) -> No
               f"invalid enableSkillCommands diagnostic {stderr!r}")
         check("skill:demo" in config_ui()[1],
               "invalid enableSkillCommands falls back to true")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_batch_b_settings(binary: str, server: MockServer) -> None:
+    """Batch B settings: doubleEscapeAction, treeFilterMode, warnings, queueMode
+    migration, and one-time diagnostics for unsupported S12 layout/fullscreen keys."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-batch-b-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    base_settings = {"defaultProvider": "mock", "defaultModel": "mock-model"}
+
+    def write_settings(value: dict[str, Any] | None) -> None:
+        merged = dict(base_settings)
+        if value:
+            merged.update(value)
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            json.dump(merged, handle)
+
+    def snapshot(settings: dict[str, Any] | None, extra_args: list[str] | None = None,
+                 cwd: str | None = None,
+                 approve: bool = True) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        write_settings(settings)
+        lines = [
+            json.dumps({"id": "ui", "type": "get_ui_settings"}),
+            json.dumps({"id": "state", "type": "get_state"}),
+        ]
+        approve_args = ["--approve"] if approve else []
+        result = subprocess.run(
+            [binary, "--mode", "rpc", "--agent-dir", agent_dir, "--no-session",
+             *approve_args, "--no-extensions", "--no-mcp", *(extra_args or [])],
+            cwd=cwd or work_dir,
+            input="\n".join(lines) + "\n",
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=60,
+        )
+        check(result.returncode == 0,
+              f"batch-b rpc rc={result.returncode} stderr={result.stderr!r}")
+        ui: dict[str, Any] = {}
+        state: dict[str, Any] = {}
+        for line in result.stdout.splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("type") != "response":
+                continue
+            if record.get("id") == "ui":
+                ui = record.get("data", {})
+            elif record.get("id") == "state":
+                state = record.get("data", {})
+        check(bool(ui) and bool(state), f"batch-b snapshot responses ui={ui!r} state={state!r}")
+        print(f"batch-b settings={settings!r} doubleEscapeAction={ui.get('doubleEscapeAction')!r} "
+              f"treeFilterMode={ui.get('treeFilterMode')!r} warnings={ui.get('warnings')!r} "
+              f"steeringMode={state.get('steeringMode')!r} stderr={result.stderr.strip()!r}")
+        return result.stderr, ui, state
+
+    try:
+        # Defaults.
+        stderr, ui, state = snapshot(None)
+        check(ui.get("doubleEscapeAction") == "tree" and ui.get("treeFilterMode") == "default",
+              f"default S4/S5 values {ui!r}")
+        warnings = ui.get("warnings", {})
+        check(all(warnings.get(key) is True for key in
+                  ("anthropicExtraUsage", "trust", "settings", "packages", "extensions",
+                   "themes", "tui")),
+              f"default warnings {warnings!r}")
+        check(state.get("steeringMode") == "one-at-a-time", f"default steeringMode {state!r}")
+        check(ui.get("fullscreenExitOutput") == "transcript" and
+              ui.get("fullscreenScrollbar") == "auto" and
+              ui.get("fullscreenCopyOnSelect") is True and
+              ui.get("fullscreenWheelScrollLines") == "auto" and
+              ui.get("editorPaddingX") == 0 and ui.get("outputPad") == 1 and
+              ui.get("autocompleteMaxVisible") == 5 and
+              ui.get("showHardwareCursor") is False,
+              f"default S12 values {ui!r}")
+        check("pi-cpp: settings:" not in stderr, f"default settings silent {stderr!r}")
+        check("not supported" not in stderr, f"default has no unsupported notice {stderr!r}")
+
+        # Valid S4/S5/S7/S8/S12 values: queueMode migrates, S12 emits one-time diagnostics.
+        valid_settings = {
+            "doubleEscapeAction": "fork",
+            "treeFilterMode": "all",
+            "queueMode": "all",
+            "warnings": {"anthropicExtraUsage": False, "trust": False, "settings": True},
+            "fullscreenExitOutput": "resume-hint",
+            "fullscreenScrollbar": "hidden",
+            "fullscreenCopyOnSelect": False,
+            "fullscreenWheelScrollLines": 7,
+            "editorPaddingX": 2,
+            "outputPad": 0,
+            "autocompleteMaxVisible": 8,
+            "showHardwareCursor": True,
+        }
+        stderr, ui, state = snapshot(valid_settings)
+        check(ui.get("doubleEscapeAction") == "fork" and ui.get("treeFilterMode") == "all",
+              f"valid S4/S5 applied {ui!r}")
+        check(state.get("steeringMode") == "all",
+              f"queueMode migrated to steeringMode {state!r}")
+        check("queueMode is deprecated; migrated to steeringMode=\"all\"" in stderr,
+              f"queueMode migration diagnostic {stderr!r}")
+        warnings = ui.get("warnings", {})
+        check(warnings.get("anthropicExtraUsage") is False and warnings.get("trust") is False and
+              warnings.get("settings") is True,
+              f"warnings applied {warnings!r}")
+        for key in ("fullscreenExitOutput", "fullscreenScrollbar", "fullscreenCopyOnSelect",
+                    "fullscreenWheelScrollLines", "editorPaddingX", "outputPad",
+                    "autocompleteMaxVisible", "showHardwareCursor"):
+            check(key in stderr and "not supported" in stderr,
+                  f"missing S12 unsupported diagnostic for {key}: {stderr!r}")
+        check(ui.get("fullscreenExitOutput") == "resume-hint" and
+              ui.get("fullscreenScrollbar") == "hidden" and
+              ui.get("fullscreenCopyOnSelect") is False and
+              ui.get("fullscreenWheelScrollLines") == 7 and
+              ui.get("editorPaddingX") == 2 and ui.get("outputPad") == 0 and
+              ui.get("autocompleteMaxVisible") == 8 and
+              ui.get("showHardwareCursor") is True,
+              f"valid S12 values recorded {ui!r}")
+        # `warnings.settings` gates settings diagnostics; here it's true so diagnostics appear.
+        check("pi-cpp: settings:" in stderr, f"settings diagnostics enabled {stderr!r}")
+
+        # Invalid values fall back to defaults with diagnostics.
+        invalid_settings = {
+            "doubleEscapeAction": "bogus",
+            "treeFilterMode": "bogus",
+            "queueMode": "bogus",
+            "warnings": "nope",
+            "fullscreenExitOutput": "bad",
+            "fullscreenScrollbar": "bad",
+            "fullscreenCopyOnSelect": "bad",
+            "fullscreenWheelScrollLines": "bad",
+            "editorPaddingX": "bad",
+            "outputPad": 2,
+            "autocompleteMaxVisible": "bad",
+            "showHardwareCursor": "bad",
+        }
+        stderr, ui, state = snapshot(invalid_settings)
+        check(ui.get("doubleEscapeAction") == "tree" and ui.get("treeFilterMode") == "default",
+              f"invalid S4/S5 fallback {ui!r}")
+        check(state.get("steeringMode") == "one-at-a-time",
+              f"invalid queueMode fallback {state!r}")
+        warnings = ui.get("warnings", {})
+        check(all(value is True for value in warnings.values()), f"invalid warnings fallback {warnings!r}")
+        check(ui.get("fullscreenExitOutput") == "transcript" and
+              ui.get("fullscreenScrollbar") == "auto" and
+              ui.get("fullscreenCopyOnSelect") is True and
+              ui.get("fullscreenWheelScrollLines") == "auto" and
+              ui.get("editorPaddingX") == 0 and ui.get("outputPad") == 1 and
+              ui.get("autocompleteMaxVisible") == 5 and
+              ui.get("showHardwareCursor") is False,
+              f"invalid S12 fallback {ui!r}")
+        for key in ("doubleEscapeAction", "treeFilterMode", "queueMode", "warnings",
+                    "fullscreenExitOutput", "fullscreenScrollbar", "fullscreenCopyOnSelect",
+                    "fullscreenWheelScrollLines", "editorPaddingX", "outputPad",
+                    "autocompleteMaxVisible", "showHardwareCursor"):
+            check(key in stderr, f"missing invalid diagnostic for {key}: {stderr!r}")
+        check("pi-cpp: settings:" in stderr, f"invalid settings diagnostics {stderr!r}")
+
+        # Valid key + invalid queueMode: steeringMode wins and queueMode is rejected.
+        stderr, ui, state = snapshot({"steeringMode": "all", "queueMode": "one-at-a-time"})
+        check(state.get("steeringMode") == "all" and "queueMode is deprecated" in stderr,
+              f"queueMode ignored when steeringMode set: state={state!r} stderr={stderr!r}")
+        check(not any("using one-at-a-time" in line for line in stderr.splitlines()),
+              f"steeringMode should not fall back: {stderr!r}")
+
+        # warnings.settings=false suppresses startup settings diagnostics.
+        stderr, ui, _ = snapshot({
+            "warnings": {"settings": False, "trust": True},
+            "treeFilterMode": "bogus",
+        })
+        check("pi-cpp: settings:" not in stderr,
+              f"warnings.settings=false should suppress settings warnings {stderr!r}")
+        check(any("treeFilterMode" in item for item in ui.get("settingsDiagnostics", [])),
+              f"settingsDiagnostics still exposed via get_ui_settings {ui.get('settingsDiagnostics')!r}")
+
+        # Trust diagnostics (and TUI-mode diagnostics) obey warning switches.
+        untrusted_work = os.path.join(temp, "untrusted")
+        os.makedirs(os.path.join(untrusted_work, ".pi", "skills", "demo"), exist_ok=True)
+        with open(os.path.join(untrusted_work, ".pi", "skills", "demo", "SKILL.md"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("---\nname: demo\ndescription: demo\n---\nDemo.\n")
+        trust_stderr, _, _ = snapshot({"warnings": {"settings": False}}, cwd=untrusted_work,
+                                      approve=False)
+        check("pi-cpp: trust:" in trust_stderr,
+              f"default trust diagnostics expected {trust_stderr!r}")
+        trust_muted, _, _ = snapshot({"warnings": {"trust": False, "settings": False}},
+                                      cwd=untrusted_work, approve=False)
+        check("pi-cpp: trust:" not in trust_muted,
+              f"warnings.trust=false should suppress trust warnings {trust_muted!r}")
+        tui_muted, _, _ = snapshot({"tuiMode": "fullscreen",
+                                    "warnings": {"tui": False, "settings": False}})
+        check("pi-cpp: tui:" not in tui_muted,
+              f"warnings.tui=false should suppress tui warnings {tui_muted!r}")
+        tui_default, _, _ = snapshot({"tuiMode": "fullscreen",
+                                      "warnings": {"settings": False}})
+        check("pi-cpp: tui:" in tui_default,
+              f"default warnings should show tui notice {tui_default!r}")
+
+        # Live update_settings for S4/S5/S7/S8 and S12 validation/diagnostics.
+        write_settings({"steeringMode": "one-at-a-time"})
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--approve", "--no-extensions", "--no-mcp"])
+        try:
+            r = response_for(rpc, {
+                "id": "b-set1", "type": "update_settings",
+                "patch": {"doubleEscapeAction": "fork", "treeFilterMode": "no-tools",
+                          "warnings": {"trust": False, "settings": False}},
+            })
+            data = r.get("data", {})
+            check(r.get("success") is True and
+                  data.get("doubleEscapeAction") == "fork" and
+                  data.get("treeFilterMode") == "no-tools" and
+                  data.get("warnings", {}).get("trust") is False and
+                  data.get("warnings", {}).get("settings") is False,
+                  f"live update S4/S5/S7 {r!r}")
+            print(f"batch-b update settings: doubleEscapeAction={data.get('doubleEscapeAction')!r} "
+                  f"treeFilterMode={data.get('treeFilterMode')!r} warnings={data.get('warnings')!r}")
+            ui = response_for(rpc, {"id": "b-ui1", "type": "get_ui_settings"}).get("data", {})
+            check(ui.get("doubleEscapeAction") == "fork" and
+                  ui.get("treeFilterMode") == "no-tools" and
+                  ui.get("warnings", {}).get("trust") is False,
+                  f"live update reflected in get_ui_settings {ui!r}")
+
+            r = response_for(rpc, {"id": "b-q1", "type": "update_settings",
+                                   "patch": {"queueMode": "all"}})
+            data = r.get("data", {})
+            check(r.get("success") is True and data.get("steeringMode") == "all",
+                  f"update queueMode migrated {r!r}")
+            check(any("migrated to steeringMode" in item
+                      for item in data.get("updateDiagnostics", [])),
+                  f"update queueMode diagnostics {data.get('updateDiagnostics')!r}")
+            state = response_for(rpc, {"id": "b-state", "type": "get_state"}).get("data", {})
+            check(state.get("steeringMode") == "all", f"state steeringMode after queueMode {state!r}")
+            persisted = json.load(open(settings_path, encoding="utf-8"))
+            check(persisted.get("steeringMode") == "all" and "queueMode" not in persisted,
+                  f"persisted queueMode migration {persisted!r}")
+
+            r = response_for(rpc, {
+                "id": "b-s12", "type": "update_settings",
+                "patch": {"editorPaddingX": 3, "outputPad": 0, "showHardwareCursor": True,
+                          "fullscreenScrollbar": "always"},
+            })
+            data = r.get("data", {})
+            check(r.get("success") is True and data.get("editorPaddingX") == 3 and
+                  data.get("outputPad") == 0 and data.get("showHardwareCursor") is True and
+                  data.get("fullscreenScrollbar") == "always",
+                  f"update S12 values recorded {r!r}")
+            diags = data.get("updateDiagnostics", [])
+            check(sum(1 for item in diags if "not supported" in item) == 4,
+                  f"update S12 diagnostics {diags!r}")
+            print(f"batch-b update S12: diagnostics={diags!r} "
+                  f"editorPaddingX={data.get('editorPaddingX')!r} outputPad={data.get('outputPad')!r}")
+            summary = response_for(rpc, {"id": "b-settings", "type": "prompt",
+                                         "message": "/settings"}).get("data", {})
+            check(any("editorPaddingX is not supported" in item
+                      for item in summary.get("settingsDiagnostics", [])),
+                  f"/settings summary exposes settingsDiagnostics {summary.get('settingsDiagnostics')!r}")
+
+            for bad_id, bad_patch, key in (
+                ("b-bad1", {"doubleEscapeAction": "bogus"}, "doubleEscapeAction"),
+                ("b-bad2", {"treeFilterMode": "bogus"}, "treeFilterMode"),
+                ("b-bad3", {"warnings": "nope"}, "warnings"),
+                ("b-bad4", {"warnings": {"trust": "yes"}}, "warnings"),
+                ("b-bad5", {"queueMode": "bogus"}, "queueMode"),
+                ("b-bad6", {"editorPaddingX": "x"}, "editorPaddingX"),
+                ("b-bad7", {"outputPad": 2}, "outputPad"),
+                ("b-bad8", {"showHardwareCursor": "yes"}, "showHardwareCursor"),
+            ):
+                r = response_for(rpc, {"id": bad_id, "type": "update_settings",
+                                       "patch": bad_patch})
+                check(r.get("success") is False and key in r.get("error", ""),
+                      f"invalid patch {bad_patch!r} -> {r!r}")
+        finally:
+            rpc.close()
     finally:
         shutil.rmtree(temp, ignore_errors=True)
 
@@ -10855,9 +11482,176 @@ def test_tui_external_editor_and_commands(binary: str, server: MockServer) -> No
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def test_tui_settings_batch_b(binary: str, server: MockServer) -> None:
+    """TUI behavior for doubleEscapeAction, treeFilterMode and /settings rows."""
+    import pty
+
+    temp = tempfile.mkdtemp(prefix="pi-cpp-tui-batch-b-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    with open(settings_path, encoding="utf-8") as handle:
+        base_settings = json.load(handle)
+
+    def spawn(settings: dict[str, Any] | None):
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            json.dump({**base_settings, **(settings or {})}, handle)
+        master, slave = pty.openpty()
+        env = dict(os.environ, TERM="xterm-256color")
+        proc = subprocess.Popen(
+            [binary, "--agent-dir", agent_dir, "--no-extensions", "--no-mcp"],
+            cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+        os.close(slave)
+        output = bytearray()
+
+        def drain(seconds: float = 0.15) -> None:
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.05)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                output.extend(chunk)
+
+        def wait_for(text: str, timeout: float = 10.0, label: str = "") -> bool:
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                drain(0.1)
+                if text in output.decode("utf-8", "replace"):
+                    return True
+            print(f"TUI batch-b wait_for FAILED needle={text!r} label={label!r} "
+                  f"tail={bytes(output)[-800:]!r}", file=sys.stderr)
+            return False
+
+        def wait_for_idle(timeout: float = 10.0) -> bool:
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                drain(0.1)
+                text = output.decode("utf-8", "replace")
+                if text.rfind("idle ") > text.rfind("streaming "):
+                    return True
+            print(f"TUI batch-b wait_for_idle FAILED tail={bytes(output)[-800:]!r}",
+                  file=sys.stderr)
+            return False
+
+        return master, proc, output, drain, wait_for, wait_for_idle
+
+    def quit_tui(master, proc, drain) -> None:
+        try:
+            os.write(master, b"\x03")
+            drain(0.2)
+            os.write(master, b"\x03")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            check(False, "TUI batch-b did not exit after Ctrl+C")
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        check(proc.returncode == 0, f"TUI batch-b exit code {proc.returncode}")
+
+    def double_escape(master, drain) -> None:
+        os.write(master, b"\x1b")
+        drain(0.12)
+        os.write(master, b"\x1b")
+        drain(0.12)
+
+    try:
+        # doubleEscapeAction=tree opens the tree selector; treeFilterMode=user-only
+        # starts in the [user] filter, and ctrl+l (labeled-only) yields an empty view.
+        master, proc, output, drain, wait_for, wait_for_idle = spawn(
+            {"doubleEscapeAction": "tree", "treeFilterMode": "user-only"})
+        try:
+            check(wait_for("pi-cpp"), f"TUI batch-b start {bytes(output)[-500:]!r}")
+            os.write(master, b"TREE_FILTER_PROMPT\r")
+            check(wait_for("pong", 10.0, "tree prompt response"),
+                  f"TUI batch-b prompt {bytes(output)[-800:]!r}")
+            drain(0.6)
+            double_escape(master, drain)
+            check(wait_for("Session Tree [user]", 10.0, "double escape tree filter"),
+                  f"TUI double-escape tree {bytes(output)[-1000:]!r}")
+            check(wait_for("user: TREE_FILTER_PROMPT", 10.0, "tree filtered user entry"),
+                  f"TUI tree user entry {bytes(output)[-1000:]!r}")
+            os.write(master, b"\x0c")  # ctrl+l: app.tree.filter.labeledOnly
+            check(wait_for("No entries found", 10.0, "tree labeled-only empty"),
+                  f"TUI tree labeled-only filter {bytes(output)[-1000:]!r}")
+            print("TUI batch-b doubleEscape=tree treeFilterMode=user-only ok")
+        finally:
+            quit_tui(master, proc, drain)
+
+        # doubleEscapeAction=fork opens the fork selector.
+        master, proc, output, drain, wait_for, wait_for_idle = spawn(
+            {"doubleEscapeAction": "fork"})
+        try:
+            check(wait_for("pi-cpp"), f"TUI batch-b fork start {bytes(output)[-500:]!r}")
+            os.write(master, b"FORK_PROMPT\r")
+            check(wait_for("pong", 10.0, "fork prompt response"),
+                  f"TUI batch-b fork prompt {bytes(output)[-800:]!r}")
+            drain(0.6)
+            double_escape(master, drain)
+            check(wait_for("Fork from User Message", 10.0, "double escape fork"),
+                  f"TUI double-escape fork {bytes(output)[-1000:]!r}")
+            print("TUI batch-b doubleEscape=fork ok")
+        finally:
+            quit_tui(master, proc, drain)
+
+        # doubleEscapeAction=none does nothing; /settings shows S4/S5/S7/S12 rows.
+        master, proc, output, drain, wait_for, wait_for_idle = spawn({
+            "doubleEscapeAction": "none",
+            "treeFilterMode": "no-tools",
+            "warnings": {"trust": False},
+            "editorPaddingX": 2,
+        })
+        try:
+            check(wait_for("pi-cpp"), f"TUI batch-b none start {bytes(output)[-500:]!r}")
+            double_escape(master, drain)
+            drain(0.3)
+            text = output.decode("utf-8", "replace")
+            check("Session Tree" not in text and "Fork from User Message" not in text,
+                  f"TUI double-escape none should do nothing {bytes(output)[-1000:]!r}")
+            os.write(master, b"/settings\r")
+            check(wait_for("Effective Settings", 10.0, "/settings panel"),
+                  f"TUI batch-b settings panel {bytes(output)[-800:]!r}")
+            for _ in range(2):
+                os.write(master, b"\x1b[6~")  # pageDown
+                drain(0.2)
+            check(wait_for("Double-escape action: none", 10.0, "S4 settings row"),
+                  f"TUI batch-b S4 row {bytes(output)[-1500:]!r}")
+            check(wait_for("Tree filter mode: no-tools", 10.0, "S5 settings row"),
+                  f"TUI batch-b S5 row {bytes(output)[-1500:]!r}")
+            check(wait_for("Warning: trust: false", 10.0, "S7 warning row"),
+                  f"TUI batch-b S7 row {bytes(output)[-1500:]!r}")
+            for _ in range(8):
+                os.write(master, b"\x1b[6~")  # pageDown
+                drain(0.15)
+            check(wait_for("editorPaddingX: 2", 10.0, "S12 row"),
+                  f"TUI batch-b S12 row {bytes(output)[-1500:]!r}")
+            check(wait_for("editorPaddingX is not supported", 10.0, "S12 diagnostic row"),
+                  f"TUI batch-b S12 diagnostic {bytes(output)[-1500:]!r}")
+            print("TUI batch-b doubleEscape=none and /settings rows ok")
+        finally:
+            quit_tui(master, proc, drain)
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def test_tui_bridge(binary: str, server: MockServer) -> None:
     import fcntl
     import pty
+    import re
     import termios
     import struct
 
@@ -10980,6 +11774,58 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
     )
     os.close(slave)
     output = bytearray()
+    test_started = time.time()
+    wait_history: list[dict[str, Any]] = []
+    notice_markers = [
+        "Effective Settings",
+        "Enter edits; changes are saved",
+        "Saving setting...",
+        "Settings updated.",
+        "Loading MCP status...",
+        "No MCP servers connected",
+        "Copied last assistant message",
+        "Exported md:",
+        "Session HTML exported:",
+        "Bug report written to:",
+        "Saved trust decision:",
+        "Fork from User Message",
+        "Prompt History",
+    ]
+    notice_seen: list[dict[str, Any]] = []
+    seen_markers: set[str] = set()
+    recent_text = ""
+
+    def strip_ansi(text: str) -> str:
+        return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+
+    def scan_notices(data: bytes) -> None:
+        nonlocal recent_text
+        recent_text = (recent_text + data.decode("utf-8", "replace"))[-4096:]
+        now = time.time() - test_started
+        for marker in notice_markers:
+            if marker not in seen_markers and marker in recent_text:
+                seen_markers.add(marker)
+                notice_seen.append({"t": round(now, 3), "notice": marker})
+
+    def tui_diagnostics() -> str:
+        screen = strip_ansi(bytes(output).decode("utf-8", "replace"))
+        tail = screen[-2500:]
+        return json.dumps(
+            {
+                "elapsed_s": round(time.time() - test_started, 3),
+                "wait_history": wait_history[-12:],
+                "wait_elapsed_ms": [entry["elapsed_ms"] for entry in wait_history[-12:]],
+                "notices_seen": notice_seen,
+                "key_state": {
+                    "settings_selector_visible": "Effective Settings" in tail,
+                    "mcp_loading_seen": "Loading MCP status..." in screen,
+                    "mcp_empty_notice_seen": "No MCP servers connected" in screen,
+                    "prompt_visible": "Message or /command" in tail,
+                },
+                "last_screen_tail": tail,
+            },
+            ensure_ascii=False,
+        )
 
     def drain(timeout: float) -> None:
         end = time.time() + timeout
@@ -10994,24 +11840,75 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
             if not data:
                 break
             output.extend(data)
+            scan_notices(data)
 
-    def wait_for(needle_text: str, timeout: float) -> bool:
-        end = time.time() + timeout
+    def wait_for(needle_text: str, timeout: float, label: str = "") -> bool:
+        started = time.time()
+        end = started + timeout
+        found = False
         while time.time() < end:
             if needle_text.encode("utf-8") in bytes(output):
+                found = True
+                break
+            drain(0.1)
+        if not found:
+            found = needle_text.encode("utf-8") in bytes(output)
+        elapsed = time.time() - started
+        wait_history.append({
+            "needle": needle_text,
+            "label": label or needle_text[:32],
+            "found": found,
+            "elapsed_ms": round(elapsed * 1000, 1),
+        })
+        if not found:
+            print(f"TUI wait_for FAILED needle={needle_text!r} label={label!r} "
+                  f"timeout={timeout:.1f}s waited={elapsed:.3f}s", file=sys.stderr)
+            print(f"TUI diagnostics: {tui_diagnostics()}", file=sys.stderr)
+        return found
+
+    def wait_for_response(needle_text: str, timeout: float, label: str = "") -> bool:
+        """Wait for a streamed assistant text and then for the TUI footer to
+        report `idle` after it (previous turn settled) before sending the next prompt."""
+        if not wait_for(needle_text, timeout, label):
+            return False
+        response_at = bytes(output).find(needle_text.encode("utf-8"))
+        started = time.time()
+        end = started + timeout
+        while time.time() < end:
+            segment = bytes(output)[response_at:]
+            idle_pos = segment.rfind(b"idle ")
+            streaming_pos = segment.rfind(b"streaming ")
+            if idle_pos >= 0 and idle_pos > streaming_pos:
+                wait_history.append({
+                    "needle": "<idle>",
+                    "label": f"idle after {label or needle_text}",
+                    "found": True,
+                    "elapsed_ms": round((time.time() - started) * 1000, 1),
+                })
                 return True
             drain(0.1)
-        return needle_text.encode("utf-8") in bytes(output)
+        wait_history.append({
+            "needle": "<idle>",
+            "label": f"idle after {label or needle_text}",
+            "found": False,
+            "elapsed_ms": round((time.time() - started) * 1000, 1),
+        })
+        print(f"TUI wait_for_response FAILED idle after needle={needle_text!r} "
+              f"label={label!r} waited={time.time() - started:.3f}s", file=sys.stderr)
+        print(f"TUI diagnostics: {tui_diagnostics()}", file=sys.stderr)
+        return False
 
     try:
         check(wait_for("pi-cpp", 10.0), f"TUI startup banner: {bytes(output)[:300]!r}")
         os.write(master, b"TUIHELLO\r")
-        check(wait_for("pong", 10.0), f"TUI prompt streamed response: {bytes(output)[-800:]!r}")
+        check(wait_for_response("pong", 10.0, "TUIHELLO pong"),
+              f"TUI prompt streamed response: {bytes(output)[-800:]!r}")
 
         os.write(master, b"/help\r")
         check(wait_for("/status", 10.0), f"TUI slash /help response: {bytes(output)[-800:]!r}")
         os.write(master, b"/settings\r")
-        check(wait_for("Effective Settings", 10.0), f"TUI /settings panel: {bytes(output)[-800:]!r}")
+        check(wait_for("Effective Settings", 10.0, "/settings panel"),
+              f"TUI /settings panel: {bytes(output)[-800:]!r}")
         check(wait_for("Auto-compact:", 10.0), f"TUI /settings editable rows: {bytes(output)[-800:]!r}")
         check(wait_for("Hide thinking block:", 10.0),
               f"TUI /settings hideThinkingBlock row: {bytes(output)[-800:]!r}")
@@ -11020,7 +11917,8 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
         # Edit Auto-compact (third editable row): toggle false, then true (persisted).
         settings_path = os.path.join(agent_dir, "settings.json")
         os.write(master, b"\x1b[B\x1b[B\r")
-        check(wait_for("Settings updated.", 10.0), f"TUI /settings update notice: {bytes(output)[-800:]!r}")
+        check(wait_for("Settings updated.", 10.0, "/settings update notice"),
+              f"TUI /settings update notice: {bytes(output)[-800:]!r}")
         deadline = time.time() + 5
         compaction_value = None
         while time.time() < deadline:
@@ -11048,7 +11946,8 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
         os.write(master, b"\x1b")
         drain(0.3)
         os.write(master, b"/mcp\r")
-        check(wait_for("No MCP servers connected", 10.0), f"TUI /mcp notice: {bytes(output)[-800:]!r}")
+        check(wait_for("No MCP servers connected", 10.0, "/mcp notice"),
+              f"TUI /mcp notice: {bytes(output)[-800:]!r}")
         os.write(master, b"/copy\r")
         check(wait_for("Copied last assistant message", 10.0), f"TUI /copy notice: {bytes(output)[-800:]!r}")
         os.write(master, b"/export md\r")
@@ -11147,19 +12046,23 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
 
         # Multiline input via Ctrl+J and Shift+Enter (CSI-u).
         os.write(master, b"TUI_MULTILINE\nSECOND\r")
-        check(wait_for("multiline ok", 10.0), f"TUI Ctrl+J multiline: {bytes(output)[-800:]!r}")
+        check(wait_for_response("multiline ok", 10.0, "TUI Ctrl+J multiline"),
+              f"TUI Ctrl+J multiline: {bytes(output)[-800:]!r}")
         os.write(master, b"TUI_SHIFT_A\x1b[13;2uTUI_SHIFT_B\r")
-        check(wait_for("shift newline ok", 10.0), f"TUI Shift+Enter multiline: {bytes(output)[-800:]!r}")
+        check(wait_for_response("shift newline ok", 10.0, "TUI Shift+Enter multiline"),
+              f"TUI Shift+Enter multiline: {bytes(output)[-800:]!r}")
         # Bracketed paste preserves embedded newlines without submitting.
         os.write(master, b"\x1b[200~TUI_PASTE\nLINE2\x1b[201~\r")
-        check(wait_for("paste ok", 10.0), f"TUI bracketed paste: {bytes(output)[-800:]!r}")
+        check(wait_for_response("paste ok", 10.0, "TUI bracketed paste"),
+              f"TUI bracketed paste: {bytes(output)[-800:]!r}")
         # Mouse wheel and page keys scroll the transcript without breaking input.
         os.write(master, b"\x1b[<64;10;10M\x1b[<64;10;10M\x1b[<65;10;10M\x1b[5~\x1b[6~")
         drain(0.2)
 
         # Basic Markdown rendering.
         os.write(master, b"TUI_MARKDOWN\r")
-        check(wait_for("Markdown Heading", 10.0), f"TUI markdown heading: {bytes(output)[-800:]!r}")
+        check(wait_for_response("Markdown Heading", 10.0, "TUI markdown"),
+              f"TUI markdown heading: {bytes(output)[-800:]!r}")
         check(wait_for("bullet item", 10.0), f"TUI markdown bullet: {bytes(output)[-800:]!r}")
         check(wait_for("code sample", 10.0), f"TUI markdown code: {bytes(output)[-800:]!r}")
         check(b"```" not in bytes(output), "TUI markdown fences should be hidden")
@@ -11248,8 +12151,12 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
                     native_proc.wait(timeout=3)
 
         # Tree navigation with branch summary selector (no summary, then custom).
-        # Move up twice to pick an assistant/metadata entry (user messages
-        # intentionally prefill the editor with their text).
+        # Add a fresh turn so the default tree filter (upstream: hides metadata
+        # and tool-call-only assistant entries) still has assistant entries to
+        # move up to without selecting a user message.
+        os.write(master, b"P03_MSG\r")
+        check(wait_for_response("MSG_ORIG", 10.0, "branch summary base prompt"),
+              f"TUI branch summary base prompt: {bytes(output)[-800:]!r}")
         os.write(master, b"/tree\r")
         drain(0.5)
         os.write(master, b"\x1b[A")
@@ -13272,6 +14179,99 @@ def test_cli_sessions_and_file_args(binary: str, server: MockServer) -> None:
     finally:
         shutil.rmtree(temp, ignore_errors=True)
 
+
+
+def test_nested_tool_calls(binary: str, server: MockServer) -> None:
+    """A1: ctx.executeTool() calls carry parentToolCallId and land in nestedCalls."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-nested-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi", "extensions", "nested-ext")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    source = '''
+export default function (pi) {
+  pi.registerTool({
+    name: "nest_leaf", label: "Nest Leaf", description: "leaf", parameters: { type: "object" },
+    execute: async (id, params) => ({ content: [{ type: "text", text: "leaf:" + String((params || {}).v || "") }] }),
+  });
+  pi.registerTool({
+    name: "nest_parent", label: "Nest Parent", description: "parent", parameters: { type: "object" },
+    execute: async (id, params, signal, onUpdate, ctx) => {
+      const textOf = (r) => (r && r.content ? r.content : [])
+        .map((b) => b && b.type === "text" ? String(b.text || "") : "").join("");
+      const a = await ctx.executeTool("nest_leaf", { v: "a" });
+      const b = await ctx.executeTool("nest_leaf", { v: "b" });
+      return { content: [{ type: "text", text: "parent:" + textOf(a) + "|" + textOf(b) }] };
+    },
+  });
+}
+'''
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(source)
+    with open(os.path.join(ext_dir, "package.json"), "w", encoding="utf-8") as handle:
+        json.dump({"name": "nested-ext", "pi": {"extensions": ["index.js"]}}, handle)
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False, extra_args=["--approve"])
+    try:
+        events = prompt_and_collect(rpc, "nest1", "NESTEDCALLS")
+
+        # Nested calls emit tool_execution_* events carrying parentToolCallId,
+        # with ids of the form `<parent>/<n>`.
+        starts = [e for e in events
+                  if e.get("type") == "tool_execution_start" and e.get("parentToolCallId")]
+        ends = [e for e in events
+                if e.get("type") == "tool_execution_end" and e.get("parentToolCallId")]
+        check(len(starts) == 2, f"nested tool_execution_start count {len(starts)}: {starts!r}")
+        check(len(ends) == 2, f"nested tool_execution_end count {len(ends)}: {ends!r}")
+        for event in starts + ends:
+            check(event.get("parentToolCallId") == "call_nest_parent",
+                  f"nested parentToolCallId {event!r}")
+            check(event.get("toolName") == "nest_leaf", f"nested toolName {event!r}")
+        ids = sorted(str(e.get("toolCallId")) for e in starts)
+        check(ids == ["call_nest_parent/1", "call_nest_parent/2"],
+              f"nested tool call ids {ids!r}")
+
+        # The model-issued call itself carries no parent id.
+        parent_starts = [e for e in events
+                         if e.get("type") == "tool_execution_start"
+                         and e.get("toolCallId") == "call_nest_parent"]
+        check(len(parent_starts) == 1, f"parent start count {len(parent_starts)}")
+        if parent_starts:
+            check(not parent_starts[0].get("parentToolCallId"),
+                  f"parent call must not carry parentToolCallId {parent_starts[0]!r}")
+
+        # The parent tool result message records the nested calls.
+        response = response_for(rpc, {"id": "nest_msgs", "type": "get_messages"})
+        messages = response.get("data", {}).get("messages", [])
+        parent_result = next((m for m in messages
+                              if isinstance(m, dict) and m.get("role") == "toolResult"
+                              and m.get("toolCallId") == "call_nest_parent"), None)
+        check(parent_result is not None, f"parent tool result message missing: {messages!r}")
+        if parent_result is not None:
+            nested = parent_result.get("nestedCalls")
+            check(isinstance(nested, dict), f"nestedCalls missing on parent result {parent_result!r}")
+            if isinstance(nested, dict):
+                calls = nested.get("calls", [])
+                check(len(calls) == 2, f"nestedCalls.calls length {len(calls)}: {nested!r}")
+                check(nested.get("complete") is True, f"nestedCalls.complete {nested!r}")
+                if len(calls) == 2:
+                    check(calls[0].get("id") == "call_nest_parent/1", f"nested id 0 {calls[0]!r}")
+                    check(calls[0].get("name") == "nest_leaf", f"nested name 0 {calls[0]!r}")
+                    check(calls[0].get("status") == "ok", f"nested status 0 {calls[0]!r}")
+                    check(calls[0].get("arguments") == {"v": "a"}, f"nested args 0 {calls[0]!r}")
+                    check(calls[1].get("id") == "call_nest_parent/2", f"nested id 1 {calls[1]!r}")
+
+        # Nested calls never appear as transcript messages of their own.
+        nested_messages = [m for m in messages
+                           if isinstance(m, dict) and m.get("role") == "toolResult"
+                           and "/" in str(m.get("toolCallId", ""))]
+        check(not nested_messages, f"nested calls leaked into transcript: {nested_messages!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("nested tool calls ok")
 
 
 def test_pi_ext_advanced(binary: str, server: MockServer) -> None:
@@ -15713,6 +16713,535 @@ def test_mcp_p0_7(binary: str, server: MockServer) -> None:
     print("mcp p0-7 ok")
 
 
+def test_tui_scoped_models_actions(binary: str, server: MockServer) -> None:
+    """/scoped-models: search filter, enableAll/clearAll/toggleProvider/reorder and save."""
+    import pty
+
+    temp = tempfile.mkdtemp(prefix="pi-cpp-tui-scoped-models-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+
+    def model_entry(model_id: str, name: str) -> dict[str, Any]:
+        return {
+            "id": model_id,
+            "name": name,
+            "api": "openai-completions",
+            "reasoning": False,
+            "contextWindow": 200000,
+            "maxTokens": 1000,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "type": "chat",
+        }
+
+    models = {
+        "providers": {
+            "alpha": {
+                "name": "Alpha",
+                "baseUrl": f"http://127.0.0.1:{server.port}/v1",
+                "api": "openai-completions",
+                "authScheme": "bearer",
+                "models": [model_entry("a1", "Alpha One"), model_entry("a2", "Alpha Two")],
+            },
+            "beta": {
+                "name": "Beta",
+                "baseUrl": f"http://127.0.0.1:{server.port}/v1",
+                "api": "openai-completions",
+                "authScheme": "bearer",
+                "models": [model_entry("b1", "Beta One")],
+            },
+        }
+    }
+    with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+    with open(os.path.join(agent_dir, "auth.json"), "w", encoding="utf-8") as handle:
+        json.dump({
+            "alpha": {"type": "api_key", "key": "test-key"},
+            "beta": {"type": "api_key", "key": "test-key"},
+        }, handle)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    with open(settings_path, "w", encoding="utf-8") as handle:
+        json.dump({
+            "defaultProvider": "alpha",
+            "defaultModel": "a1",
+            "steeringMode": "one-at-a-time",
+        }, handle)
+
+    master, slave = pty.openpty()
+    env = dict(os.environ, TERM="xterm-256color")
+    proc = subprocess.Popen(
+        [binary, "--agent-dir", agent_dir, "--no-session", "--no-extensions", "--no-mcp"],
+        cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    output = bytearray()
+
+    def drain(seconds: float = 0.15) -> None:
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            output.extend(chunk)
+
+    def wait_for(text: str, timeout: float = 10.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            drain(0.1)
+            if text in output.decode("utf-8", "replace"):
+                return True
+        return False
+
+    def mark() -> int:
+        drain(0.1)
+        return len(output)
+
+    def wait_since(text: str, since: int, timeout: float = 10.0) -> bool:
+        needle = text.encode("utf-8")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            drain(0.1)
+            if needle in bytes(output)[since:]:
+                return True
+        return False
+
+    try:
+        check(wait_for("pi-cpp"), f"TUI start {bytes(output)[-500:]!r}")
+        os.write(master, b"/scoped-models\r")
+        check(wait_for("Enable Models for Cycling"), f"selector {bytes(output)[-800:]!r}")
+        check(wait_for("[x] alpha/a1") and wait_for("[x] alpha/a2") and wait_for("[x] beta/b1"),
+              f"all models listed {bytes(output)[-1200:]!r}")
+        check(wait_for("showing 3/3") and wait_for("3/3 enabled"),
+              f"initial counters {bytes(output)[-800:]!r}")
+
+        # Search filter narrows the visible list.
+        since = mark()
+        os.write(master, b"b1")
+        check(wait_since("Search: b1", since) and wait_since("showing 1/3", since),
+              f"search filter {bytes(output)[-800:]!r}")
+        since = mark()
+        os.write(master, b"\x7f\x7f")
+        check(wait_since("showing 3/3", since), f"search cleared {bytes(output)[-800:]!r}")
+
+        # Ctrl+X clears every model, Ctrl+A enables them again.
+        since = mark()
+        os.write(master, b"\x18")
+        check(wait_since("0/3 enabled", since), f"clear all {bytes(output)[-800:]!r}")
+        since = mark()
+        os.write(master, b"\x01")
+        check(wait_since("3/3 enabled", since), f"enable all {bytes(output)[-800:]!r}")
+
+        # Ctrl+P toggles every model of the selected provider (alpha).
+        since = mark()
+        os.write(master, b"\x10")
+        check(wait_since("1/3 enabled", since), f"toggle provider {bytes(output)[-800:]!r}")
+        since = mark()
+        os.write(master, b"\x10")
+        check(wait_since("3/3 enabled", since), f"toggle provider back {bytes(output)[-800:]!r}")
+
+        # Disable the last model, then reorder the remaining ones.
+        since = mark()
+        os.write(master, b"\x1b[B")
+        os.write(master, b"\x1b[B")
+        os.write(master, b"\r")
+        check(wait_since("2/3 enabled", since), f"toggle one model {bytes(output)[-800:]!r}")
+        since = mark()
+        os.write(master, b"\x1b[A")
+        os.write(master, b"\x1b[1;3A")
+        check(wait_since("2/3 enabled", since), f"reorder {bytes(output)[-800:]!r}")
+
+        # Ctrl+S persists the selection to the settings file.
+        since = mark()
+        os.write(master, b"\x13")
+        check(wait_since("Model selection saved to settings", since),
+              f"save notice {bytes(output)[-800:]!r}")
+        drain(0.8)
+        with open(settings_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        check(saved.get("enabledModels") == ["alpha/a2", "alpha/a1"],
+              f"persisted scoped models {saved.get('enabledModels')!r}")
+
+        os.write(master, b"\x1b")
+        drain(0.3)
+    finally:
+        try:
+            os.write(master, b"\x03")
+            drain(0.2)
+            os.write(master, b"\x03")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_tui_clipboard_image_paste(binary: str, server: MockServer) -> None:
+    """Ctrl+V pastes a clipboard image through the shared image pipeline."""
+    import pty
+
+    temp = tempfile.mkdtemp(prefix="pi-cpp-tui-clipboard-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    bin_dir = os.path.join(temp, "bin")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    os.makedirs(bin_dir)
+    write_config(agent_dir, server.port)
+
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    png_path = os.path.join(temp, "clip.png")
+    with open(png_path, "wb") as handle:
+        handle.write(png)
+    # Fake `xclip` so the paste path is exercised without a real X server.
+    fake_xclip = os.path.join(bin_dir, "xclip")
+    with open(fake_xclip, "w", encoding="utf-8") as handle:
+        handle.write(
+            "#!/bin/sh\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$arg\" = \"TARGETS\" ]; then\n"
+            "    printf 'TARGETS\\nimage/png\\nUTF8_STRING\\n'\n"
+            "    exit 0\n"
+            "  fi\n"
+            "  if [ \"$arg\" = \"image/png\" ]; then\n"
+            "    cat " + png_path + "\n"
+            "    exit 0\n"
+            "  fi\n"
+            "  if [ \"$arg\" = \"text/uri-list\" ]; then exit 1; fi\n"
+            "done\n"
+            "printf 'clipboard text'\n")
+    os.chmod(fake_xclip, 0o755)
+
+    master, slave = pty.openpty()
+    env = dict(os.environ, TERM="xterm-256color")
+    env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+    proc = subprocess.Popen(
+        [binary, "--agent-dir", agent_dir, "--no-session", "--no-extensions", "--no-mcp"],
+        cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    output = bytearray()
+
+    def drain(seconds: float = 0.15) -> None:
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            output.extend(chunk)
+
+    def wait_for(text: str, timeout: float = 10.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            drain(0.1)
+            if text in output.decode("utf-8", "replace"):
+                return True
+        return False
+
+    try:
+        check(wait_for("pi-cpp"), f"TUI start {bytes(output)[-500:]!r}")
+        os.write(master, b"\x16")  # Ctrl+V
+        check(wait_for("pi-clipboard-"), f"clipboard image pasted {bytes(output)[-800:]!r}")
+        pasted = ""
+        for candidate in os.listdir(tempfile.gettempdir()):
+            if candidate.startswith("pi-clipboard-") and candidate.endswith(".png"):
+                pasted = os.path.join(tempfile.gettempdir(), candidate)
+                break
+        check(bool(pasted) and os.path.exists(pasted),
+              f"pasted image written {pasted!r}")
+        if pasted and os.path.exists(pasted):
+            with open(pasted, "rb") as handle:
+                check(handle.read() == png, "pasted image bytes preserved")
+        # Terminal inline image paste (iTerm2 OSC 1337).
+        name = base64.b64encode(b"terminal.png").decode("ascii")
+        payload = base64.b64encode(png).decode("ascii")
+        since = len(output)
+        os.write(master, ("\x1b]1337;File=name=" + name + ";size=68;inline=1:" + payload + "\x07").encode("ascii"))
+        check(wait_for("pi-clipboard-", 10.0) and
+              b"pi-clipboard-" in bytes(output)[since:],
+              f"terminal image pasted {bytes(output)[-800:]!r}")
+
+        os.write(master, b"\x1b")
+        drain(0.3)
+    finally:
+        try:
+            os.write(master, b"\x03")
+            drain(0.2)
+            os.write(master, b"\x03")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_tui_bug_report_flow(binary: str, server: MockServer) -> None:
+    """/bug: consent, transcript choice, optional LLM summary and local zip export."""
+    import pty
+    import zipfile
+
+    temp = tempfile.mkdtemp(prefix="pi-cpp-tui-bug-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+
+    master, slave = pty.openpty()
+    env = dict(os.environ, TERM="xterm-256color")
+    proc = subprocess.Popen(
+        [binary, "--agent-dir", agent_dir, "--no-session", "--no-extensions", "--no-mcp"],
+        cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    output = bytearray()
+
+    def drain(seconds: float = 0.15) -> None:
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            output.extend(chunk)
+
+    def wait_for(text: str, timeout: float = 15.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            drain(0.1)
+            if text in output.decode("utf-8", "replace"):
+                return True
+        return False
+
+    try:
+        check(wait_for("pi-cpp"), f"TUI start {bytes(output)[-500:]!r}")
+        os.write(master, b"/bug the model stopped responding\r")
+        check(wait_for("Report a bug"), f"bug consent {bytes(output)[-800:]!r}")
+        check(wait_for("Yes, create a bug report"), f"bug consent option {bytes(output)[-800:]!r}")
+        os.write(master, b"\r")
+        check(wait_for("Include the session transcript?"), f"transcript step {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b[B")
+        os.write(master, b"\r")
+        check(wait_for("Attach a summary written by the current model?"),
+              f"summary step {bytes(output)[-800:]!r}")
+        os.write(master, b"\r")
+        check(wait_for("Bug report") and wait_for("Export as Zip"),
+              f"delivery step {bytes(output)[-800:]!r}")
+        os.write(master, b"\r")
+        check(wait_for("Bug report written to:"), f"zip export {bytes(output)[-1000:]!r}")
+        drain(1.0)
+        archives = [name for name in os.listdir(work_dir) if name.endswith(".zip")]
+        check(len(archives) == 1, f"zip archive created {os.listdir(work_dir)!r}")
+        if archives:
+            with zipfile.ZipFile(os.path.join(work_dir, archives[0])) as archive:
+                names = archive.namelist()
+                check("bug-report.json" in names, f"zip metadata {names!r}")
+                check("summary.md" in names, f"zip summary {names!r}")
+                check("session.jsonl" not in names, f"zip without transcript {names!r}")
+        os.write(master, b"\x1b")
+        drain(0.3)
+    finally:
+        try:
+            os.write(master, b"\x03")
+            drain(0.2)
+            os.write(master, b"\x03")
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_session_share_destination(binary: str, server: MockServer) -> None:
+    """S9: sessionShareDestination setting and the /share destination branches."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-share-dest-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+
+    def write_settings(extra: dict[str, Any] | None) -> None:
+        settings = {"defaultProvider": "mock", "defaultModel": "mock-model"}
+        if extra:
+            settings.update(extra)
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            json.dump(settings, handle)
+
+    try:
+        # Default value and exposure.
+        write_settings(None)
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=False)
+        try:
+            rpc.send({"id": "ui", "type": "get_ui_settings"})
+            response, _ = rpc.wait_response("ui")
+            check(response.get("success") is True, f"get_ui_settings {response!r}")
+            check(response.get("data", {}).get("sessionShareDestination") == "auto",
+                  f"default share destination {response.get('data')!r}")
+
+            # Invalid values are rejected by update_settings.
+            rpc.send({"id": "bad", "type": "update_settings",
+                      "patch": {"sessionShareDestination": "bogus"}})
+            response, _ = rpc.wait_response("bad")
+            check(response.get("success") is False and
+                  "sessionShareDestination" in response.get("error", ""),
+                  f"invalid share destination rejected {response!r}")
+
+            # Valid values are applied and persisted.
+            rpc.send({"id": "good", "type": "update_settings",
+                      "patch": {"sessionShareDestination": "gist"}})
+            response, _ = rpc.wait_response("good")
+            check(response.get("success") is True, f"share destination update {response!r}")
+            check(response.get("data", {}).get("sessionShareDestination") == "gist",
+                  f"updated share destination {response.get('data')!r}")
+        finally:
+            rpc.close()
+        with open(settings_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        check(saved.get("sessionShareDestination") == "gist",
+              f"share destination persisted {saved!r}")
+
+        # A "radius" destination fails with the upstream authentication hint.
+        write_settings({"sessionShareDestination": "radius"})
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=False)
+        try:
+            rpc.send({"id": "share", "type": "share_session"})
+            response, _ = rpc.wait_response("share")
+            check(response.get("success") is False and
+                  "radius" in response.get("error", "").lower(),
+                  f"radius share destination error {response!r}")
+        finally:
+            rpc.close()
+
+        # "auto" falls back to a local export when no GitHub CLI is available.
+        write_settings({"sessionShareDestination": "auto"})
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=False)
+        try:
+            rpc.send({"id": "share", "type": "share_session"})
+            response, _ = rpc.wait_response("share")
+            check(response.get("success") is True, f"auto share destination {response!r}")
+            data = response.get("data", {})
+            check(bool(data.get("path")) and data.get("fallback") == "local",
+                  f"auto share fallback {data!r}")
+            check(os.path.exists(data.get("path", "")), f"shared file exists {data!r}")
+        finally:
+            rpc.close()
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_pi_config_cli(binary: str, server: MockServer) -> None:
+    """C3: `pi config` resource switcher (list, toggle, scopes and flags)."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-config-cli-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(os.path.join(agent_dir, "extensions"))
+    os.makedirs(os.path.join(agent_dir, "skills", "demo-skill"))
+    os.makedirs(os.path.join(agent_dir, "prompts"))
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    with open(os.path.join(agent_dir, "extensions", "demo.ts"), "w", encoding="utf-8") as handle:
+        handle.write("export const demo = 1;\n")
+    with open(os.path.join(agent_dir, "skills", "demo-skill", "SKILL.md"), "w",
+              encoding="utf-8") as handle:
+        handle.write("---\nname: demo\ndescription: demo skill\n---\n\nbody\n")
+    with open(os.path.join(agent_dir, "prompts", "hello.md"), "w", encoding="utf-8") as handle:
+        handle.write("# hello\n")
+    settings_path = os.path.join(agent_dir, "settings.json")
+
+    def run_config(args: list[str], stdin_text: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [binary, "config", "--agent-dir", agent_dir, "--cwd", work_dir, *args],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    try:
+        result = run_config(["--help"])
+        check(result.returncode == 0 and "pi config" in result.stdout,
+              f"config help {result.returncode} / {result.stdout!r}")
+
+        result = run_config(["--json"])
+        check(result.returncode == 0, f"config json rc={result.returncode} / {result.stderr!r}")
+        payload = json.loads(result.stdout)
+        names = {(item["type"], item["name"]) for item in payload.get("resources", [])}
+        check(("extensions", "demo.ts") in names, f"config lists extensions {names!r}")
+        check(("skills", "demo-skill") in names, f"config lists skills {names!r}")
+        check(("prompts", "hello.md") in names, f"config lists prompts {names!r}")
+        check(payload.get("scope") == "user", f"config scope {payload!r}")
+
+        # Toggling a resource writes the +/- pattern into the settings.
+        result = run_config([], "1\nq\n")
+        check(result.returncode == 0, f"config toggle rc={result.returncode} / {result.stderr!r}")
+        with open(settings_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        entries = saved.get("extensions", [])
+        check(len(entries) == 1 and entries[0].startswith("-"),
+              f"config wrote the exclude pattern {saved!r}")
+
+        # The disabled resource is reported as disabled.
+        result = run_config(["--json"])
+        payload = json.loads(result.stdout)
+        states = {item["name"]: item["enabled"] for item in payload.get("resources", [])}
+        check(states.get("demo.ts") is False, f"config reports the disabled resource {states!r}")
+        check(states.get("demo-skill") is True, f"config keeps other resources {states!r}")
+
+        # The project scope writes to <cwd>/.pi-cpp/settings.json.
+        result = run_config(["-l", "--json"])
+        check(result.returncode == 0, f"config local rc={result.returncode} / {result.stderr!r}")
+        payload = json.loads(result.stdout)
+        check(payload.get("scope") == "project", f"config local scope {payload!r}")
+        check(payload.get("settingsPath", "").endswith(os.path.join(".pi-cpp", "settings.json")),
+              f"config local settings path {payload!r}")
+
+        # Unknown options are rejected.
+        result = run_config(["--bogus"])
+        check(result.returncode == 1 and "unknown option" in result.stderr.lower(),
+              f"config unknown option {result.returncode} / {result.stderr!r}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: rpc_test.py <pi-cpp-binary>", file=sys.stderr)
@@ -15721,6 +17250,7 @@ def main() -> int:
     server = MockServer()
     try:
         test_basic_rpc(binary, server)
+        test_prompt_initial_steering_order(binary, server)
         test_streaming_abort_and_queues(binary, server)
         test_session_persistence_and_skill(binary, server)
         test_branch_summary(binary, server)
@@ -15731,12 +17261,21 @@ def main() -> int:
         test_cli_extension_resources(binary, server)
         test_verbose_startup_details(binary, server)
         test_quiet_startup(binary, server)
+        test_theme_and_tui_mode_cli(binary, server)
         test_hide_thinking_and_skill_commands(binary, server)
+        test_batch_b_settings(binary, server)
+        test_tui_settings_batch_b(binary, server)
         test_import_session_rpc_and_scoped_models(binary, server)
         test_tui_external_editor_and_commands(binary, server)
+        test_tui_scoped_models_actions(binary, server)
+        test_tui_clipboard_image_paste(binary, server)
+        test_tui_bug_report_flow(binary, server)
+        test_session_share_destination(binary, server)
+        test_pi_config_cli(binary, server)
         test_pi_messages_provider(binary, server)
         test_package_command_aliases(binary, server)
         test_pi_ext_quickjs(binary, server)
+        test_nested_tool_calls(binary, server)
         test_pi_ext_advanced(binary, server)
         test_pi_ext_flags_shortcuts_active_labels(binary, server)
         test_p0_extension_semantics(binary, server)

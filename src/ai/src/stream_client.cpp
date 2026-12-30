@@ -574,7 +574,7 @@ WsOutcome runCodexWebSocket(const ProviderConfig& provider, const Model& model,
     if (aborted) {
       releaseWsLease(lease, false);
       try {
-        decoder->failWith("Request was aborted", StopReason::Aborted);
+        decoder->abortWith("Request was aborted");
         decoder->finish(safeSink);
       } catch (...) {
       }
@@ -950,9 +950,7 @@ StreamClient::Result StreamClient::stream(const ProviderConfig& provider, const 
     if (httpResult.status > 0) responseStatus = httpResult.status;
 
     if (aborted || httpResult.error == "aborted") {
-      const StopReason reason = StopReason::Aborted;
-      decoder->failWith(cancelledBySink ? "Request was aborted" : (sinkError.empty() ? "Request was aborted" : sinkError),
-                        reason);
+      decoder->abortWith(cancelledBySink ? "Request was aborted" : (sinkError.empty() ? "Request was aborted" : sinkError));
       try {
         decoder->finish(safeSink);
       } catch (...) {
@@ -1036,8 +1034,8 @@ StreamClient::Result StreamClient::stream(const ProviderConfig& provider, const 
         return result;
       }
       if (plan.retryable && retriesRemaining > 0) {
-        if (!abortableSleepMs(plan.delayMs, options.isCancelled)) {
-          decoder->failWith("Request was aborted", StopReason::Aborted);
+          if (!abortableSleepMs(plan.delayMs, options.isCancelled)) {
+          decoder->abortWith("Request was aborted");
           try {
             decoder->finish(safeSink);
           } catch (...) {

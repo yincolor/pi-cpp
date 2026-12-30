@@ -3974,6 +3974,10 @@ bool applyRadiusAuthWithBase(const Json& credential, const std::string& configur
 
 }  // namespace
 
+std::string resolveRadiusGatewayUrl(const std::string& configuredBaseUrl) {
+  return radiusResolveGateway(configuredBaseUrl);
+}
+
 void registerBuiltinProviderOAuthFlows(OAuthFlowRegistry& registry) {
   OAuthFlow chatgpt;
   chatgpt.providerId = "openai";

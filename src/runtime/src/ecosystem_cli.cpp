@@ -1,5 +1,6 @@
 #include "ecosystem_cli.hpp"
 #include "model_refresh.hpp"
+#include "zip_writer.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1142,7 +1143,7 @@ int runCompletionCli(int argc, char** argv) {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   local commands="auth mcp sessions stats doctor completion packages extensions import share bug usage update"
-  local options="--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --extension-runtime --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --max-turns --max-cost --output-schema"
+  local options="--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --extension-runtime --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --max-turns --max-cost --output-schema --theme --use-theme --no-themes --tui-mode"
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$commands $options" -- "$cur") )
     return 0
@@ -1173,7 +1174,7 @@ complete -F _pi_cpp_completion pi-cpp pi
 _pi_cpp() {
   local -a commands options
   commands=(auth mcp sessions stats doctor completion packages extensions import share bug usage update)
-  options=(--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --extension-runtime --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template)
+  options=(--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --extension-runtime --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --theme --use-theme --no-themes --tui-mode)
   if (( CURRENT == 2 )); then
     _describe 'command' commands
     _describe 'option' options
@@ -1211,13 +1212,17 @@ complete -c pi-cpp -l extension-runtime -d 'Extension runtime: quickjs, node, or
 complete -c pi-cpp -l no-mcp
 complete -c pi-cpp -l export -r
 complete -c pi-cpp -l list-models
+complete -c pi-cpp -l theme -r
+complete -c pi-cpp -l use-theme -r
+complete -c pi-cpp -l no-themes
+complete -c pi-cpp -l tui-mode -xa 'regular fullscreen'
 )FISH";
     return 0;
   }
   std::cout << R"POWERSHELL(Register-ArgumentCompleter -Native -CommandName pi-cpp,pi -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
   $commands = 'auth','mcp','sessions','stats','doctor','completion','packages','extensions','import','share','bug','usage','update'
-  $options = '--help','--version','--print','--mode','--provider','--model','--thinking','--agent-dir','--session','--session-id','--session-dir','--continue','--resume','--fork','--no-session','--no-extensions','--extension-runtime','--no-mcp','--export','--list-models','--tools','--exclude-tools','--no-tools'
+  $options = '--help','--version','--print','--mode','--provider','--model','--thinking','--agent-dir','--session','--session-id','--session-dir','--continue','--resume','--fork','--no-session','--no-extensions','--extension-runtime','--no-mcp','--export','--list-models','--tools','--exclude-tools','--no-tools','--theme','--use-theme','--no-themes','--tui-mode'
   $items = if ($wordToComplete.StartsWith('-')) { $options } else { $commands + $options }
   $items | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
@@ -2022,6 +2027,56 @@ BugReportResult buildBugReport(const std::string& hint, const std::string& cwdAr
     }
     result.path = target.string();
   }
+  return result;
+}
+
+BugReportResult buildBugReportArchive(const std::string& hint, const std::string& cwdArg,
+                                      const std::string& agentDir, const std::string& outputPath,
+                                      const std::string& summary, const std::string& transcript) {
+  BugReportResult result;
+  std::error_code ec;
+  fs::path cwd = cwdArg.empty() ? fs::current_path(ec) : fs::path(cwdArg);
+  if (cwd.is_relative()) cwd = fs::current_path(ec) / cwd;
+  cwd = fs::absolute(cwd, ec).lexically_normal();
+
+  BugReportResult report = buildBugReport(hint, cwd.string(), agentDir, "", true);
+  if (!report.ok) {
+    result.error = report.error.empty() ? "failed to build the bug report metadata" : report.error;
+    return result;
+  }
+
+  pi::runtime::ZipWriter archive;
+  std::string error;
+  if (!archive.addFile("bug-report.json", report.content, &error)) {
+    result.error = error;
+    return result;
+  }
+  if (!summary.empty() && !archive.addFile("summary.md", summary, &error)) {
+    result.error = error;
+    return result;
+  }
+  if (!transcript.empty() && !archive.addFile("session.jsonl", transcript, &error)) {
+    result.error = error;
+    return result;
+  }
+
+  fs::path target = outputPath.empty() ? fs::path() : fs::path(outputPath);
+  if (target.empty()) {
+    const int64_t stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+    target = cwd / ("pi-cpp-bug-report-" + std::to_string(stamp) + ".zip");
+  } else if (target.is_relative()) {
+    target = cwd / target;
+  }
+  target = fs::absolute(target, ec).lexically_normal();
+  if (!archive.write(target.string(), &error)) {
+    result.error = error;
+    return result;
+  }
+  result.ok = true;
+  result.path = target.string();
+  result.content = report.content;
   return result;
 }
 

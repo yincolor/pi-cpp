@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cerrno>
 #include <cctype>
@@ -9,6 +10,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <map>
 #include <sstream>
@@ -50,6 +52,7 @@
 #include "pi/session/prompt_templates.hpp"
 #include "pi/session/prompt_history.hpp"
 #include "pi/session/skills.hpp"
+#include "pi/session/usage_totals.hpp"
 #include "pi/tools/tools.hpp"
 
 #ifdef _WIN32
@@ -385,17 +388,35 @@ class RpcServer {
       : config_(std::move(config)), cliOptions_(std::move(cliOptions)) {
     schemaResolver_ = pi::ai::createHttpSchemaResolver();
     applyHttpSettings(config_);
-    for (const auto& diagnostic : config_.settingsDiagnostics) {
-      std::cerr << "pi-cpp: settings: " << diagnostic << "\n";
+    if (config_.warningEnabled("settings")) {
+      for (const auto& diagnostic : config_.settingsDiagnostics) {
+        std::cerr << "pi-cpp: settings: " << diagnostic << "\n";
+      }
     }
-    for (const auto& diagnostic : config_.packageDiagnostics) {
-      std::cerr << "pi-cpp: packages: " << diagnostic << "\n";
+    if (config_.warningEnabled("packages")) {
+      for (const auto& diagnostic : config_.packageDiagnostics) {
+        std::cerr << "pi-cpp: packages: " << diagnostic << "\n";
+      }
     }
-    for (const auto& diagnostic : config_.trustDiagnostics) {
-      std::cerr << "pi-cpp: trust: " << diagnostic << "\n";
+    if (config_.warningEnabled("trust")) {
+      for (const auto& diagnostic : config_.trustDiagnostics) {
+        std::cerr << "pi-cpp: trust: " << diagnostic << "\n";
+      }
     }
-    for (const auto& diagnostic : config_.extensionDiagnostics) {
-      std::cerr << "pi-cpp: extensions: " << diagnostic << "\n";
+    if (config_.warningEnabled("extensions")) {
+      for (const auto& diagnostic : config_.extensionDiagnostics) {
+        std::cerr << "pi-cpp: extensions: " << diagnostic << "\n";
+      }
+    }
+    if (config_.warningEnabled("themes")) {
+      for (const auto& diagnostic : config_.themeDiagnostics) {
+        std::cerr << "pi-cpp: themes: " << diagnostic << "\n";
+      }
+    }
+    if (config_.warningEnabled("tui")) {
+      for (const auto& diagnostic : config_.tuiDiagnostics) {
+        std::cerr << "pi-cpp: tui: " << diagnostic << "\n";
+      }
     }
     loadResources();
     if (!config_.noSession) initSession();
@@ -446,6 +467,12 @@ class RpcServer {
                               const pi::ai::Model& model,
                               const pi::ai::StreamRequest& request,
                               const pi::agent::StreamCallbacks& callbacks) {
+      // The first model request is the handshake point: by the time it is
+      // issued, the run has emitted its initial events, delivered any
+      // initially queued steering, and its steering poll is sealed. Upstream
+      // reaches the same point inside the prompt's microtask chain, which is
+      // what keeps the next queued RPC command ordered after it.
+      resolveRunReady();
       return piStreamFn(provider, model, request, callbacks);
     };
     options.onQueueChanged = [this](const std::vector<std::string>& steering,
@@ -462,6 +489,23 @@ class RpcServer {
     };
     agent_ = std::make_unique<Agent>(std::move(options));
     agent_->addEventListener([this](const AgentEvent& event) { onAgentEvent(event); });
+    // Nested calls resolve against the full catalog (active tools plus deferred
+    // and catalog-only tools), matching what `tools.execute` could reach before.
+    agent_->setNestedToolsProvider([this]() {
+      std::vector<pi::agent::ToolPtr> all;
+      std::set<std::string> seen;
+      auto add = [&](const pi::agent::ToolPtr& tool) {
+        if (!tool) return;
+        if (!seen.insert(tool->name()).second) return;
+        all.push_back(tool);
+      };
+      for (const auto& tool : agent_->tools()) add(tool);
+      for (const auto& tool : toolCatalog_) add(tool);
+      if (deferredTools_) {
+        for (const auto& entry : deferredTools_->entries()) add(entry.tool);
+      }
+      return all;
+    });
     if (pendingActiveTools_) {
       applyActiveToolNames(*pendingActiveTools_);
       pendingActiveTools_.reset();
@@ -1917,6 +1961,18 @@ class RpcServer {
     config_.retry = reloaded.retry;
     config_.steeringMode = reloaded.steeringMode;
     config_.followUpMode = reloaded.followUpMode;
+    config_.doubleEscapeAction = reloaded.doubleEscapeAction;
+    config_.treeFilterMode = reloaded.treeFilterMode;
+    config_.warnings = reloaded.warnings;
+    config_.fullscreenExitOutput = reloaded.fullscreenExitOutput;
+    config_.fullscreenScrollbar = reloaded.fullscreenScrollbar;
+    config_.fullscreenCopyOnSelect = reloaded.fullscreenCopyOnSelect;
+    config_.fullscreenWheelScrollLines = reloaded.fullscreenWheelScrollLines;
+    config_.editorPaddingX = reloaded.editorPaddingX;
+    config_.outputPad = reloaded.outputPad;
+    config_.autocompleteMaxVisible = reloaded.autocompleteMaxVisible;
+    config_.showHardwareCursor = reloaded.showHardwareCursor;
+    config_.settingsDiagnostics = reloaded.settingsDiagnostics;
     config_.defaultThinkingLevel = reloaded.defaultThinkingLevel;
     config_.enabledModels = reloaded.enabledModels;
     config_.disabledProviders = reloaded.disabledProviders;
@@ -1939,6 +1995,12 @@ class RpcServer {
     config_.themes = reloaded.themes;
     config_.themeExcludePaths = reloaded.themeExcludePaths;
     config_.themeExcludePatterns = reloaded.themeExcludePatterns;
+    config_.theme = reloaded.theme;
+    config_.noThemes = reloaded.noThemes;
+    config_.tuiMode = reloaded.tuiMode;
+    config_.tuiModeEffective = reloaded.tuiModeEffective;
+    config_.themeDiagnostics = reloaded.themeDiagnostics;
+    config_.tuiDiagnostics = reloaded.tuiDiagnostics;
     config_.builtinExtensionToggles = reloaded.builtinExtensionToggles;
     config_.keybindings = reloaded.keybindings;
     config_.keybindingDiagnostics = reloaded.keybindingDiagnostics;
@@ -1975,12 +2037,16 @@ class RpcServer {
     config_.noContextFiles = reloaded.noContextFiles;
     config_.projectTrusted = reloaded.projectTrusted;
     config_.packageDiagnostics = reloaded.packageDiagnostics;
-    for (const auto& diagnostic : config_.packageDiagnostics) {
-      std::cerr << "pi-cpp: packages: " << diagnostic << "\n";
+    if (config_.warningEnabled("packages")) {
+      for (const auto& diagnostic : config_.packageDiagnostics) {
+        std::cerr << "pi-cpp: packages: " << diagnostic << "\n";
+      }
     }
     config_.trustDiagnostics = reloaded.trustDiagnostics;
-    for (const auto& diagnostic : config_.trustDiagnostics) {
-      std::cerr << "pi-cpp: trust: " << diagnostic << "\n";
+    if (config_.warningEnabled("trust")) {
+      for (const auto& diagnostic : config_.trustDiagnostics) {
+        std::cerr << "pi-cpp: trust: " << diagnostic << "\n";
+      }
     }
     applyHttpSettings(config_);
 
@@ -2089,22 +2155,14 @@ class RpcServer {
 
   void shutdown() {
     bool waitForRun = false;
-    bool activeRun = false;
     {
       std::lock_guard<std::mutex> lock(runMutex_);
-      if (running_) {
-        waitForRun = true;
-        if (phase_ == RunPhase::Pending && pendingAbort_) {
-          pendingAbort_->store(true);
-        } else {
-          activeRun = true;
-        }
-      }
+      waitForRun = running_;
     }
     retryCancelRequested_.store(true);
     retryCv_.notify_all();
-    if (activeRun) requestActiveAbort();
     if (waitForRun) {
+      requestActiveAbort();
       std::unique_lock<std::mutex> lock(runMutex_);
       runCv_.wait(lock, [this]() { return !running_; });
     }
@@ -2538,6 +2596,32 @@ class RpcServer {
     if (sessionActive_ && !sessionSystemPersisted_) {
       persistEntry(session_->appendMessage(message));
       sessionSystemPersisted_ = true;
+    }
+  }
+
+  // Registers the promise resolved when the run reaches its first model
+  // request (`options.streamFn`), the point where upstream's prompt microtask
+  // chain yields to the next queued stdin command.
+  std::shared_ptr<std::promise<void>> armRunReady() {
+    auto promise = std::make_shared<std::promise<void>>();
+    {
+      std::lock_guard<std::mutex> lock(runReadyMutex_);
+      pendingRunReady_ = promise;
+    }
+    return promise;
+  }
+
+  void resolveRunReady() {
+    std::shared_ptr<std::promise<void>> promise;
+    {
+      std::lock_guard<std::mutex> lock(runReadyMutex_);
+      promise = std::move(pendingRunReady_);
+      pendingRunReady_.reset();
+    }
+    if (!promise) return;
+    try {
+      promise->set_value();
+    } catch (...) {
     }
   }
 
@@ -3019,8 +3103,6 @@ class RpcServer {
     {
       std::lock_guard<std::mutex> lock(runMutex_);
       running_ = false;
-      phase_ = RunPhase::Idle;
-      pendingAbort_.reset();
     }
     runCv_.notify_all();
   }
@@ -3391,6 +3473,8 @@ class RpcServer {
       handleGetSessionStats(id);
     } else if (type == "export_html") {
       handleExportHtml(id, command);
+    } else if (type == "create_bug_report") {
+      handleCreateBugReport(id, command);
     } else if (type == "share_session") {
       handleShareSession(id, command);
     } else if (type == "get_trust_status") {
@@ -3833,9 +3917,9 @@ class RpcServer {
       options.isCancelled = [cancel]() { return cancel->isCancelled(); };
     }
     pi::ai::StreamEventSink sink = [&](const pi::ai::StreamEvent& event) {
-      if (cancel && cancel->isCancelled()) {
-        throw pi::ai::StreamClient::CancelException{};
-      }
+      // The transfer itself is cancelled through `options.isCancelled`, so the
+      // closing events of an aborted stream still reach the caller. Upstream
+      // closes the open content blocks on abort as well.
       if (piExtensions_) {
         Json payload = Json::object();
         payload.set("type", "provider_stream_event");
@@ -5009,127 +5093,25 @@ class RpcServer {
         const std::string name = params.stringOr("name");
         const Json* argsValue = params.find("args");
         const Json requestArgs = argsValue ? *argsValue : Json::object();
-        const std::string toolCallId = params.stringOr("toolCallId") + "/nested";
+        // The id of the model-issued call that made this nested call. Nested
+        // calls get `<parentToolCallId>/<n>` from the agent's runner and never
+        // appear in the transcript.
+        const std::string parentToolCallId = params.stringOr("toolCallId");
+        const std::string cwdOverride = params.stringOr("cwd");
+        std::optional<std::filesystem::path> cwd;
+        if (!cwdOverride.empty()) cwd = std::filesystem::path(cwdOverride);
+
+        // Run through the agent's nested-call pipeline so the call gets the
+        // session hooks, `tool_execution_*` events carrying parentToolCallId,
+        // and a `nestedCalls` record plus summed usage on the parent result.
         pi::agent::CancelToken cancel;
-        pi::agent::ToolPtr target;
-        for (const auto& tool : agent_->tools()) {
-          if (tool && tool->name() == name) { target = tool; break; }
-        }
-        if (!target) {
-          for (const auto& tool : toolCatalog_) {
-            if (tool && tool->name() == name) { target = tool; break; }
-          }
-        }
-        if (!target && deferredTools_) {
-          for (const auto& entry : deferredTools_->entries()) {
-            if (entry.tool && entry.tool->name() == name) { target = entry.tool; break; }
-          }
-        }
-        if (!target) {
-          Json content = Json::array();
-          Json item = Json::object();
-          item.set("type", "text");
-          item.set("text", "Tool not found: " + name);
-          content.push(std::move(item));
-          Json out = Json::object();
-          out.set("content", std::move(content));
-          out.set("isError", true);
-          return out;
-        }
-        bool isError = false;
-        bool immediate = false;
-        pi::agent::ToolResult result;
-        pi::ai::Json validatedArgs = requestArgs;
-        pi::ai::AssistantMessage assistant;
-        pi::ai::ContentBlock call = pi::ai::ContentBlock::makeToolCall(toolCallId, name, requestArgs);
-        try {
-          std::string validationError;
-          if (!pi::ai::validateToolArguments(name, target->parameters(), requestArgs,
-                                             &validatedArgs, &validationError, nullptr,
-                                             schemaResolver_)) {
-            result = pi::agent::ToolResult::error(validationError);
-            isError = true;
-            immediate = true;
-          }
-        } catch (const std::exception& error) {
-          result = pi::agent::ToolResult::error(
-              "Invalid arguments for tool \"" + name + "\": " + error.what());
-          isError = true;
-          immediate = true;
-        }
-        if (!immediate) {
-          auto hook = combinedBeforeToolHook();
-          if (hook) {
-            try {
-              pi::agent::BeforeToolCallContext context{&assistant, &call, &validatedArgs};
-              pi::agent::BeforeToolCallResult before = hook(context, cancel);
-              if (before.block) {
-                result = pi::agent::ToolResult::error(
-                    before.reason.empty() ? ("Tool call blocked: " + name) : before.reason);
-                result.terminate = before.terminate;
-                isError = true;
-                immediate = true;
-              } else if (before.args) {
-                if (!before.args->isObject()) {
-                  result = pi::agent::ToolResult::error("Invalid tool arguments override");
-                  isError = true;
-                  immediate = true;
-                } else {
-                  validatedArgs = *before.args;
-                }
-              }
-            } catch (const std::exception& error) {
-              result = pi::agent::ToolResult::error(error.what());
-              isError = true;
-              immediate = true;
-            } catch (...) {
-              result = pi::agent::ToolResult::error("Tool hook failed");
-              isError = true;
-              immediate = true;
-            }
-          }
-        }
-        if (!immediate) {
-          pi::agent::ToolUpdateCallback onUpdate = [](const pi::agent::ToolResult&) {};
-          try {
-            pi::agent::ToolExecutionContext toolContext;
-            const std::string cwdOverride = params.stringOr("cwd");
-            toolContext.cwd = cwdOverride.empty() ? activeCwd() : std::filesystem::path(cwdOverride);
-            const pi::ai::Model model = agent_->model();
-            toolContext.model = &model;
-            result = target->execute(toolCallId, validatedArgs, cancel, onUpdate, toolContext);
-            isError = result.isError;
-          } catch (const std::exception& error) {
-            result = pi::agent::ToolResult::error(error.what());
-            isError = true;
-          } catch (...) {
-            result = pi::agent::ToolResult::error("Tool execution failed");
-            isError = true;
-          }
-          result.isError = isError;
-          auto after = combinedAfterToolHook();
-          if (after) {
-            try {
-              pi::agent::AfterToolCallContext context{&assistant, &call, &validatedArgs, &result, isError};
-              pi::agent::AfterToolCallResult overrideResult = after(context, cancel);
-              if (overrideResult.content) result.content = *overrideResult.content;
-              if (overrideResult.details) result.details = *overrideResult.details;
-              if (overrideResult.usage) result.usage = *overrideResult.usage;
-              if (overrideResult.isError) isError = *overrideResult.isError;
-              if (overrideResult.terminate) result.terminate = *overrideResult.terminate;
-              result.isError = isError;
-            } catch (const std::exception& error) {
-              result = pi::agent::ToolResult::error(error.what());
-              isError = true;
-              result.isError = true;
-            } catch (...) {
-              result = pi::agent::ToolResult::error("Tool hook failed");
-              isError = true;
-              result.isError = true;
-            }
-          }
-        }
-        return pi::agent::toolResultToJson(result);
+        pi::agent::NestedToolCallOutcome outcome =
+            agent_->executeNestedToolCall(parentToolCallId, name, requestArgs, &cancel, {}, cwd);
+        pi::agent::ToolResult result = outcome.result;
+        result.isError = outcome.isError;
+        Json out = pi::agent::toolResultToJson(result);
+        if (outcome.durationMs) out.set("durationMs", *outcome.durationMs);
+        return out;
       }
       if (op == "provider.register" || op == "provider.unregister") {
         syncExtensionRegistrations();
@@ -5257,6 +5239,45 @@ class RpcServer {
     data.set("imageWidthCells", config_.imageWidthCells);
     data.set("hideThinkingBlock", config_.hideThinkingBlock);
     data.set("externalEditor", config_.externalEditor);
+    data.set("theme", config_.theme);
+    data.set("noThemes", config_.noThemes);
+    data.set("tuiMode", config_.tuiMode);
+    data.set("tuiModeEffective", config_.tuiModeEffective);
+    data.set("doubleEscapeAction", config_.doubleEscapeAction);
+    data.set("treeFilterMode", config_.treeFilterMode);
+    data.set("sessionShareDestination", config_.sessionShareDestination);
+    {
+      Json warnings = Json::object();
+      for (const auto& kv : config_.warnings) warnings.set(kv.first, kv.second);
+      data.set("warnings", std::move(warnings));
+    }
+    data.set("fullscreenExitOutput", config_.fullscreenExitOutput);
+    data.set("fullscreenScrollbar", config_.fullscreenScrollbar);
+    data.set("fullscreenCopyOnSelect", config_.fullscreenCopyOnSelect);
+    if (config_.fullscreenWheelScrollLines == "auto") {
+      data.set("fullscreenWheelScrollLines", "auto");
+    } else {
+      try {
+        data.set("fullscreenWheelScrollLines",
+                 static_cast<int64_t>(std::stoll(config_.fullscreenWheelScrollLines)));
+      } catch (...) {
+        data.set("fullscreenWheelScrollLines", "auto");
+      }
+    }
+    data.set("editorPaddingX", config_.editorPaddingX);
+    data.set("outputPad", config_.outputPad);
+    data.set("autocompleteMaxVisible", config_.autocompleteMaxVisible);
+    data.set("showHardwareCursor", config_.showHardwareCursor);
+    {
+      Json diagnostics = Json::array();
+      for (const auto& diagnostic : config_.settingsDiagnostics) diagnostics.push(diagnostic);
+      data.set("settingsDiagnostics", std::move(diagnostics));
+    }
+    {
+      Json themes = Json::array();
+      for (const auto& themePath : config_.themes) themes.push(themePath);
+      data.set("themes", std::move(themes));
+    }
     {
       Json enabled = Json::array();
       for (const auto& pattern : config_.enabledModels) enabled.push(pattern);
@@ -5462,6 +5483,35 @@ class RpcServer {
     data.set("hideThinkingBlock", config_.hideThinkingBlock);
     data.set("enableSkillCommands", config_.enableSkillCommands);
     data.set("externalEditor", config_.externalEditor);
+    data.set("theme", config_.theme);
+    data.set("noThemes", config_.noThemes);
+    data.set("tuiMode", config_.tuiMode);
+    data.set("tuiModeEffective", config_.tuiModeEffective);
+    data.set("doubleEscapeAction", config_.doubleEscapeAction);
+    data.set("treeFilterMode", config_.treeFilterMode);
+    data.set("sessionShareDestination", config_.sessionShareDestination);
+    {
+      Json warnings = Json::object();
+      for (const auto& kv : config_.warnings) warnings.set(kv.first, kv.second);
+      data.set("warnings", std::move(warnings));
+    }
+    data.set("fullscreenExitOutput", config_.fullscreenExitOutput);
+    data.set("fullscreenScrollbar", config_.fullscreenScrollbar);
+    data.set("fullscreenCopyOnSelect", config_.fullscreenCopyOnSelect);
+    if (config_.fullscreenWheelScrollLines == "auto") {
+      data.set("fullscreenWheelScrollLines", "auto");
+    } else {
+      try {
+        data.set("fullscreenWheelScrollLines",
+                 static_cast<int64_t>(std::stoll(config_.fullscreenWheelScrollLines)));
+      } catch (...) {
+        data.set("fullscreenWheelScrollLines", "auto");
+      }
+    }
+    data.set("editorPaddingX", config_.editorPaddingX);
+    data.set("outputPad", config_.outputPad);
+    data.set("autocompleteMaxVisible", config_.autocompleteMaxVisible);
+    data.set("showHardwareCursor", config_.showHardwareCursor);
     data.set("httpProxy", config_.httpProxy);
     data.set("shellPath", config_.shellPath);
     data.set("shellCommandPrefix", config_.shellCommandPrefix);
@@ -5529,9 +5579,12 @@ class RpcServer {
     data.set("enabledModels", stringArray(config_.enabledModels));
     data.set("disabledProviders", stringArray(config_.disabledProviders));
     data.set("trustDiagnostics", stringArray(config_.trustDiagnostics));
+    data.set("settingsDiagnostics", stringArray(config_.settingsDiagnostics));
     data.set("themes", stringArray(config_.themes));
     data.set("themeExcludePaths", stringArray(config_.themeExcludePaths));
     data.set("themeExcludePatterns", stringArray(config_.themeExcludePatterns));
+    data.set("themeDiagnostics", stringArray(config_.themeDiagnostics));
+    data.set("tuiDiagnostics", stringArray(config_.tuiDiagnostics));
     data.set("keybindingDiagnostics", stringArray(config_.keybindingDiagnostics));
     data.set("keybindings", config_.keybindings);
     data.set("keybindingCount", static_cast<int64_t>(config_.keybindings.isObject()
@@ -5790,7 +5843,8 @@ class RpcServer {
       }
       Json data = Json::object();
       std::string shareError;
-      if (!shareCurrentSession(gist, outputPath, &data, &shareError)) {
+      if (!shareCurrentSession(gist, outputPath, config_.sessionShareDestination, &data,
+                               &shareError)) {
         emitError(id, "prompt", shareError.empty() ? "Failed to share session" : shareError);
         return true;
       }
@@ -5942,6 +5996,41 @@ class RpcServer {
     return false;
   }
 
+  // Starts a run on its worker thread. The caller has already sealed the
+  // initial steering poll on the command thread (or is an extension command
+  // worker that starts its own run) and the thread is launched synchronously,
+  // so waiting for `runReady` below never depends on the command loop
+  // returning first.
+  void startRunThread(const pi::agent::AgentMessage& message,
+                      const pi::agent::Agent::InitialQueued& initialQueued) {
+    runThread_ = std::thread([this, message, initialQueued]() {
+      // The first attempt uses the steering poll that was sealed before the
+      // run started; a retry re-polls, like upstream's fresh run.
+      bool firstAttempt = true;
+      RunResult result = runAgentPromptWithRetry([&]() {
+        if (firstAttempt) {
+          firstAttempt = false;
+          return agent_->prompt(message, initialQueued);
+        }
+        return agent_->prompt(message);
+      });
+      const bool aborted = result.stopReason == pi::ai::StopReason::Aborted;
+      if (!aborted) {
+        try {
+          maybeAutoCompact();
+        } catch (const std::exception& error) {
+          std::cerr << "pi-cpp: auto-compaction failed: " << error.what() << "\n";
+          emitCompactionFailure("threshold", error.what());
+        }
+      }
+      // pi marks the session idle before emitting agent_settled, so clients may
+      // start the next prompt/compact from the settled handler.
+      finishRun();
+      emitAgentSettled(aborted);
+      resolveRunReady();
+    });
+  }
+
   void handlePrompt(const std::optional<Json>& id, const Json& command) {
     std::string text;
     try {
@@ -6021,54 +6110,31 @@ class RpcServer {
       recordPromptHistory(text);
       AgentMessage message = makeUserMessage(text, std::move(images));
       if (runThread_.joinable()) runThread_.join();
-      auto abortBeforeStart = std::make_shared<std::atomic<bool>>(false);
       {
         std::lock_guard<std::mutex> lock(runMutex_);
         running_ = true;
-        phase_ = RunPhase::Pending;
-        pendingAbort_ = abortBeforeStart;
       }
+      // Seal the initial steering poll here, on the command thread. Upstream
+      // runs the poll inside the prompt's microtask chain, so it is always
+      // ordered before the next queued input; sealing it here gives pi-cpp the
+      // same guarantee without depending on the run thread's scheduling.
+      const pi::agent::Agent::InitialQueued initialQueued = agent_->takeInitialSteering();
       Json data = Json::object();
       data.set("disposition", "started");
       emitSuccess(id, "prompt", &data);
-      runThread_ = std::thread([this, message, abortBeforeStart]() {
-        // Small grace period so an immediately pipelined abort can cancel
-        // before the run starts (matches pi's async prompt preflight).
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
-        bool cancelledBeforeStart = false;
-        {
-          std::lock_guard<std::mutex> lock(runMutex_);
-          if (phase_ == RunPhase::Pending) {
-            cancelledBeforeStart = abortBeforeStart->load();
-            if (!cancelledBeforeStart) {
-              phase_ = RunPhase::Active;
-              pendingAbort_.reset();
-            }
-          } else {
-            cancelledBeforeStart = abortBeforeStart->load();
-          }
-        }
-        if (cancelledBeforeStart) {
-          finishRun();
-          return;
-        }
-        RunResult result = runAgentPromptWithRetry(
-            [&]() { return agent_->prompt(message); });
-        const bool aborted = result.stopReason == pi::ai::StopReason::Aborted;
-        if (!aborted) {
-          try {
-            maybeAutoCompact();
-          } catch (const std::exception& error) {
-            std::cerr << "pi-cpp: auto-compaction failed: " << error.what() << "\n";
-            emitCompactionFailure("threshold", error.what());
-          }
-        }
-        // pi marks the session idle before emitting agent_settled, so clients may
-        // start the next prompt/compact from the settled handler.
-        finishRun();
-        emitAgentSettled(aborted);
-      });
+      // Start the run before waiting. Once the run reaches its first model
+      // request it resolves the handshake, and the command loop resumes with
+      // the run's initial events and steering poll already ordered before the
+      // next queued command (upstream gets the same guarantee from its single
+      // microtask chain).
+      std::shared_ptr<std::promise<void>> runReady = armRunReady();
+      std::future<void> runReadyFuture = runReady->get_future();
+      startRunThread(message, initialQueued);
+      if (runReadyFuture.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        resolveRunReady();
+      }
     } catch (const std::exception& error) {
+      resolveRunReady();
       emitError(id, "prompt", error.what());
     }
   }
@@ -6119,16 +6185,17 @@ class RpcServer {
           {
             std::lock_guard<std::mutex> lock(runMutex_);
             busy = running_ || agent_->isStreaming();
+            if (!busy) running_ = true;
           }
           if (busy) {
             agent_->followUp(message);
           } else {
-            {
-              std::lock_guard<std::mutex> lock(runMutex_);
-              running_ = true;
-              phase_ = RunPhase::Active;
-              pendingAbort_.reset();
-            }
+            // Extension commands execute on their own worker thread while the
+            // command loop stays live; upstream extension command handlers also
+            // never start a prompt from a handler return, so this pi-cpp-only
+            // {prompt} shortcut has no command-thread sealing point to share
+            // with the normal prompt path. The agent still takes the initial
+            // steering snapshot when prompt() starts.
             RunResult runResult = runAgentPromptWithRetry(
                 [&]() { return agent_->prompt(message); });
             const bool aborted = runResult.stopReason == pi::ai::StopReason::Aborted;
@@ -6193,25 +6260,19 @@ class RpcServer {
 
   void handleAbort(const std::optional<Json>& id) {
     bool waitForRun = false;
-    bool activeRun = false;
     {
       std::lock_guard<std::mutex> lock(runMutex_);
-      if (running_) {
-        waitForRun = true;
-        if (phase_ == RunPhase::Pending && pendingAbort_) {
-          pendingAbort_->store(true);
-        } else {
-          activeRun = true;
-        }
-      }
+      waitForRun = running_;
     }
+    // Upstream `session.abort()` lets a scheduled run start, cancels the run
+    // once agent_start arrives, and then waits for it to settle. pi-cpp keeps
+    // the same observable sequence: a run is never cancelled silently before
+    // it starts, so clients always get agent_start and agent_settled.
     if (waitForRun) {
       fullAbortRequested_.store(true);
       retryCancelRequested_.store(true);
       retryCv_.notify_all();
-    }
-    if (activeRun) requestActiveAbort();
-    if (waitForRun) {
+      requestActiveAbort();
       std::unique_lock<std::mutex> lock(runMutex_);
       runCv_.wait(lock, [this]() { return !running_; });
     }
@@ -6390,22 +6451,14 @@ class RpcServer {
 
   void stopActiveRunAndJoin() {
     bool waitForRun = false;
-    bool activeRun = false;
     {
       std::lock_guard<std::mutex> lock(runMutex_);
-      if (running_) {
-        waitForRun = true;
-        if (phase_ == RunPhase::Pending && pendingAbort_) {
-          pendingAbort_->store(true);
-        } else {
-          activeRun = true;
-        }
-      }
+      waitForRun = running_;
     }
     retryCancelRequested_.store(true);
     retryCv_.notify_all();
-    if (activeRun) requestActiveAbort();
     if (waitForRun) {
+      requestActiveAbort();
       std::unique_lock<std::mutex> lock(runMutex_);
       runCv_.wait(lock, [this]() { return !running_; });
     }
@@ -6413,14 +6466,13 @@ class RpcServer {
   }
 
   void handleClearQueue(const std::optional<Json>& id) {
-    std::vector<std::string> steering = agent_->steeringQueueTexts();
-    std::vector<std::string> followUp = agent_->followUpQueueTexts();
-    agent_->clearQueue();
+    // One atomic operation: the returned snapshot is exactly what was dropped.
+    const pi::agent::Agent::QueueSnapshot snapshot = agent_->clearQueue();
     Json data = Json::object();
     Json steeringJson = Json::array();
-    for (const auto& item : steering) steeringJson.push(item);
+    for (const auto& item : snapshot.steering) steeringJson.push(item);
     Json followUpJson = Json::array();
-    for (const auto& item : followUp) followUpJson.push(item);
+    for (const auto& item : snapshot.followUp) followUpJson.push(item);
     data.set("steering", std::move(steeringJson));
     data.set("followUp", std::move(followUpJson));
     emitSuccess(id, "clear_queue", &data);
@@ -6695,6 +6747,8 @@ class RpcServer {
       }
     }
     Json merged = mergeSettingsJson(current, patch);
+    // Legacy `queueMode` migrated to `steeringMode`; never persist both.
+    if (merged.has("steeringMode")) merged.erase("queueMode");
     fs::create_directories(dir, ec);
     const fs::path temp = path.string() + ".tmp";
     {
@@ -6731,6 +6785,21 @@ class RpcServer {
     auto fail = [&](const std::string& message) {
       emitError(id, "update_settings", message);
     };
+    Json effectivePatch = *patch;
+    std::vector<std::string> updateDiagnostics;
+    auto noteUnsupportedPatch = [&](const std::string& key) {
+      const std::string message =
+          key + " is not supported by pi-cpp's line-based TUI; configured value is recorded " +
+          "but has no effect";
+      if (std::find(config_.settingsDiagnostics.begin(), config_.settingsDiagnostics.end(),
+                    message) == config_.settingsDiagnostics.end()) {
+        config_.settingsDiagnostics.push_back(message);
+      }
+      if (std::find(updateDiagnostics.begin(), updateDiagnostics.end(), message) ==
+          updateDiagnostics.end()) {
+        updateDiagnostics.push_back(message);
+      }
+    };
     auto section = [&](const char* name) -> const Json* {
       const Json* value = patch->find(name);
       if (!value) return nullptr;
@@ -6752,6 +6821,50 @@ class RpcServer {
       if (!value->isString() || (value->asString() != "all" && value->asString() != "one-at-a-time")) {
         return fail("Invalid followUpMode setting");
       }
+    }
+    if (const Json* value = patch->find("doubleEscapeAction"); value) {
+      if (!value->isString() ||
+          (value->asString() != "fork" && value->asString() != "tree" &&
+           value->asString() != "none")) {
+        return fail("Invalid doubleEscapeAction setting");
+      }
+    }
+    if (const Json* value = patch->find("treeFilterMode"); value) {
+      if (!value->isString() ||
+          (value->asString() != "default" && value->asString() != "no-tools" &&
+           value->asString() != "user-only" && value->asString() != "labeled-only" &&
+           value->asString() != "all")) {
+        return fail("Invalid treeFilterMode setting");
+      }
+    }
+    if (const Json* value = patch->find("sessionShareDestination"); value) {
+      if (!value->isString() ||
+          (value->asString() != "auto" && value->asString() != "gist" &&
+           value->asString() != "radius")) {
+        return fail("Invalid sessionShareDestination setting");
+      }
+    }
+    if (const Json* warnings = patch->find("warnings"); warnings) {
+      if (!warnings->isObject()) return fail("Invalid warnings setting");
+      for (const auto& kv : warnings->asObject()) {
+        if (!kv.second.isBool()) return fail("Invalid warnings setting");
+      }
+    }
+    if (const Json* queueMode = patch->find("queueMode"); queueMode) {
+      if (!queueMode->isString() ||
+          (queueMode->asString() != "all" && queueMode->asString() != "one-at-a-time")) {
+        return fail("Invalid queueMode setting");
+      }
+      const Json* steeringValue = patch->find("steeringMode");
+      if (steeringValue && steeringValue->isString()) {
+        updateDiagnostics.push_back(
+            "queueMode is deprecated; ignoring because steeringMode is also set");
+      } else {
+        effectivePatch.set("steeringMode", queueMode->asString());
+        updateDiagnostics.push_back("queueMode is deprecated; migrated to steeringMode=\"" +
+                                    queueMode->asString() + "\"");
+      }
+      effectivePatch.erase("queueMode");
     }
     auto validNonNegInt = [](const Json* value) {
       if (!value || !value->isNumber()) return false;
@@ -6896,15 +7009,110 @@ class RpcServer {
         return fail("Invalid terminal.imageWidthCells setting");
       }
     }
+    if (const Json* value = patch->find("fullscreenExitOutput"); value) {
+      if (!value->isString() ||
+          (value->asString() != "transcript" && value->asString() != "resume-hint")) {
+        return fail("Invalid fullscreenExitOutput setting");
+      }
+      noteUnsupportedPatch("fullscreenExitOutput");
+    }
+    if (const Json* value = patch->find("fullscreenScrollbar"); value) {
+      if (!value->isString() ||
+          (value->asString() != "auto" && value->asString() != "always" &&
+           value->asString() != "hidden")) {
+        return fail("Invalid fullscreenScrollbar setting");
+      }
+      noteUnsupportedPatch("fullscreenScrollbar");
+    }
+    if (const Json* value = patch->find("fullscreenCopyOnSelect"); value) {
+      if (!value->isBool()) return fail("Invalid fullscreenCopyOnSelect setting");
+      noteUnsupportedPatch("fullscreenCopyOnSelect");
+    }
+    if (const Json* value = patch->find("fullscreenWheelScrollLines"); value) {
+      if (!((value->isString() && value->asString() == "auto") || value->isNumber())) {
+        return fail("Invalid fullscreenWheelScrollLines setting");
+      }
+      noteUnsupportedPatch("fullscreenWheelScrollLines");
+    }
+    if (const Json* value = patch->find("editorPaddingX"); value) {
+      if (!value->isNumber()) return fail("Invalid editorPaddingX setting");
+      noteUnsupportedPatch("editorPaddingX");
+    }
+    if (const Json* value = patch->find("outputPad"); value) {
+      if (!value->isNumber() || (value->asDouble() != 0 && value->asDouble() != 1)) {
+        return fail("Invalid outputPad setting");
+      }
+      noteUnsupportedPatch("outputPad");
+    }
+    if (const Json* value = patch->find("autocompleteMaxVisible"); value) {
+      if (!value->isNumber()) return fail("Invalid autocompleteMaxVisible setting");
+      noteUnsupportedPatch("autocompleteMaxVisible");
+    }
+    if (const Json* value = patch->find("showHardwareCursor"); value) {
+      if (!value->isBool()) return fail("Invalid showHardwareCursor setting");
+      noteUnsupportedPatch("showHardwareCursor");
+    }
     std::string persistError;
-    if (!persistSettingsPatch(*patch, &persistError)) return fail(persistError);
+    if (!persistSettingsPatch(effectivePatch, &persistError)) return fail(persistError);
+    for (const auto& diagnostic : updateDiagnostics) {
+      if (std::find(config_.settingsDiagnostics.begin(), config_.settingsDiagnostics.end(),
+                    diagnostic) == config_.settingsDiagnostics.end()) {
+        config_.settingsDiagnostics.push_back(diagnostic);
+      }
+    }
 
-    if (const Json* value = patch->find("transport"); value && value->isString()) {
+    if (const Json* value = effectivePatch.find("transport"); value && value->isString()) {
       config_.transport = value->asString();
     }
-    if (const Json* value = patch->find("steeringMode"); value && value->isString()) {
+    if (const Json* value = effectivePatch.find("steeringMode"); value && value->isString()) {
       config_.steeringMode = value->asString() == "all" ? QueueMode::All : QueueMode::OneAtATime;
       agent_->setSteeringMode(config_.steeringMode);
+    }
+    if (const Json* value = patch->find("doubleEscapeAction"); value && value->isString()) {
+      config_.doubleEscapeAction = value->asString();
+    }
+    if (const Json* value = patch->find("treeFilterMode"); value && value->isString()) {
+      config_.treeFilterMode = value->asString();
+    }
+    if (const Json* value = patch->find("sessionShareDestination"); value && value->isString()) {
+      config_.sessionShareDestination = value->asString();
+    }
+    if (const Json* warnings = section("warnings")) {
+      for (const auto& kv : warnings->asObject()) {
+        if (kv.second.isBool()) config_.warnings[kv.first] = kv.second.asBool();
+      }
+    }
+    if (const Json* value = patch->find("fullscreenExitOutput"); value && value->isString()) {
+      config_.fullscreenExitOutput = value->asString();
+    }
+    if (const Json* value = patch->find("fullscreenScrollbar"); value && value->isString()) {
+      config_.fullscreenScrollbar = value->asString();
+    }
+    if (const Json* value = patch->find("fullscreenCopyOnSelect"); value && value->isBool()) {
+      config_.fullscreenCopyOnSelect = value->asBool();
+    }
+    if (const Json* value = patch->find("fullscreenWheelScrollLines"); value) {
+      if (value->isString() && value->asString() == "auto") {
+        config_.fullscreenWheelScrollLines = "auto";
+      } else if (value->isNumber()) {
+        const int64_t clamped = std::max<int64_t>(
+            1, std::min<int64_t>(100, static_cast<int64_t>(std::floor(value->asDouble()))));
+        config_.fullscreenWheelScrollLines = std::to_string(clamped);
+      }
+    }
+    if (const Json* value = patch->find("editorPaddingX"); value && value->isNumber()) {
+      config_.editorPaddingX = std::max<int64_t>(
+          0, std::min<int64_t>(3, static_cast<int64_t>(std::floor(value->asDouble()))));
+    }
+    if (const Json* value = patch->find("outputPad"); value && value->isNumber()) {
+      config_.outputPad = static_cast<int64_t>(value->asDouble());
+    }
+    if (const Json* value = patch->find("autocompleteMaxVisible"); value && value->isNumber()) {
+      config_.autocompleteMaxVisible = std::max<int64_t>(
+          3, std::min<int64_t>(20, static_cast<int64_t>(std::floor(value->asDouble()))));
+    }
+    if (const Json* value = patch->find("showHardwareCursor"); value && value->isBool()) {
+      config_.showHardwareCursor = value->asBool();
     }
     if (const Json* value = patch->find("followUpMode"); value && value->isString()) {
       config_.followUpMode = value->asString() == "all" ? QueueMode::All : QueueMode::OneAtATime;
@@ -7057,6 +7265,11 @@ class RpcServer {
       }
     }
     Json data = settingsSummary();
+    if (!updateDiagnostics.empty()) {
+      Json diagnostics = Json::array();
+      for (const auto& diagnostic : updateDiagnostics) diagnostics.push(diagnostic);
+      data.set("updateDiagnostics", std::move(diagnostics));
+    }
     emitSuccess(id, "update_settings", &data);
   }
 
@@ -7193,6 +7406,87 @@ class RpcServer {
     if (!entry.isMessage() || entry.messageRole() != "user") return "";
     const Json* message = entry.message();
     return message ? jsonMessageText(*message) : "";
+  }
+
+  // Upstream `/bug` bundle: the redacted metadata, an optional LLM summary and
+  // an optional session transcript, exported as a local zip archive. The upload
+  // service is intentionally not implemented (see the parity status document).
+  std::string bugReportTranscriptText() const {
+    if (!session_) return std::string();
+    std::string text;
+    size_t budget = 40000;
+    for (const pi::session::SessionEntry* entry : session_->pathToLeaf()) {
+      if (!entry->isMessage()) continue;
+      const std::string role = entry->messageRole();
+      if (role != "user" && role != "assistant") continue;
+      const Json* message = entry->message();
+      if (!message) continue;
+      std::string body = jsonMessageText(*message);
+      if (body.empty()) continue;
+      if (body.size() > 2000) body.resize(2000);
+      if (text.size() + body.size() + role.size() > budget) break;
+      text += role == "user" ? "user: " : "assistant: ";
+      text += body;
+      text += "\n";
+    }
+    return text;
+  }
+
+  std::string bugReportTranscriptJsonl() const {
+    if (!session_) return std::string();
+    std::string jsonl;
+    for (const pi::session::SessionEntry* entry : session_->pathToLeaf()) {
+      jsonl += entry->toJson().dump() + "\n";
+    }
+    return jsonl;
+  }
+
+  void handleCreateBugReport(const std::optional<Json>& id, const Json& command) {
+    const std::string hint = command.stringOr("hint", "");
+    const bool includeTranscript = command.boolOr("includeTranscript", false);
+    const bool includeSummary = command.boolOr("includeSummary", false);
+    const std::string outputPath = command.stringOr("outputPath", "");
+    {
+      std::lock_guard<std::mutex> lock(runMutex_);
+      if (running_ || agent_->isStreaming()) {
+        emitError(id, "create_bug_report", "Cannot create a bug report while the agent is processing");
+        return;
+      }
+    }
+    const std::string transcriptText = bugReportTranscriptText();
+    std::string summary;
+    if (includeSummary) {
+      std::string prompt =
+          "You are writing a short bug report summary for a developer. Summarize what the user "
+          "was trying to do, what went wrong, the exact error messages, and the last actions "
+          "taken. Keep it under 200 words and do not invent details.";
+      if (!hint.empty()) prompt += "\n\nThe user reported: " + hint;
+      if (!transcriptText.empty()) prompt += "\n\nSession transcript:\n" + transcriptText;
+      fullAbortRequested_.store(false);
+      SummaryCallResult result =
+          callSummarizationModel(prompt, "Bug report summary", "manual", "bugReport");
+      if (result.aborted) {
+        emitError(id, "create_bug_report", "Bug report cancelled");
+        return;
+      }
+      if (!result.ok) {
+        emitError(id, "create_bug_report", result.error);
+        return;
+      }
+      summary = result.text;
+    }
+    const std::string transcript = includeTranscript ? bugReportTranscriptJsonl() : std::string();
+    const detail::BugReportResult result = detail::buildBugReportArchive(
+        hint, config_.cwd, config_.agentDir, outputPath, summary, transcript);
+    if (!result.ok) {
+      emitError(id, "create_bug_report", result.error.empty() ? "Failed to create bug report" : result.error);
+      return;
+    }
+    Json data = Json::object();
+    data.set("path", result.path);
+    data.set("includedTranscript", includeTranscript && !transcript.empty());
+    data.set("includedSummary", !summary.empty());
+    emitSuccess(id, "create_bug_report", &data);
   }
 
   void handleFork(const std::optional<Json>& id, const Json& command) {
@@ -7763,18 +8057,9 @@ class RpcServer {
     int64_t toolCalls = 0;
     int64_t toolResults = 0;
     int64_t totalMessages = 0;
-    int64_t input = 0, output = 0, cacheRead = 0, cacheWrite = 0;
-    double cost = 0.0;
-    auto addUsage = [&](const Json& usage) {
-      if (!usage.isObject()) return;
-      input += usage.intOr("input", 0);
-      output += usage.intOr("output", 0);
-      cacheRead += usage.intOr("cacheRead", 0);
-      cacheWrite += usage.intOr("cacheWrite", 0);
-      if (const Json* c = usage.find("cost"); c && c->isObject()) {
-        cost += c->doubleOr("total", 0.0);
-      }
-    };
+    // Independent usage totals model (upstream `usage-totals.ts`).
+    pi::session::UsageTotals usageTotals = pi::session::createUsageTotals();
+    auto addUsage = [&](const Json& usage) { pi::session::addUsageToTotals(&usageTotals, usage); };
     if (session_) {
       for (const auto& entry : session_->entries()) {
         if (entry.type == "usage") {
@@ -7812,13 +8097,25 @@ class RpcServer {
     data.set("toolResults", toolResults);
     data.set("totalMessages", totalMessages);
     Json tokens = Json::object();
-    tokens.set("input", input);
-    tokens.set("output", output);
-    tokens.set("cacheRead", cacheRead);
-    tokens.set("cacheWrite", cacheWrite);
-    tokens.set("total", input + output + cacheRead + cacheWrite);
+    tokens.set("input", usageTotals.input);
+    tokens.set("output", usageTotals.output);
+    tokens.set("cacheRead", usageTotals.cacheRead);
+    tokens.set("cacheWrite", usageTotals.cacheWrite);
+    tokens.set("total", usageTotals.tokens());
     data.set("tokens", std::move(tokens));
-    data.set("cost", cost);
+    data.set("cost", usageTotals.cost);
+    if (session_) {
+      // Cost/token totals per provider/model actually used.
+      Json breakdown = Json::array();
+      for (const auto& row : pi::session::getUsageCostBreakdown(session_->entries())) {
+        Json item = Json::object();
+        item.set("key", row.key);
+        item.set("cost", row.cost);
+        item.set("tokens", row.tokens);
+        breakdown.push(std::move(item));
+      }
+      data.set("costBreakdown", std::move(breakdown));
+    }
     const auto model = agent_->model();
     if (!model.id.empty() && model.contextWindow > 0) {
       bool usageUnknown = false;
@@ -7967,8 +8264,61 @@ class RpcServer {
     emitSuccess(id, "set_project_trust", &data);
   }
 
-  bool shareCurrentSession(bool gist, const std::string& output, Json* data,
-                           std::string* error) {
+  // Uploads the session to the Radius gateway as an artifact. Returns false
+  // with `error` when Radius is not configured or the upload fails.
+  bool shareSessionViaRadius(std::string* url, std::string* error) {
+    pi::runtime::AuthStore authStore(std::filesystem::path(config_.agentDir) / "auth.json");
+    pi::runtime::ResolveOptions options;
+    options.minExpiryMs = 5 * 60 * 1000;
+    const pi::runtime::ResolvedCredential credential = pi::runtime::resolveProviderCredential(
+        "radius", authStore, pi::runtime::builtinOAuthFlows(), options);
+    if (credential.status != pi::runtime::CredentialStatus::Ready || credential.value.empty()) {
+      if (error) {
+        *error = credential.error.empty()
+                     ? "Radius authentication is not configured. Run '/login radius' first."
+                     : credential.error;
+      }
+      return false;
+    }
+    const std::string gateway = pi::runtime::resolveRadiusGatewayUrl(options.configuredBaseUrl);
+    pi::ai::PreparedRequest request;
+    request.url = gateway + "/v1/artifacts?visibility=organization&title=Pi%20session";
+    request.headers = {{"Authorization", "Bearer " + credential.value},
+                       {"Content-Type", "application/x-ndjson"}};
+    request.body = session_->toJsonl();
+    pi::ai::HttpClient client;
+    const pi::ai::HttpResult response = client.post(request);
+    if (!response.error.empty()) {
+      if (error) *error = "Failed to upload Radius artifact: " + response.error;
+      return false;
+    }
+    if (response.status < 200 || response.status >= 300) {
+      std::string parseError;
+      const Json json = Json::parse(response.body, &parseError);
+      std::string message = json.isObject() ? json.stringOr("error") : std::string();
+      if (message.empty()) message = "HTTP " + std::to_string(response.status);
+      if (error) *error = "Failed to upload Radius artifact: " + message;
+      return false;
+    }
+    std::string parseError;
+    const Json json = Json::parse(response.body, &parseError);
+    if (!parseError.empty() || !json.isObject()) {
+      if (error) *error = "Failed to upload Radius artifact: invalid response";
+      return false;
+    }
+    const Json* artifact = json.find("artifact");
+    const std::string canonical =
+        artifact && artifact->isObject() ? artifact->stringOr("canonical_url") : std::string();
+    if (canonical.empty()) {
+      if (error) *error = "Failed to upload Radius artifact: no share URL in the response";
+      return false;
+    }
+    *url = canonical;
+    return true;
+  }
+
+  bool shareCurrentSession(bool gist, const std::string& output, const std::string& destination,
+                           Json* data, std::string* error) {
     if (!session_) {
       if (error) *error = "No active session to share";
       return false;
@@ -7980,15 +8330,65 @@ class RpcServer {
         return false;
       }
     }
-    detail::ShareSessionResult result =
-        detail::shareSessionStore(*session_, config_.cwd, output, gist);
-    if (!result.ok) {
-      if (error) *error = result.error.empty() ? "Failed to share session" : result.error;
+    // Upstream `sessionShareDestination`: "auto" prefers Radius and falls back
+    // to a gist, "gist" always uses a gist, "radius" only uses Radius. An
+    // explicit output path means a local export.
+    std::string target = gist ? "gist" : (destination.empty() ? "auto" : destination);
+    if (!output.empty()) target = "local";
+    Json payload = Json::object();
+    if (target == "auto" || target == "radius") {
+      std::string url;
+      std::string radiusError;
+      if (shareSessionViaRadius(&url, &radiusError)) {
+        payload.set("url", url);
+        payload.set("destination", "radius");
+        payload.set("sessionId", session_->sessionId());
+        *data = std::move(payload);
+        return true;
+      }
+      if (target == "radius") {
+        if (error) *error = radiusError;
+        return false;
+      }
+    }
+    if (target == "gist" || target == "auto") {
+      detail::ShareSessionResult gist =
+          detail::shareSessionStore(*session_, config_.cwd, output, true);
+      if (gist.ok) {
+        payload.set("path", gist.path);
+        payload.set("url", gist.url);
+        payload.set("destination", "gist");
+        payload.set("sessionId", session_->sessionId());
+        *data = std::move(payload);
+        return true;
+      }
+      if (target == "gist") {
+        if (error) *error = gist.error.empty() ? "Failed to share session" : gist.error;
+        return false;
+      }
+      // "auto" without a working GitHub CLI: fall back to a local export.
+      detail::ShareSessionResult local =
+          detail::shareSessionStore(*session_, config_.cwd, output, false);
+      if (!local.ok) {
+        if (error) *error = gist.error.empty() ? "Failed to share session" : gist.error;
+        return false;
+      }
+      payload.set("path", local.path);
+      payload.set("destination", "local");
+      payload.set("fallback", "local");
+      payload.set("sessionId", session_->sessionId());
+      *data = std::move(payload);
+      return true;
+    }
+    // Local export (an explicit output path).
+    detail::ShareSessionResult local =
+        detail::shareSessionStore(*session_, config_.cwd, output, false);
+    if (!local.ok) {
+      if (error) *error = local.error.empty() ? "Failed to share session" : local.error;
       return false;
     }
-    Json payload = Json::object();
-    payload.set("path", result.path);
-    if (!result.url.empty()) payload.set("url", result.url);
+    payload.set("path", local.path);
+    payload.set("destination", "local");
     payload.set("sessionId", session_->sessionId());
     *data = std::move(payload);
     return true;
@@ -7997,9 +8397,11 @@ class RpcServer {
   void handleShareSession(const std::optional<Json>& id, const Json& command) {
     const bool gist = command.boolOr("gist", false);
     const std::string output = command.stringOr("output");
+    const std::string requested = command.stringOr("destination");
+    const std::string destination = requested.empty() ? config_.sessionShareDestination : requested;
     Json data = Json::object();
     std::string shareError;
-    if (!shareCurrentSession(gist, output, &data, &shareError)) {
+    if (!shareCurrentSession(gist, output, destination, &data, &shareError)) {
       emitError(id, "share_session", shareError);
       return;
     }
@@ -8887,7 +9289,14 @@ class RpcServer {
     });
   }
 
-  enum class RunPhase { Idle, Pending, Active };
+  // Handshake between the command thread and the run thread. Upstream runs the
+  // prompt's initial events and first model request inside one microtask chain,
+  // so the next queued command is handled only after the first request is
+  // issued. pi-cpp starts the run thread synchronously from handlePrompt and
+  // waits for the run thread to resolve this promise at its first model request
+  // (`options.streamFn`), keeping the same ordering.
+  std::mutex runReadyMutex_;
+  std::shared_ptr<std::promise<void>> pendingRunReady_;
 
   detail::RuntimeConfig config_;
   pi::ai::ExternalSchemaResolver schemaResolver_;
@@ -8917,8 +9326,6 @@ class RpcServer {
   std::mutex runMutex_;
   std::condition_variable runCv_;
   bool running_ = false;
-  RunPhase phase_ = RunPhase::Idle;
-  std::shared_ptr<std::atomic<bool>> pendingAbort_;
   std::thread runThread_;
   std::string lastAssistantEntryId_;
   std::mutex retryMutex_;
@@ -9166,6 +9573,9 @@ int runCli(int argc, char** argv) {
   if (argc >= 2 && std::string(argv[1]) == "packages") {
     return detail::runPackagesCli(argc, argv);
   }
+  if (argc >= 2 && std::string(argv[1]) == "config") {
+    return detail::runConfigCli(argc, argv);
+  }
   if (argc >= 2 && std::string(argv[1]) == "extensions") {
     return detail::runExtensionsCli(argc, argv);
   }
@@ -9185,6 +9595,12 @@ int runCli(int argc, char** argv) {
     return detail::runUsageCli(argc, argv);
   }
   detail::CliOptions options = detail::parseCli(argc, argv);
+  if (!options.cliDiagnostics.empty()) {
+    for (const auto& diagnostic : options.cliDiagnostics) {
+      std::cerr << "pi-cpp: " << diagnostic << "\n";
+    }
+    return 2;
+  }
   if (options.help) {
     std::cout << "pi-cpp " << layerVersion() << "\n"
               << "Usage: pi-cpp [options] [messages...]\n"
@@ -9199,6 +9615,10 @@ int runCli(int argc, char** argv) {
               << "  -e, --extension <path|builtin:name>  load an extension explicitly (repeatable)\n"
               << "  --offline                   disable startup network operations (same as PI_OFFLINE=1)\n"
               << "  --verbose                   print startup details (overrides quietStartup)\n"
+              << "  --theme <path>              load a theme file or directory (repeatable; recorded, not rendered by pi-cpp)\n"
+              << "  --use-theme <name>          set the initial interactive theme for this run (recorded, not rendered by pi-cpp)\n"
+              << "  --no-themes                 disable configured theme discovery (explicit --theme paths are still recorded)\n"
+              << "  --tui-mode regular|fullscreen  TUI mode (fullscreen is accepted but pi-cpp renders regular)\n"
               << "  --extension-runtime quickjs|node|auto  extension engine (default: auto: QuickJS first, Node fallback)\n"
               << "  @path                       include a text file or image in the first prompt\n"
               << "  --no-skills --no-prompt-templates --skill <path> --prompt-template <path>\n"
@@ -9211,6 +9631,7 @@ int runCli(int argc, char** argv) {
               << "  doctor [--json]              check configuration, credentials, and MCP commands\n"
               << "  completion bash|zsh|fish|powershell  print a shell completion script\n"
               << "  packages add|remove|list|info|enable|disable|update|validate ...\n"
+              << "  config [-l]                 enable or disable extensions, skills, prompts, themes\n"
               << "  install|remove|uninstall|update|list ...  aliases for the package commands\n"
               << "  extensions list|info|validate ...\n"
               << "  import <session.jsonl>       import a session JSONL file\n"

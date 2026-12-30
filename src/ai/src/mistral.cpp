@@ -523,6 +523,12 @@ class MistralStreamDecoder final : public StreamDecoder {
     message_.errorMessage = error;
   }
 
+  void abortWith(const std::string& error) override {
+    error_ = error;
+    message_.stopReason = StopReason::Aborted;
+    message_.errorMessage = error;
+  }
+
   const AssistantMessage& message() const override { return message_; }
   bool finished() const override { return finished_; }
   bool failed() const override { return failed_; }

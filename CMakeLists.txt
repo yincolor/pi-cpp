@@ -286,6 +286,7 @@ target_link_libraries(pi-cpp-js PUBLIC pi-cpp-ai qjs pi-ts-strip)
 add_library(pi-cpp-agent STATIC
   src/agent/src/cancel.cpp
   src/agent/src/types.cpp
+  src/agent/src/nested_tool_calls.cpp
   src/agent/src/agent.cpp
 )
 target_include_directories(pi-cpp-agent PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/agent/include)
@@ -306,6 +307,7 @@ target_link_libraries(pi-cpp-tools PUBLIC pi-cpp-agent reproc reproc++)
 
 add_library(pi-cpp-session STATIC
   src/session/src/session.cpp
+  src/session/src/usage_totals.cpp
   src/session/src/compaction.cpp
   src/session/src/skills.cpp
   src/session/src/prompt_templates.cpp
@@ -328,6 +330,9 @@ add_library(pi-cpp-runtime STATIC
   src/runtime/src/auth.cpp
   src/runtime/src/oauth_flows.cpp
   src/runtime/src/auth_cli.cpp
+  src/runtime/src/clipboard.cpp
+  src/runtime/src/config_cli.cpp
+  src/runtime/src/zip_writer.cpp
   src/runtime/src/config.cpp
   src/runtime/src/builtin_catalog.cpp
   src/runtime/src/model_refresh.cpp
@@ -431,7 +436,9 @@ if(PI_CPP_BUILD_TESTS)
 
   add_executable(pi-cpp-test-ts-strip tests/test_ts_strip.cpp)
   target_link_libraries(pi-cpp-test-ts-strip PRIVATE pi-ts-strip)
-  add_test(NAME ts_strip COMMAND pi-cpp-test-ts-strip ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ts-strip)
+  add_test(NAME ts_strip COMMAND pi-cpp-test-ts-strip
+               ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ts-strip
+               ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ts-strip-codegen)
 
   add_executable(pi-cpp-test-keybindings tests/test_keybindings.cpp)
   target_include_directories(pi-cpp-test-keybindings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
@@ -488,6 +495,13 @@ if(PI_CPP_BUILD_TESTS)
     add_test(NAME rpc_conformance
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/rpc_conformance.py
               --binary $<TARGET_FILE:pi-cpp>)
+    # Upstream pi RPC parity gate. Runs against the recorded upstream baseline so
+    # it needs no network and no upstream `pi` executable.
+    add_test(NAME rpc_upstream_parity
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/compare_rpc.py
+              --baseline ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rpc-baseline/default.json
+              --pi-cpp-bin $<TARGET_FILE:pi-cpp>)
+    set_tests_properties(rpc_upstream_parity PROPERTIES LABELS "portable")
   else()
     message(WARNING "Python3 not found; skipping mock SSE integration test")
   endif()

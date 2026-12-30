@@ -241,6 +241,119 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 
 ---
 
+## 2026-12-30 进度更新（批次 I：`S9` `/share` 目标分支 + `C3` `pi config` + `A4` usage 汇总模型）
+
+> 现行状态来源见 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md)；
+> 本节只是本文件矩阵的增量同步。
+
+- **`S9` `sessionShareDestination` 与 `/share` 分支（已完成）**：新增设置（`auto`/`gist`/`radius`），
+  `/share` 按该设置分支，Radius 上传走 `POST <gateway>/v1/artifacts`。
+  矩阵中「`sessionShareDestination` 未实现、`/share` 无自动/radius 分支」一条**就此收口**。
+- **`C3` `pi config` 资源开关（已完成）**：新增 `pi config [-l/--local] [-a/--approve] [-na/--no-approve]
+  [--json]`，列出并切换 extensions/skills/prompts/themes 资源。矩阵中「无 `pi config` 子命令」一条**就此收口**
+  （上游的全屏 TUI 在 pi-cpp 用行式交互实现，包内资源切换未做）。
+- **`A4` `usage` 汇总模型（已完成）**：新增独立的 usage totals 模型与按模型分组的成本分解，
+  `get_session_stats` 不再内联累加。矩阵中「缺 `usage` 汇总模型」一条**就此收口**。
+- **验证**：全量 `ctest` **15/15 通过**（401.1s）；新增 `testUsageTotals`、
+  `test_session_share_destination`、`test_pi_config_cli`。
+- **下一批（批次 J）**：`A3`+`S6`（prompt cache warming）、`A6`（按上游实际范围）。
+
+---
+
+## 2026-12-29 进度更新（批次 H：`T5` `/scoped-models` 交互子集 + `T2` 图片粘贴 + `T4` `/bug` 流程）
+
+> 现行状态来源见 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md)；
+> 本节只是本文件矩阵的增量同步。
+
+- **`T5` `/scoped-models` 交互子集（已完成）**：导出集合改为「全选（null）/ 有序列表」双态（顺序即
+  Ctrl+P 轮询顺序）；补齐搜索过滤、`app.models.enableAll`/`clearAll`/`toggleProvider`/
+  `reorderUp`/`reorderDown`/`save`；scope pattern 支持 `provider/id`、`provider/*` 与 thinking 后缀；
+  新增 `alt+↑/↓` 键位识别。矩阵中「`/scoped-models` 选择器只实现 Enter 切换」一条**就此收口**。
+- **`T2` 剪贴板/终端图片粘贴（已完成）**：`app.clipboard.pasteImage`（Ctrl+V）按「文件路径 → 图片 → 文本」
+  读取系统剪贴板（Wayland/X11/macOS/Windows），图片经 `images.fit` 同一条图像管线校验后落盘为临时文件；
+  另支持终端内联图片（iTerm2 OSC 1337）。矩阵中「图片粘贴未实现」一条**就此收口**。
+- **`T4` `/bug` 流程（已完成）**：consent → 是否带 transcript → 可选 LLM 摘要 → **本地 zip 导出**；
+  **上传服务按范围决定不做**，交付方式只保留「导出为 zip」并给出明确离线提示；
+  `--json` 保留旧的单文件报告路径。矩阵中「`/bug` 无提示/无 zip/无上传」一条**就此收口**。
+- **验证**：全量 `ctest` **15/15 通过**（333.2s）；`tests/rpc_test.py` 新增 3 个 PTY 用例
+  （`/scoped-models` 交互、剪贴板与终端图片粘贴、`/bug` zip 导出）。
+- **已知 flaky（既有）**：`rpc_conformance` 的 `06_async_queue_cancel_recovery` 夹具存在时序竞争，
+  在 HEAD 上同样约 1/5 概率失败，非本轮引入。
+- **下一批（批次 I）**：`S9`、`C3`、`A4`（`T6`+`S10` 暂缓）。
+
+---
+
+## 2026-12-29 进度更新（批次 G：`X11` enum/namespace 代码生成 + `E1` 基线可复现）
+
+> 现行状态来源见 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md)；
+> 本节只是本文件矩阵的增量同步。批次顺序由用户确认为 **G → H → I → J**，本轮完成批次 G。
+
+- **`X11` ts-strip `enum` / 运行时 `namespace`（已完成）**：
+  - `enum` 按 `tsc` 形状生成运行时对象（`var E; (function (E) { E[E["A"] = 0] = "A"; })(E || (E = {}));`），
+    支持数值/字符串/混合成员、字符串成员名、`const enum`（保留运行时对象，同 swc/esbuild/Node）、
+    初值常量折叠（含一元/二元运算与引用前序成员）。
+  - 运行时 `namespace` 生成 IIFE 包装，支持嵌套、点号 `namespace A.B.C`、`module Foo {}`；
+    导出成员按 `tsc` 语义上提为 `N.x`（`export const/let/var`）、`N.f = f;`（`export function/class`）、
+    `E = N.E || (N.E = {})`（`export enum`）；`export interface` / `export type` 为纯类型，擦除。
+  - 命名空间体内对导出变量的引用重写为 `N.<name>`（含对象简写属性 `{ x }` → `{ x: N.x }`）；
+    类型位置、属性访问、对象键、类成员名不误改写。
+  - 矩阵中「ts-strip 不支持 `enum` / 运行时 `namespace`」一条**就此收口**；
+    decorator 与 JSX 仍为显式诊断后回退 Node（范围决定：不做）。
+  - 遗留：导出变量被内层作用域遮蔽时报诊断而非精确处理（实测 pi 生态扩展 `namespace` 用量为 0）。
+- **`E1` `compare_rpc.py` 基线可复现（已完成）**：仓库内提交上游 pi 1.11.0 录制基线
+  `tests/fixtures/rpc-baseline/default.json`；`compare_rpc.py --baseline` 离线对拍；
+  `scripts/install_pi_baseline.sh` 为可选刷新脚本；新增 `rpc_upstream_parity` ctest。
+  矩阵中「基线不可复现 / 无录制 fixtures」一条**就此收口**。
+- **验证**：全量 `ctest` **15/15 通过**（301.3s）；`tests/test_ts_strip.cpp` 新增 9 个用例 +
+  10 个 codegen 夹具（与 `tsc 5.9` 输出 compact 差分）；`tests/test_js_module.cpp` 新增 QuickJS
+  端到端用例（`enum`+`namespace` 生成代码实际执行并校验运行时值）；Node 22 行为对拍 10/10 一致。
+- **测试环境注记**：无 `/dev/pts` 的容器中直接跑 `ctest` 会得 12/15（`ai_mock_sse` 需禁用代理、
+  `rpc` 需 devpts、`test_run_limits_and_output_schema` 需 `< /dev/null`）；
+  用 `unshare --user --map-root-user --mount` + `mkdir -p /dev/pts` + 挂载 devpts + 禁用代理 +
+  `< /dev/null` 可复现 15/15。
+- **下一批（批次 H）**：`T5`（`/scoped-models` 交互子集）、`T2`（剪贴板/终端图片粘贴）、
+  `T4`（`/bug` consent + transcript + 摘要 + **本地 zip 导出**，**不做上传服务**）。
+
+---
+
+## 2026-12-29 进度更新（批次 A1/A2/E5：嵌套工具调用、AgentOptions 钩子、C++ SDK 文档）
+
+> 现行状态来源见 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md)；
+> 本节只是本文件矩阵的增量同步。
+
+- **`A1` 嵌套工具调用（已完成）**：C++ agent 层新增 `NestedCallRecorder` / `NestedToolCallRunner`
+  （`src/agent/{include/pi/agent,src}/nested_tool_calls.{hpp,cpp}`）。子调用走完整工具管道
+  （参数校验 + before/after 钩子，钩子上下文带 `parentToolCallId`），id 为 `<parent>/<n>`，
+  发射带 `parentToolCallId` 的 `tool_execution_start/update/end`，按上游 `NESTED_CALL_LIMITS`
+  截断并标记 `complete=false`，子调用 usage 经 `combineUsage()` 汇总到父 tool result。
+  `ToolResultMessage.nestedCalls` 序列化进 session（读取端向后兼容旧会话）。
+  `parentToolCallId` 全链路透出（C++ 事件 → RPC 事件流 → 扩展事件 → TUI 缩进渲染）。
+  `rpc.cpp` 的 `tools.execute` 宿主桥改为 `Agent::executeNestedToolCall()`。
+  此前矩阵中「嵌套工具调用 `parentToolCallId`」与「扩展 SDK 宿主剩余运行面」的
+  `ctx.executeTool` 语义缺口就此收口。
+- **`A2` `AgentOptions` 钩子下沉（已完成）**：C++ 库补 `convertToLlm` / `transformContext` /
+  `prepareRequest` / `finishTurn` / `prepareNextTurn` / `prepareNextTurnWithContext` /
+  `transport` / `identity` / `maxRetryDelayMs`，全部可选（缺省走内置 `toChatMessage()`，
+  不破坏现有调用方），双 `prepareNextTurn` 变体齐备且 with-context 优先；循环按上游语义编排；
+  钩子契约「不得抛异常」，实现捕获并回退默认行为。此前矩阵中「仅 JS shim 有」的状态已消除。
+- **`E5` C++ SDK 文档（已完成）**：新增 [`docs/sdk.md`](docs/sdk.md)，覆盖全部五层公开头、
+  依赖方向、线程模型、嵌套调用与循环钩子语义、ABI/稳定性约定。矩阵中「稳定 C++ AgentSession SDK /
+  公共头文件 / ABI 文档」的文档部分就此收口（ABI 跨版本稳定性仍按文档约定不做承诺）。
+- **范围决定（用户确认）**：
+  - `T4` **不做 bug 上传服务**，`/bug` 只做 consent / transcript / 摘要 / **zip 本地导出**。
+  - `X11` **只补 `enum` + 运行时 `namespace`**；decorator 与 JSX 保持显式诊断。
+  - 部分完成项保持现状并标注：`S7`（`anthropicExtraUsage`）、`S5`（树选择器搜索/折叠）、
+    `S12`/`C1`/`C2`（主题与 fullscreen 视觉 no-op）。
+  - `E2`/`E6` 无真实凭据，只能 `--dry-run`。
+- **验证**：全量 `ctest` **14/14 通过**（309.7s）；`tests/test_agent.cpp` 新增 11 个用例；
+  `tests/rpc_test.py::test_nested_tool_calls` 端到端通过；`audit_pi_ext_exports.py`
+  仍为 250 模块 / 0 missing / 30 stubs。
+- **测试环境注记**：无 `/dev/pts` 的容器中直接跑 `ctest` 会得 12/14（`ai_mock_sse` 需禁用代理、
+  `rpc` 需 devpts、`test_run_limits_and_output_schema` 需 `< /dev/null`）；
+  用 `unshare --user --map-root-user --mount` + 禁用代理 + `< /dev/null` 可复现 14/14。
+
+---
+
 ## 2026-12-25 进度更新（本文件前期矩阵的部分缺口已补齐）
 
 以下能力在前期矩阵编写后已完成，后续新会话请同时参考 `ToDo.md` / `Done.md` 与 `docs/`：

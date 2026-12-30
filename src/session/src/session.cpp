@@ -243,6 +243,34 @@ AgentMessage agentMessageFromJson(const Json& json) {
     result.content = parseBlocks(json.find("content"));
     if (const Json* d = json.find("details"); d && !d->isNull()) result.details = *d;
     if (const Json* u = json.find("usage"); u && u->isObject()) result.usage = parseUsage(*u);
+    // Sessions written before nested-call records existed simply lack the key.
+    if (const Json* n = json.find("nestedCalls"); n && n->isObject()) {
+      pi::agent::NestedToolCalls nested;
+      if (const Json* calls = n->find("calls"); calls && calls->isArray()) {
+        for (const auto& item : calls->asArray()) {
+          if (!item.isObject()) continue;
+          pi::agent::NestedToolCallRecord record;
+          record.id = jsonStringValue(item, "id");
+          record.name = jsonStringValue(item, "name");
+          if (const Json* args = item.find("arguments"); args && !args->isNull()) {
+            record.arguments = *args;
+          }
+          if (const Json* bytes = item.find("argumentsBytes"); bytes && bytes->isNumber()) {
+            record.argumentsBytes = bytes->asInt();
+          }
+          record.status = jsonStringValue(item, "status", "unfinished");
+          if (const Json* duration = item.find("durationMs"); duration && duration->isNumber()) {
+            record.durationMs = duration->asInt();
+          }
+          if (const Json* error = item.find("error"); error && error->isString()) {
+            record.error = error->asString();
+          }
+          nested.calls.push_back(std::move(record));
+        }
+      }
+      nested.complete = n->boolOr("complete", true);
+      result.nestedCalls = std::move(nested);
+    }
     result.isError = json.boolOr("isError", false);
     result.timestamp = jsonNumValue(json, "timestamp", nowMs());
     if (const Json* v = json.find("durationMs"); v && v->isNumber()) result.durationMs = v->asInt();
@@ -782,6 +810,12 @@ bool SessionStore::saveToFile(const std::filesystem::path& path, std::string* er
   records.push_back(header_.toJson());
   for (const auto& entry : entries_) records.push_back(entry.raw);
   return writeJsonlFile(path, records, error);
+}
+
+std::string SessionStore::toJsonl() const {
+  std::string out = serializeJsonLine(header_.toJson()) + "\n";
+  for (const auto& entry : entries_) out += serializeJsonLine(entry.raw) + "\n";
+  return out;
 }
 
 bool SessionStore::writeHeaderToFile(const std::filesystem::path& path,

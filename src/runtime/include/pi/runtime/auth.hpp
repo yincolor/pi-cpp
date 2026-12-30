@@ -150,6 +150,10 @@ class OAuthFlowRegistry {
 // Registry populated by built-in provider flows (Phase 4B). Empty in 4A.
 OAuthFlowRegistry& builtinOAuthFlows();
 
+// Resolves the Radius gateway origin: PI_CPP_OAUTH_RADIUS_GATEWAY, then the
+// configured provider base URL, then the default gateway.
+std::string resolveRadiusGatewayUrl(const std::string& configuredBaseUrl = {});
+
 // ---------------------------------------------------------------------------
 // Credential resolution
 // ---------------------------------------------------------------------------

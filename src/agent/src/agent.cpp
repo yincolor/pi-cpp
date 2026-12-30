@@ -87,6 +87,15 @@ Agent::Agent(AgentOptions options) {
   maxTurns_ = options.maxTurns;
   maxCost_ = options.maxCost;
   queueChanged_ = std::move(options.onQueueChanged);
+  convertToLlm_ = std::move(options.convertToLlm);
+  transformContext_ = std::move(options.transformContext);
+  prepareRequest_ = std::move(options.prepareRequest);
+  finishTurn_ = std::move(options.finishTurn);
+  prepareNextTurn_ = std::move(options.prepareNextTurn);
+  prepareNextTurnWithContext_ = std::move(options.prepareNextTurnWithContext);
+  transport_ = std::move(options.transport);
+  identity_ = std::move(options.identity);
+  maxRetryDelayMs_ = options.maxRetryDelayMs;
 }
 
 Agent::~Agent() = default;
@@ -199,6 +208,11 @@ void Agent::setToolHooks(BeforeToolCallHook before, AfterToolCallHook after) {
   afterToolCall_ = std::move(after);
 }
 
+void Agent::setNestedToolsProvider(std::function<std::vector<ToolPtr>()> provider) {
+  std::lock_guard<std::mutex> lock(nestedMutex_);
+  nestedToolsProvider_ = std::move(provider);
+}
+
 bool Agent::removeTool(const std::string& name) {
   std::lock_guard<std::mutex> lock(mutex_);
   for (auto it = tools_.begin(); it != tools_.end(); ++it) {
@@ -287,42 +301,6 @@ void Agent::setFollowUpMode(QueueMode mode) {
   followUpMode_ = mode;
 }
 
-size_t Agent::pendingMessageCount() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return steeringQueue_.size() + followUpQueue_.size();
-}
-
-void Agent::steer(const std::string& text) { steer(AgentMessage::makeUser(text)); }
-
-void Agent::steer(AgentMessage message) {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    steeringQueue_.push_back(std::move(message));
-  }
-  notifyQueueChanged();
-}
-
-void Agent::followUp(const std::string& text) { followUp(AgentMessage::makeUser(text)); }
-
-void Agent::followUp(AgentMessage message) {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    followUpQueue_.push_back(std::move(message));
-  }
-  notifyQueueChanged();
-}
-
-void Agent::clearQueue() {
-  bool changed = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    changed = !steeringQueue_.empty() || !followUpQueue_.empty();
-    steeringQueue_.clear();
-    followUpQueue_.clear();
-  }
-  if (changed) notifyQueueChanged();
-}
-
 namespace {
 
 std::string queuedMessageText(const AgentMessage& message) {
@@ -338,18 +316,79 @@ std::string queuedMessageText(const AgentMessage& message) {
 
 }  // namespace
 
+size_t Agent::pendingMessageCount() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // Upstream `AgentSession.pendingMessageCount` counts the pending mirror,
+  // not the delivery queue.
+  return pendingSteering_.size() + pendingFollowUp_.size();
+}
+
+void Agent::steer(const std::string& text) { steer(AgentMessage::makeUser(text)); }
+
+void Agent::steer(AgentMessage message) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pendingSteering_.push_back(queuedMessageText(message));
+    steeringQueue_.push_back(std::move(message));
+  }
+  notifyQueueChanged();
+}
+
+void Agent::followUp(const std::string& text) { followUp(AgentMessage::makeUser(text)); }
+
+void Agent::followUp(AgentMessage message) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pendingFollowUp_.push_back(queuedMessageText(message));
+    followUpQueue_.push_back(std::move(message));
+  }
+  notifyQueueChanged();
+}
+
+Agent::QueueSnapshot Agent::clearQueue() {
+  QueueSnapshot snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Upstream `AgentSession.clearQueue()` reads the pending mirror, clears it
+    // and clears the agent's delivery queues in one synchronous step, so the
+    // returned snapshot always matches what was actually dropped.
+    snapshot.steering = pendingSteering_;
+    snapshot.followUp = pendingFollowUp_;
+    pendingSteering_.clear();
+    pendingFollowUp_.clear();
+    steeringQueue_.clear();
+    followUpQueue_.clear();
+  }
+  // Upstream always emits a queue update here, even when the queues were
+  // already empty.
+  notifyQueueChanged();
+  return snapshot;
+}
+
+Agent::InitialQueued Agent::takeInitialSteering() {
+  InitialQueued taken;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // The initial steering poll of a run. Taking it here (on the caller's
+    // thread) keeps the poll ordered against the next queued input, which is
+    // what upstream gets from running the poll inside the prompt's microtask
+    // chain. The poll honours the steering mode, like upstream's
+    // `PendingMessageQueue.drain()`. Like upstream, draining the delivery queue
+    // leaves the pending mirror untouched: its entries leave one by one when
+    // their messages start, each emitting its own queue_update.
+    taken.steering = drainQueue(steeringQueue_, steeringMode_);
+  }
+  return taken;
+}
+
 std::vector<std::string> Agent::steeringQueueTexts() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<std::string> texts;
-  for (const auto& message : steeringQueue_) texts.push_back(queuedMessageText(message));
-  return texts;
+  return pendingSteering_;
 }
 
 std::vector<std::string> Agent::followUpQueueTexts() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<std::string> texts;
-  for (const auto& message : followUpQueue_) texts.push_back(queuedMessageText(message));
-  return texts;
+  return pendingFollowUp_;
 }
 
 void Agent::notifyQueueChanged() {
@@ -359,8 +398,8 @@ void Agent::notifyQueueChanged() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     callback = queueChanged_;
-    for (const auto& message : steeringQueue_) steering.push_back(queuedMessageText(message));
-    for (const auto& message : followUpQueue_) followUp.push_back(queuedMessageText(message));
+    steering = pendingSteering_;
+    followUp = pendingFollowUp_;
   }
   if (!callback) return;
   try {
@@ -418,7 +457,8 @@ std::vector<AgentMessage> Agent::drainSteering() {
     std::lock_guard<std::mutex> lock(mutex_);
     drained = drainQueue(steeringQueue_, steeringMode_);
   }
-  if (!drained.empty()) notifyQueueChanged();
+  // The pending mirror entries leave when each message starts (see
+  // emitMessageEvents), matching upstream's per-delivery queue_update.
   return drained;
 }
 
@@ -428,7 +468,6 @@ std::vector<AgentMessage> Agent::drainFollowUp() {
     std::lock_guard<std::mutex> lock(mutex_);
     drained = drainQueue(followUpQueue_, followUpMode_);
   }
-  if (!drained.empty()) notifyQueueChanged();
   return drained;
 }
 
@@ -458,6 +497,51 @@ void Agent::setMessageEndHook(MessageEndHook hook) {
   messageEndHook_ = std::move(hook);
 }
 
+void Agent::setConvertToLlm(ConvertToLlmHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  convertToLlm_ = std::move(hook);
+}
+
+void Agent::setTransformContext(TransformContextHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  transformContext_ = std::move(hook);
+}
+
+void Agent::setPrepareRequest(PrepareRequestHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  prepareRequest_ = std::move(hook);
+}
+
+void Agent::setFinishTurn(FinishTurnHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  finishTurn_ = std::move(hook);
+}
+
+void Agent::setPrepareNextTurn(PrepareNextTurnHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  prepareNextTurn_ = std::move(hook);
+}
+
+void Agent::setPrepareNextTurnWithContext(PrepareNextTurnWithContextHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  prepareNextTurnWithContext_ = std::move(hook);
+}
+
+void Agent::setTransport(std::string transport) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  transport_ = std::move(transport);
+}
+
+void Agent::setIdentity(pi::ai::Json identity) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  identity_ = std::move(identity);
+}
+
+void Agent::setMaxRetryDelayMs(int64_t maxRetryDelayMs) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  maxRetryDelayMs_ = maxRetryDelayMs;
+}
+
 AgentMessage Agent::applyMessageEndHook(const AgentMessage& message) const {
   MessageEndHook hook;
   {
@@ -473,6 +557,28 @@ AgentMessage Agent::applyMessageEndHook(const AgentMessage& message) const {
 }
 
 void Agent::emitMessageEvents(const AgentMessage& message) {
+  // Upstream removes a delivered queued message from the pending mirror on its
+  // user message_start and emits queue_update before the event itself, so the
+  // UI sees the updated queue state one delivery at a time.
+  if (message.role == AgentMessage::Role::User) {
+    const std::string text = queuedMessageText(message);
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto steering = std::find(pendingSteering_.begin(), pendingSteering_.end(), text);
+      if (steering != pendingSteering_.end()) {
+        pendingSteering_.erase(steering);
+        changed = true;
+      } else {
+        const auto followUp = std::find(pendingFollowUp_.begin(), pendingFollowUp_.end(), text);
+        if (followUp != pendingFollowUp_.end()) {
+          pendingFollowUp_.erase(followUp);
+          changed = true;
+        }
+      }
+    }
+    if (changed) notifyQueueChanged();
+  }
   AgentEvent start;
   start.type = AgentEvent::Type::MessageStart;
   start.message = message;
@@ -486,6 +592,75 @@ void Agent::emitMessageEvents(const AgentMessage& message) {
 // ---------------------------------------------------------------------------
 // Request construction
 // ---------------------------------------------------------------------------
+
+std::vector<AgentMessage> Agent::snapshotMessages() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return messages_;
+}
+
+std::optional<AgentTurnDecision> Agent::runFinishTurn(const AgentTurnContext& turn,
+                                                      CancelToken& cancel) {
+  FinishTurnHook finishTurn;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    finishTurn = finishTurn_;
+  }
+  if (!finishTurn) return std::nullopt;
+  try {
+    return finishTurn(turn, cancel);
+  } catch (...) {
+    // Contract: must not throw. Preserve normal scheduling.
+    return std::nullopt;
+  }
+}
+
+std::vector<pi::ai::ChatMessage> Agent::buildLlmMessages(
+    const std::vector<AgentMessage>& messages, CancelToken& cancel) const {
+  TransformContextHook transformContext;
+  ConvertToLlmHook convertToLlm;
+  bool blockImages = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    transformContext = transformContext_;
+    convertToLlm = convertToLlm_;
+    blockImages = blockImages_;
+  }
+
+  std::vector<AgentMessage> transformed = messages;
+  if (transformContext) {
+    try {
+      transformed = transformContext(messages, cancel);
+    } catch (...) {
+      // Contract: must not throw. Fall back to the untouched context.
+      transformed = messages;
+    }
+  }
+
+  std::vector<pi::ai::ChatMessage> out;
+  if (convertToLlm) {
+    try {
+      out = convertToLlm(transformed);
+    } catch (...) {
+      out.clear();
+    }
+  }
+  if (out.empty() && !convertToLlm) {
+    out.reserve(transformed.size());
+    for (const auto& message : transformed) out.push_back(message.toChatMessage());
+  } else if (out.empty() && convertToLlm && transformed.empty()) {
+    // An empty context legitimately converts to no messages.
+  }
+  if (blockImages) {
+    for (auto& chat : out) {
+      for (auto& block : chat.content) {
+        if (block.type == pi::ai::ContentType::Image) {
+          block = pi::ai::ContentBlock::makeText("Image reading is disabled.");
+        }
+      }
+    }
+  }
+  return out;
+}
 
 pi::ai::StreamRequest Agent::buildRequest() const {
   pi::ai::StreamRequest request;
@@ -505,15 +680,10 @@ pi::ai::StreamRequest Agent::buildRequest() const {
     for (const auto& message : messages_) {
       pi::ai::ChatMessage chat = message.toChatMessage();
       if (blockImages_) {
-        bool changed = false;
         for (auto& block : chat.content) {
           if (block.type == pi::ai::ContentType::Image) {
             block = pi::ai::ContentBlock::makeText("Image reading is disabled.");
-            changed = true;
           }
-        }
-        if (changed && chat.role == "user") {
-          // Keep a single placeholder per image; matches pi behavior closely.
         }
       }
       request.messages.push_back(std::move(chat));
@@ -523,6 +693,9 @@ pi::ai::StreamRequest Agent::buildRequest() const {
     request.maxTokens = maxTokens_;
     request.temperature = temperature_;
     request.thinkingBudgets = thinkingBudgets_;
+    if (!transport_.empty()) request.transport = transport_;
+    if (!identity_.isNull()) request.identity = identity_;
+    request.maxRetryDelayMs = maxRetryDelayMs_;
   }
   return request;
 }
@@ -532,7 +705,9 @@ pi::ai::StreamRequest Agent::buildRequest() const {
 // ---------------------------------------------------------------------------
 
 Agent::PreparedToolCall Agent::prepareToolCall(const pi::ai::AssistantMessage& assistant,
-                                               const pi::ai::ContentBlock& call, CancelToken& cancel) {
+                                               const pi::ai::ContentBlock& call, CancelToken& cancel,
+                                               const std::string& parentToolCallId,
+                                               bool useNestedTools) {
   PreparedToolCall prepared;
   prepared.assistant = assistant;
   prepared.call = call;
@@ -545,6 +720,22 @@ Agent::PreparedToolCall Agent::prepareToolCall(const pi::ai::AssistantMessage& a
     return prepared;
   }
   prepared.tool = findTool(call.toolName);
+  if (!prepared.tool && useNestedTools) {
+    // Nested calls may reach tools that are not active for the model.
+    std::function<std::vector<ToolPtr>()> provider;
+    {
+      std::lock_guard<std::mutex> lock(nestedMutex_);
+      provider = nestedToolsProvider_;
+    }
+    if (provider) {
+      for (const auto& tool : provider()) {
+        if (tool && tool->name() == call.toolName) {
+          prepared.tool = tool;
+          break;
+        }
+      }
+    }
+  }
   if (!prepared.tool) {
     prepared.immediate = true;
     prepared.result = ToolResult::error("Tool " + call.toolName + " not found");
@@ -581,7 +772,7 @@ Agent::PreparedToolCall Agent::prepareToolCall(const pi::ai::AssistantMessage& a
   }
   if (beforeToolCall_) {
     try {
-      BeforeToolCallContext context{&assistant, &call, &prepared.args};
+      BeforeToolCallContext context{&assistant, &call, &prepared.args, parentToolCallId};
       BeforeToolCallResult result = beforeToolCall_(context, cancel);
       if (result.block) {
         prepared.immediate = true;
@@ -615,19 +806,26 @@ Agent::PreparedToolCall Agent::prepareToolCall(const pi::ai::AssistantMessage& a
   return prepared;
 }
 
-Agent::ExecutedToolCall Agent::executePreparedToolCall(const PreparedToolCall& prepared,
-                                                       CancelToken& cancel, bool emitUpdates) {
+Agent::ExecutedToolCall Agent::executePreparedToolCall(
+    const PreparedToolCall& prepared, CancelToken& cancel, bool emitUpdates,
+    const std::string& parentToolCallId, const ToolUpdateCallback& externalOnUpdate,
+    const std::optional<std::filesystem::path>& cwdOverride) {
   ExecutedToolCall executed;
   const auto startedAt = std::chrono::steady_clock::now();
   ToolUpdateCallback onUpdate;
-  if (emitUpdates) {
-    onUpdate = [&](const ToolResult& partial) {
+  if (externalOnUpdate) {
+    // The caller owns update emission (the nested runner wraps it so events
+    // carry `parentToolCallId`); forward partial results without emitting.
+    onUpdate = externalOnUpdate;
+  } else if (emitUpdates) {
+    onUpdate = [&, parentToolCallId](const ToolResult& partial) {
       AgentEvent event;
       event.type = AgentEvent::Type::ToolExecutionUpdate;
       event.toolCallId = prepared.call.toolCallId;
       event.toolName = prepared.call.toolName;
       event.args = prepared.call.arguments;
       event.result = partial;
+      event.parentToolCallId = parentToolCallId;
       emit(std::move(event));
     };
   }
@@ -639,6 +837,7 @@ Agent::ExecutedToolCall Agent::executePreparedToolCall(const PreparedToolCall& p
       model = model_;
       cwd = cwd_;
     }
+    if (cwdOverride) cwd = *cwdOverride;
     pi::agent::ToolExecutionContext context;
     context.cwd = cwd;
     context.model = &model;
@@ -658,11 +857,11 @@ Agent::ExecutedToolCall Agent::executePreparedToolCall(const PreparedToolCall& p
 }
 
 void Agent::applyAfterToolCall(const PreparedToolCall& prepared, ExecutedToolCall& executed,
-                               CancelToken& cancel) {
+                               CancelToken& cancel, const std::string& parentToolCallId) {
   if (!afterToolCall_) return;
   try {
     AfterToolCallContext context{&prepared.assistant, &prepared.call, &prepared.args,
-                                 &executed.result, executed.isError};
+                                 &executed.result, executed.isError, parentToolCallId};
     AfterToolCallResult overrideResult = afterToolCall_(context, cancel);
     if (overrideResult.content) executed.result.content = *overrideResult.content;
     if (overrideResult.details) executed.result.details = *overrideResult.details;
@@ -680,7 +879,8 @@ void Agent::applyAfterToolCall(const PreparedToolCall& prepared, ExecutedToolCal
 }
 
 void Agent::emitToolExecutionEnd(const pi::ai::ContentBlock& call, const ToolResult& result,
-                                 bool isError, std::optional<int64_t> durationMs) {
+                                 bool isError, std::optional<int64_t> durationMs,
+                                 const std::string& parentToolCallId) {
   AgentEvent event;
   event.type = AgentEvent::Type::ToolExecutionEnd;
   event.toolCallId = call.toolCallId;
@@ -688,6 +888,7 @@ void Agent::emitToolExecutionEnd(const pi::ai::ContentBlock& call, const ToolRes
   event.result = result;
   event.isError = isError;
   event.durationMs = durationMs;
+  event.parentToolCallId = parentToolCallId;
   emit(std::move(event));
 }
 
@@ -704,6 +905,84 @@ ToolResultMessage Agent::makeToolResultMessage(const std::string& toolCallId,
   message.timestamp = nowMs();
   message.durationMs = durationMs;
   return message;
+}
+
+NestedToolCallRunner& Agent::nestedRunner() {
+  std::lock_guard<std::mutex> lock(nestedMutex_);
+  if (!nestedRunner_) {
+    NestedToolCallHost host;
+    host.getTools = [this]() {
+      std::function<std::vector<ToolPtr>()> provider;
+      {
+        std::lock_guard<std::mutex> nestedLock(nestedMutex_);
+        provider = nestedToolsProvider_;
+      }
+      return provider ? provider() : tools();
+    };
+    host.isSequential = [this]() {
+      return toolExecutionMode() == ToolExecutionMode::Sequential;
+    };
+    host.runToolCall = [this](const pi::ai::ContentBlock& toolCall,
+                              const std::string& parentToolCallId,
+                              const NestedToolCallOptions& options) {
+      NestedToolCallOutcome outcome;
+      // Nested calls resolve against the agent's tools and go through the same
+      // pipeline (validation + before/after hooks) as model-issued calls.
+      pi::ai::AssistantMessage assistant;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = messages_.rbegin(); it != messages_.rend(); ++it) {
+          if (it->role == AgentMessage::Role::Assistant && it->assistant) {
+            assistant = *it->assistant;
+            break;
+          }
+        }
+      }
+      CancelToken localCancel;
+      CancelToken& cancel = options.signal ? *options.signal : localCancel;
+      PreparedToolCall prepared =
+          prepareToolCall(assistant, toolCall, cancel, parentToolCallId, true);
+      if (prepared.immediate) {
+        outcome.result = prepared.result;
+        outcome.isError = prepared.isError;
+        return outcome;
+      }
+      // Updates are emitted by the runner's own onUpdate wrapper so they carry
+      // `parentToolCallId`; forward partial results to it instead of emitting.
+      ExecutedToolCall executed = executePreparedToolCall(
+          prepared, cancel, false, parentToolCallId, options.onUpdate, options.cwd);
+      applyAfterToolCall(prepared, executed, cancel, parentToolCallId);
+      outcome.result = executed.result;
+      outcome.isError = executed.isError;
+      outcome.durationMs = executed.durationMs;
+      return outcome;
+    };
+    host.emit = [this](AgentEvent event) { emit(std::move(event)); };
+    nestedRunner_ = std::make_unique<NestedToolCallRunner>(std::move(host));
+  }
+  return *nestedRunner_;
+}
+
+NestedToolCallOutcome Agent::executeNestedToolCall(
+    const std::string& parentToolCallId, const std::string& name, const pi::ai::Json& args,
+    CancelToken* signal, const ToolUpdateCallback& onUpdate,
+    const std::optional<std::filesystem::path>& cwd) {
+  NestedToolCallOptions options;
+  options.signal = signal;
+  options.onUpdate = onUpdate;
+  options.cwd = cwd;
+  return nestedRunner().execute(parentToolCallId, name, args, options);
+}
+
+void Agent::applyNestedCallRecord(ToolResultMessage& message) {
+  std::lock_guard<std::mutex> lock(nestedMutex_);
+  if (!nestedRunner_) return;
+  std::optional<NestedCallSummary> summary = nestedRunner_->takeRecord(message.toolCallId);
+  if (!summary) return;
+  if (summary->calls) message.nestedCalls = std::move(*summary->calls);
+  if (summary->usage) {
+    message.usage = message.usage ? combineUsage(*message.usage, *summary->usage) : *summary->usage;
+  }
 }
 
 ToolResultMessage Agent::executeSingleTool(const pi::ai::AssistantMessage& assistant,
@@ -735,6 +1014,7 @@ ToolResultMessage Agent::executeSingleTool(const pi::ai::AssistantMessage& assis
   ToolResultMessage message =
       makeToolResultMessage(call.toolCallId, call.toolName, executed.result, executed.isError,
                             executed.durationMs);
+  applyNestedCallRecord(message);
   AgentMessage agentMessage = AgentMessage::makeToolResult(message);
   agentMessage = applyMessageEndHook(agentMessage);
   if (agentMessage.toolResult) message = *agentMessage.toolResult;
@@ -768,6 +1048,7 @@ std::vector<ToolResultMessage> Agent::failTruncatedToolCalls(
     emitToolExecutionEnd(call, result, true, std::nullopt);
     ToolResultMessage message =
         makeToolResultMessage(call.toolCallId, call.toolName, result, true, std::nullopt);
+    applyNestedCallRecord(message);
     AgentMessage toolMessage = AgentMessage::makeToolResult(message);
     toolMessage = applyMessageEndHook(toolMessage);
     if (toolMessage.toolResult) message = *toolMessage.toolResult;
@@ -875,6 +1156,7 @@ Agent::ExecutedToolBatch Agent::executeToolCalls(
     ToolResultMessage message = makeToolResultMessage(
         preparedCalls[i].call.toolCallId, preparedCalls[i].call.toolName, results[i].result,
         results[i].isError, results[i].durationMs);
+    applyNestedCallRecord(message);
     emitMessageEvents(AgentMessage::makeToolResult(message));
     messages.push_back(std::move(message));
   }
@@ -889,7 +1171,9 @@ Agent::ExecutedToolBatch Agent::executeToolCalls(
 
 RunResult Agent::prompt(const std::string& text) { return prompt(AgentMessage::makeUser(text)); }
 
-RunResult Agent::prompt(AgentMessage message) {
+RunResult Agent::prompt(AgentMessage message) { return prompt(std::move(message), takeInitialSteering()); }
+
+RunResult Agent::prompt(AgentMessage message, InitialQueued initial) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (isStreaming_) {
@@ -910,7 +1194,9 @@ RunResult Agent::prompt(AgentMessage message) {
   emit(std::move(turnStart));
   emitMessageEvents(message);
 
-  std::vector<AgentMessage> pending = drainSteering();
+  // The initial steering poll. `initial` was taken before the run started, so
+  // messages that arrive while the run is starting are not picked up here.
+  std::vector<AgentMessage> pending = std::move(initial.steering);
   return runLoop(std::move(newMessages), std::move(pending), true);
 }
 
@@ -963,6 +1249,11 @@ RunResult Agent::runLoop(std::vector<AgentMessage> newMessages, std::vector<Agen
       pendingToolCalls_.clear();
       activeCancel_.reset();
     }
+    {
+      // Drop any nested-call scopes the run left behind (pi clears on agent_end).
+      std::lock_guard<std::mutex> lock(nestedMutex_);
+      if (nestedRunner_) nestedRunner_->clear();
+    }
     return result;
   };
 
@@ -970,14 +1261,66 @@ RunResult Agent::runLoop(std::vector<AgentMessage> newMessages, std::vector<Agen
   pi::ai::StopReason lastStopReason = pi::ai::StopReason::Stop;
   int64_t modelCallCount = 0;
   double accumulatedCost = 0.0;
+  // Set after a turn completes; drives prepareNextTurn on the next iteration.
+  std::optional<AgentTurnContext> lastCompletedTurn;
+  // finishTurn asked for one more provider request with the current context.
+  bool explicitContinuation = false;
+
+  // Applies a context/model/thinking replacement from a loop hook.
+  auto applyRuntimeUpdate = [this](const std::optional<std::vector<AgentMessage>>& context,
+                                   const std::optional<pi::ai::Model>& nextModel,
+                                   const std::optional<ThinkingLevel>& nextThinking) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (context) messages_ = *context;
+    if (nextModel) {
+      model_ = *nextModel;
+      if (model_.provider.empty()) model_.provider = provider_.id;
+    }
+    if (nextThinking) thinkingLevel_ = *nextThinking;
+  };
+
   while (true) {
     while (hasMoreToolCalls || !pending.empty()) {
+      std::vector<AgentMessage> preparedMessages;
+      if (lastCompletedTurn) {
+        // prepareNextTurn runs after turn_end, immediately before the next
+        // turn starts. The with-context variant wins when both are set.
+        PrepareNextTurnHook prepareNextTurn;
+        PrepareNextTurnWithContextHook prepareNextTurnWithContext;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          prepareNextTurn = prepareNextTurn_;
+          prepareNextTurnWithContext = prepareNextTurnWithContext_;
+        }
+        std::optional<AgentLoopTurnUpdate> update;
+        if (prepareNextTurnWithContext) {
+          try {
+            update = prepareNextTurnWithContext(*lastCompletedTurn, *cancel);
+          } catch (...) {
+            update.reset();
+          }
+        } else if (prepareNextTurn) {
+          try {
+            update = prepareNextTurn(*lastCompletedTurn);
+          } catch (...) {
+            update.reset();
+          }
+        }
+        if (update) {
+          applyRuntimeUpdate(update->context, update->model, update->thinkingLevel);
+          if (update->messages) preparedMessages = std::move(*update->messages);
+        }
+        // Preparation can be long-running (compaction); pick up steering queued
+        // while it ran, but only when the earlier poll returned nothing.
+        if (pending.empty()) pending = drainSteering();
+      }
       if (!inTurn) {
         AgentEvent turnStart;
         turnStart.type = AgentEvent::Type::TurnStart;
         emit(std::move(turnStart));
         inTurn = true;
       }
+      for (auto& message : preparedMessages) pending.push_back(std::move(message));
       for (auto& message : pending) {
         AgentMessage transformed = applyMessageEndHook(message);
         appendMessage(transformed);
@@ -986,7 +1329,35 @@ RunResult Agent::runLoop(std::vector<AgentMessage> newMessages, std::vector<Agen
       }
       pending.clear();
 
+      // prepareRequest runs immediately before every conversational provider
+      // request, including the first; pending messages are already appended.
+      {
+        PrepareRequestHook prepareRequest;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          prepareRequest = prepareRequest_;
+        }
+        if (prepareRequest) {
+          PrepareRequestContext requestContext;
+          requestContext.context = snapshotMessages();
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            requestContext.model = model_;
+            requestContext.thinkingLevel = thinkingLevel_;
+          }
+          AgentRequestUpdate update;
+          try {
+            update = prepareRequest(requestContext, *cancel);
+          } catch (...) {
+            update = AgentRequestUpdate();
+          }
+          applyRuntimeUpdate(update.context, update.model, update.thinkingLevel);
+        }
+      }
+
       pi::ai::StreamRequest request = buildRequest();
+      // transformContext + convertToLlm decide what actually reaches the model.
+      request.messages = buildLlmMessages(snapshotMessages(), *cancel);
       pi::ai::ProviderConfig provider;
       pi::ai::Model model;
       {
@@ -1037,6 +1408,22 @@ RunResult Agent::runLoop(std::vector<AgentMessage> newMessages, std::vector<Agen
         assistantMessage.durationMs = elapsedMs(streamStartedAt);
       } else {
         ++modelCallCount;
+        // Upstream announces the assistant message when the request is issued,
+        // not when the first provider chunk arrives. That keeps the message
+        // start ordered before the events of the running stream.
+        {
+          pi::ai::AssistantMessage announced;
+          announced.api = model.api;
+          announced.provider = model.provider;
+          announced.model = model.id;
+          announced.timestamp = nowMs();
+          announced.thinkingLevel = requestedThinkingLevel;
+          AgentEvent announcedEvent;
+          announcedEvent.type = AgentEvent::Type::MessageStart;
+          announcedEvent.message = AgentMessage::makeAssistant(announced);
+          emit(std::move(announcedEvent));
+          started = true;
+        }
         StreamCallbacks callbacks;
         callbacks.cancel = cancel.get();
         callbacks.onEvent = [&](const pi::ai::StreamEvent& event) {
@@ -1044,18 +1431,15 @@ RunResult Agent::runLoop(std::vector<AgentMessage> newMessages, std::vector<Agen
               event.type == pi::ai::StreamEvent::Type::Error) {
             return;
           }
-          if (!event.partial) return;
           AgentMessage snapshot = AgentMessage::makeAssistant(*event.partial);
           {
             std::lock_guard<std::mutex> lock(mutex_);
             streamingMessage_ = snapshot;
           }
           if (event.type == pi::ai::StreamEvent::Type::Start) {
+            // The assistant message was already announced when the request was
+            // issued.
             started = true;
-            AgentEvent startEvent;
-            startEvent.type = AgentEvent::Type::MessageStart;
-            startEvent.message = snapshot;
-            emit(std::move(startEvent));
           } else {
             AgentEvent update;
             update.type = AgentEvent::Type::MessageUpdate;
@@ -1140,6 +1524,13 @@ RunResult Agent::runLoop(std::vector<AgentMessage> newMessages, std::vector<Agen
           std::lock_guard<std::mutex> lock(mutex_);
           errorMessage_ = errorText;
         }
+        // Error and aborted responses remain hard exits, but finishTurn still
+        // observes the completed turn.
+        AgentTurnContext turnContext;
+        turnContext.message = assistantMessage;
+        turnContext.context = snapshotMessages();
+        turnContext.newMessages = newMessages;
+        runFinishTurn(turnContext, *cancel);
         AgentEvent turnEnd;
         turnEnd.type = AgentEvent::Type::TurnEnd;
         turnEnd.message = assistantAgentMessage;
@@ -1181,6 +1572,17 @@ RunResult Agent::runLoop(std::vector<AgentMessage> newMessages, std::vector<Agen
       } else {
         hasMoreToolCalls = false;
       }
+
+      AgentTurnContext turnContext;
+      turnContext.message = assistantMessage;
+      turnContext.toolResults = toolResults;
+      turnContext.context = snapshotMessages();
+      turnContext.newMessages = newMessages;
+      lastCompletedTurn = turnContext;
+
+      // finishTurn runs after the assistant message and all tool-result
+      // messages have been emitted, immediately before turn_end.
+      std::optional<AgentTurnDecision> decision = runFinishTurn(turnContext, *cancel);
       {
         AgentEvent turnEnd;
         turnEnd.type = AgentEvent::Type::TurnEnd;
@@ -1188,14 +1590,36 @@ RunResult Agent::runLoop(std::vector<AgentMessage> newMessages, std::vector<Agen
         turnEnd.toolResults = toolResults;
         emit(std::move(turnEnd));
       }
+      if (decision && decision->action == AgentTurnDecision::Action::End) {
+        AgentEvent agentEnd;
+        agentEnd.type = AgentEvent::Type::AgentEnd;
+        agentEnd.messages = newMessages;
+        emit(std::move(agentEnd));
+        RunResult result;
+        result.ok = true;
+        result.stopReason = lastStopReason;
+        result.newMessages = std::move(newMessages);
+        return finishRun(std::move(result));
+      }
+
+      explicitContinuation = decision && decision->action == AgentTurnDecision::Action::Continue;
       inTurn = false;
       pending = drainSteering();
+      if (hasMoreToolCalls || !pending.empty()) explicitContinuation = false;
     }
 
     std::vector<AgentMessage> followUp = drainFollowUp();
     if (!followUp.empty()) {
       pending = std::move(followUp);
       hasMoreToolCalls = false;
+      explicitContinuation = false;
+      continue;
+    }
+    // No natural request was selected, so fulfill the continuation decision
+    // with one context-only turn.
+    if (explicitContinuation) {
+      explicitContinuation = false;
+      hasMoreToolCalls = true;
       continue;
     }
     break;

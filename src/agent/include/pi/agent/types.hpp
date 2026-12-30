@@ -81,6 +81,37 @@ class Tool {
 };
 using ToolPtr = std::shared_ptr<Tool>;
 
+// One call a tool made through `ctx.executeTool()`. Mirrors pi's
+// `NestedToolCallRecord`; results are not recorded, only the call metadata.
+struct NestedToolCallRecord {
+  std::string id;
+  std::string name;
+  // Omitted when over the size limits; `argumentsBytes` then gives their size.
+  std::optional<pi::ai::Json> arguments;
+  // UTF-8 size of the arguments as JSON, set when `arguments` is omitted.
+  std::optional<int64_t> argumentsBytes;
+  // "ok" | "error" | "unfinished" (still running when the calling tool finished).
+  std::string status = "unfinished";
+  std::optional<int64_t> durationMs;
+  // Error text, truncated to NestedCallLimits::maxErrorChars.
+  std::optional<std::string> error;
+};
+
+// Bounded record of the nested calls a tool made.
+struct NestedToolCalls {
+  std::vector<NestedToolCallRecord> calls;
+  // False when calls were dropped, arguments omitted, or calls had not finished.
+  bool complete = true;
+};
+
+// Limits of the nested-call record on a tool result (pi's NESTED_CALL_LIMITS).
+struct NestedCallLimits {
+  static constexpr size_t maxCalls = 256;
+  static constexpr size_t maxArgumentBytesPerCall = 8 * 1024;
+  static constexpr size_t maxArgumentBytesTotal = 32 * 1024;
+  static constexpr size_t maxErrorChars = 500;
+};
+
 // Agent turn transcript message. Maps to the four pi roles.
 struct ToolResultMessage {
   std::string toolCallId;
@@ -88,6 +119,9 @@ struct ToolResultMessage {
   std::vector<pi::ai::ContentBlock> content;
   pi::ai::Json details;
   std::optional<pi::ai::Usage> usage;
+  // Calls this tool made to other tools. Kept for the session record; not sent
+  // to the model.
+  std::optional<NestedToolCalls> nestedCalls;
   bool isError = false;
   int64_t timestamp = 0;
   std::optional<int64_t> durationMs;
@@ -126,6 +160,8 @@ struct BeforeToolCallContext {
   const pi::ai::AssistantMessage* assistantMessage = nullptr;
   const pi::ai::ContentBlock* toolCall = nullptr;
   const pi::ai::Json* args = nullptr;
+  // Set when another tool (for example a codemode script) made this call.
+  std::string parentToolCallId;
 };
 
 struct BeforeToolCallResult {
@@ -146,6 +182,8 @@ struct AfterToolCallContext {
   const pi::ai::Json* args = nullptr;
   const ToolResult* result = nullptr;
   bool isError = false;
+  // Set when another tool (for example a codemode script) made this call.
+  std::string parentToolCallId;
 };
 
 struct AfterToolCallResult {
@@ -156,6 +194,103 @@ struct AfterToolCallResult {
   std::optional<bool> terminate;
 };
 using AfterToolCallHook = std::function<AfterToolCallResult(const AfterToolCallContext&, CancelToken&)>;
+
+// ---------------------------------------------------------------------------
+// Agent loop hooks (pi's AgentLoopConfig / AgentOptions)
+//
+// Every hook is optional. The contracts mirror pi: a hook must not throw or
+// reject — the agent catches exceptions and falls back to the default behavior
+// so a faulty hook cannot interrupt the loop without a normal event sequence.
+// ---------------------------------------------------------------------------
+
+// Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
+// AgentMessages that cannot be converted (UI-only notifications, status
+// messages) should be filtered out. Empty => the built-in `toChatMessage()`
+// conversion of every message.
+using ConvertToLlmHook =
+    std::function<std::vector<pi::ai::ChatMessage>(const std::vector<AgentMessage>&)>;
+
+// Optional transform applied to the context before `convertToLlm`, for
+// operations that work at the AgentMessage level (context-window pruning,
+// injecting external context). Empty => the transcript is used as-is.
+using TransformContextHook =
+    std::function<std::vector<AgentMessage>(const std::vector<AgentMessage>&, CancelToken&)>;
+
+// Runtime state available immediately before a conversational provider request.
+struct PrepareRequestContext {
+  std::vector<AgentMessage> context;
+  pi::ai::Model model;
+  ThinkingLevel thinkingLevel = ThinkingLevel::Off;
+};
+
+// Replacement runtime state for the provider request being prepared.
+struct AgentRequestUpdate {
+  std::optional<std::vector<AgentMessage>> context;
+  std::optional<pi::ai::Model> model;
+  std::optional<ThinkingLevel> thinkingLevel;
+};
+
+// Called immediately before every conversational provider request, including
+// the first. Pending messages have already been appended and emitted. The
+// returned state replaces the runtime values for this and later requests in
+// the run. This hook does not poll queues.
+using PrepareRequestHook =
+    std::function<AgentRequestUpdate(const PrepareRequestContext&, CancelToken&)>;
+
+// Context passed to completed-turn callbacks.
+struct AgentTurnContext {
+  // The assistant message that completed the turn.
+  pi::ai::AssistantMessage message;
+  // Tool result messages emitted for the completed turn.
+  std::vector<ToolResultMessage> toolResults;
+  // Current agent context after the turn's assistant message and tool results
+  // have been appended.
+  std::vector<AgentMessage> context;
+  // Messages this loop invocation returns if it exits at this point. Prompt
+  // runs include the initial prompt messages; continuation runs do not include
+  // pre-existing context messages.
+  std::vector<AgentMessage> newMessages;
+};
+
+// Decision returned by FinishTurnHook. Returning nullopt preserves normal
+// scheduling.
+struct AgentTurnDecision {
+  enum class Action { Continue, End };
+  Action action = Action::Continue;
+};
+
+// Called after the assistant message and all tool-result messages have been
+// emitted, immediately before `turn_end`. `End` ends the run without polling
+// queues or preparing another request. On a normal turn, `Continue` ensures one
+// next provider request; tool-result, steering, or follow-up scheduling can
+// satisfy that request and adds no extra request, otherwise the loop continues
+// once with the current context. Error and aborted responses remain hard exits.
+using FinishTurnHook =
+    std::function<std::optional<AgentTurnDecision>(const AgentTurnContext&, CancelToken&)>;
+
+// Replacement runtime state used by the agent loop before starting another
+// provider request.
+struct AgentLoopTurnUpdate {
+  // Context for the next provider request.
+  std::optional<std::vector<AgentMessage>> context;
+  // Messages to append before the next provider request, with normal lifecycle
+  // events.
+  std::optional<std::vector<AgentMessage>> messages;
+  // Model for the next provider request.
+  std::optional<pi::ai::Model> model;
+  // Thinking level for the next provider request.
+  std::optional<ThinkingLevel> thinkingLevel;
+};
+
+// Called after `turn_end` when the loop will continue, immediately before the
+// next turn starts. Return replacement context/model/thinking state or messages
+// to append to affect that turn. Return nullopt to keep the current state.
+using PrepareNextTurnHook =
+    std::function<std::optional<AgentLoopTurnUpdate>(const AgentTurnContext&)>;
+
+// Same as PrepareNextTurnHook, additionally receiving the agent abort signal.
+using PrepareNextTurnWithContextHook =
+    std::function<std::optional<AgentLoopTurnUpdate>(const AgentTurnContext&, CancelToken&)>;
 
 // ---------------------------------------------------------------------------
 // Streaming injection (the default implementation wraps pi::ai::StreamClient)
@@ -210,16 +345,24 @@ struct AgentEvent {
   ToolResult result;         // ToolExecutionEnd / ToolExecutionUpdate
   bool isError = false;      // ToolExecutionEnd
   std::optional<int64_t> durationMs;
+  // Set when another tool (for example a codemode script) made this call.
+  std::string parentToolCallId;
 
   pi::ai::Json toJson() const;
 };
 
 std::string agentEventTypeName(AgentEvent::Type type);
 
+// Sum of two usages, keeping the optional token splits when either side reports
+// them (pi's `combineUsage`). `cost.totalFromProvider` stays true only when
+// every part is provider-reported.
+pi::ai::Usage combineUsage(const pi::ai::Usage& first, const pi::ai::Usage& second);
+
 // Serialization helpers (pi camelCase field names) shared with the runtime layer.
 pi::ai::Json contentBlockToJson(const pi::ai::ContentBlock& block);
 pi::ai::Json assistantMessageToJson(const pi::ai::AssistantMessage& message);
 pi::ai::Json toolResultToJson(const ToolResult& result);
+pi::ai::Json nestedToolCallsToJson(const NestedToolCalls& nested);
 pi::ai::Json agentMessageToJson(const AgentMessage& message);
 pi::ai::Json assistantStreamEventToJson(const pi::ai::StreamEvent& event,
                                         const AgentMessage* partialMessage);
@@ -257,6 +400,25 @@ struct AgentOptions {
   // Optional per-run resource limits.
   std::optional<int64_t> maxTurns;
   std::optional<double> maxCost;
+
+  // --- Loop hooks (pi's AgentOptions) --------------------------------------
+  ConvertToLlmHook convertToLlm;
+  TransformContextHook transformContext;
+  PrepareRequestHook prepareRequest;
+  FinishTurnHook finishTurn;
+  PrepareNextTurnHook prepareNextTurn;
+  PrepareNextTurnWithContextHook prepareNextTurnWithContext;
+
+  // --- Provider request options forwarded to the stream function -----------
+  // "sse" | "websocket" | "websocket-cached" | "auto"; empty uses the runtime
+  // default.
+  std::string transport;
+  // ClientIdentity JSON (User-Agent + optional provider attribution); null
+  // means pi-ai defaults.
+  pi::ai::Json identity;
+  // Maximum accepted server Retry-After delay in ms; <= 0 disables the cap and
+  // -1 uses the 60s default.
+  int64_t maxRetryDelayMs = -1;
 };
 
 struct RunResult {

@@ -4337,6 +4337,10 @@ pi::agent::BeforeToolCallHook PiExtHost::beforeToolCallHook() const {
         context.toolCall ? context.toolCall->toolName : std::string();
     event.set("toolCallId", toolCallId);
     event.set("toolName", toolName);
+    // Set when another tool (for example a codemode script) made this call.
+    if (!context.parentToolCallId.empty()) {
+      event.set("parentToolCallId", context.parentToolCallId);
+    }
     const Json input = context.args ? *context.args : Json::object();
     event.set("input", input);
     try {
@@ -4372,6 +4376,10 @@ pi::agent::AfterToolCallHook PiExtHost::afterToolCallHook() const {
     event.set("toolCallId",
               context.toolCall ? context.toolCall->toolCallId : std::string());
     event.set("toolName", context.toolCall ? context.toolCall->toolName : std::string());
+    // Set when another tool (for example a codemode script) made this call.
+    if (!context.parentToolCallId.empty()) {
+      event.set("parentToolCallId", context.parentToolCallId);
+    }
     event.set("input", context.args ? *context.args : Json::object());
     event.set("content", contentBlocksToJson(context.result->content));
     if (!context.result->details.isNull()) event.set("details", context.result->details);

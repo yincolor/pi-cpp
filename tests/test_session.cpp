@@ -12,6 +12,7 @@
 #include "pi/session/prompt_history.hpp"
 #include "pi/session/prompt_templates.hpp"
 #include "pi/session/skills.hpp"
+#include "pi/session/usage_totals.hpp"
 
 using namespace pi::session;
 using pi::agent::AgentMessage;
@@ -792,6 +793,76 @@ void testPromptHistory() {
 
 }  // namespace
 
+void testUsageTotals() {
+  // Usage totals accumulate across the session entries.
+  UsageTotals totals = createUsageTotals();
+  CHECK_EQ(totals.tokens(), 0);
+  Json usage = Json::object();
+  usage.set("input", 10);
+  usage.set("output", 4);
+  usage.set("cacheRead", 2);
+  usage.set("cacheWrite", 1);
+  Json cost = Json::object();
+  cost.set("total", 0.25);
+  usage.set("cost", cost);
+  addUsageToTotals(&totals, usage);
+  addUsageToTotals(&totals, usage);
+  CHECK_EQ(totals.input, 20);
+  CHECK_EQ(totals.output, 8);
+  CHECK_EQ(totals.cacheRead, 4);
+  CHECK_EQ(totals.cacheWrite, 2);
+  CHECK_EQ(totals.tokens(), 34);
+  CHECK(totals.cost > 0.49 && totals.cost < 0.51);
+
+  // The breakdown groups by provider/model and keeps tool usage separate.
+  std::vector<SessionEntry> entries;
+  auto assistant = [&](const char* provider, const char* model, double costValue) {
+    SessionEntry entry;
+    entry.type = "message";
+    Json message = Json::object();
+    message.set("role", "assistant");
+    message.set("provider", provider);
+    message.set("model", model);
+    message.set("responseModel", model);
+    Json usageValue = Json::object();
+    usageValue.set("input", 5);
+    usageValue.set("output", 3);
+    Json usageCost = Json::object();
+    usageCost.set("total", costValue);
+    usageValue.set("cost", usageCost);
+    message.set("usage", usageValue);
+    entry.raw = Json::object();
+    entry.raw.set("type", "message");
+    entry.raw.set("message", message);
+    entries.push_back(entry);
+  };
+  assistant("openai", "gpt-5", 1.5);
+  assistant("openai", "gpt-5", 0.5);
+  assistant("anthropic", "claude", 2.0);
+
+  SessionEntry toolEntry;
+  toolEntry.type = "message";
+  Json toolMessage = Json::object();
+  toolMessage.set("role", "toolResult");
+  Json toolUsage = Json::object();
+  toolUsage.set("input", 1);
+  toolUsage.set("output", 1);
+  toolMessage.set("usage", toolUsage);
+  toolEntry.raw = Json::object();
+  toolEntry.raw.set("type", "message");
+  toolEntry.raw.set("message", toolMessage);
+  entries.push_back(toolEntry);
+
+  const auto rows = getUsageCostBreakdown(entries);
+  CHECK_EQ(rows.size(), static_cast<size_t>(3));
+  CHECK_EQ(rows[0].key, std::string("anthropic/claude"));
+  CHECK(rows[0].cost > 1.99);
+  CHECK_EQ(rows[1].key, std::string("openai/gpt-5"));
+  CHECK(rows[1].cost > 1.99);
+  CHECK_EQ(rows[2].key, std::string("Tools/summaries"));
+  CHECK_EQ(rows[2].tokens, static_cast<int64_t>(2));
+}
+
 int main() {
   testStrictJsonl();
   testSessionTreeAndPiFormat();
@@ -801,6 +872,7 @@ int main() {
   testPromptTemplates();
   testPromptHistory();
   testCompactionHelpersAndBranchSummary();
+  testUsageTotals();
   if (failures == 0) {
     std::cout << "session tests passed\n";
     return 0;

@@ -110,6 +110,10 @@ class StreamDecoder {
   virtual void finish(const StreamEventSink& sink) = 0;
   // Fail before/after streaming with a transport or provider error.
   virtual void failWith(const std::string& error, StopReason reason) = 0;
+  // Abort the stream. The message ends with `StopReason::Aborted` and the
+  // open content blocks are still closed, so the caller sees the same closing
+  // events as a finished response (upstream closes them on abort too).
+  virtual void abortWith(const std::string& error) { failWith(error, StopReason::Aborted); }
   virtual const AssistantMessage& message() const = 0;
   virtual bool finished() const = 0;
   virtual bool failed() const = 0;

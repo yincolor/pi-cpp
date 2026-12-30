@@ -120,8 +120,7 @@
               "maxTokens": "number",
               "name": "string",
               "provider": "string",
-              "reasoning": "bool",
-              "type": "string"
+              "reasoning": "bool"
             },
             "pendingMessageCount": "number",
             "sessionId": "<str>",
@@ -158,8 +157,7 @@
                 "maxTokens": "number",
                 "name": "string",
                 "provider": "string",
-                "reasoning": "bool",
-                "type": "string"
+                "reasoning": "bool"
               }
             ]
           },
@@ -190,8 +188,7 @@
             "maxTokens": "number",
             "name": "string",
             "provider": "string",
-            "reasoning": "bool",
-            "type": "string"
+            "reasoning": "bool"
           },
           "id": "<str>",
           "success": "bool",

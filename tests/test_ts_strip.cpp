@@ -207,16 +207,79 @@ int main(int argc, char** argv) {
 
   {
     StripResult r = strip("enum Color { Red }");
-    check(!r.ok && r.diagnostics.find("enum") != std::string::npos, "enum rejected");
+    check(r.ok && compact(r.code) ==
+                    "varColor;(function(Color){Color[Color[\"Red\"]=0]=\"Red\";})"
+                    "(Color||(Color={}));",
+          "enum codegen");
+  }
+  {
+    StripResult r = strip("export enum Color { Red, Green = 5, Blue }");
+    check(r.ok && compact(r.code) ==
+                    "exportvarColor;(function(Color){Color[Color[\"Red\"]=0]=\"Red\";"
+                    "Color[Color[\"Green\"]=5]=\"Green\";Color[Color[\"Blue\"]=6]=\"Blue\";})"
+                    "(Color||(Color={}));",
+          "exported enum codegen");
+  }
+  {
+    StripResult r = strip("enum Mode { Off = \"off\", On = \"on\" }");
+    check(r.ok && compact(r.code) ==
+                    "varMode;(function(Mode){Mode[\"Off\"]=\"off\";Mode[\"On\"]=\"on\";})"
+                    "(Mode||(Mode={}));",
+          "string enum codegen");
+  }
+  {
+    StripResult r = strip("enum Expr { A = 1 << 2, B = A + 1, C = -1 }");
+    check(r.ok && compact(r.code) ==
+                    "varExpr;(function(Expr){Expr[Expr[\"A\"]=4]=\"A\";Expr[Expr[\"B\"]=5]=\"B\";"
+                    "Expr[Expr[\"C\"]=-1]=\"C\";})(Expr||(Expr={}));",
+          "enum constant folding");
+  }
+  {
+    StripResult r = strip("namespace N { export const x = 1; }");
+    check(r.ok && compact(r.code) == "varN;(function(N){N.x=1;})(N||(N={}));",
+          "namespace codegen");
+  }
+  {
+    StripResult r = strip(
+        "namespace N { export function f() { return 1; } export class C { m() { return 1; } } }");
+    check(r.ok && compact(r.code) ==
+                    "varN;(function(N){functionf(){return1;}N.f=f;classC{m(){return1;}}N.C=C;})"
+                    "(N||(N={}));",
+          "namespace function and class exports");
+  }
+  {
+    StripResult r = strip("namespace N { export const flag = true; export const v = flag ? 1 : 2; }");
+    check(r.ok && compact(r.code) ==
+                    "varN;(function(N){N.flag=true;N.v=N.flag?1:2;})(N||(N={}));",
+          "namespace reference rewriting");
+  }
+  {
+    StripResult r = strip("namespace N { export const flag = true; export const obj = { flag }; }");
+    check(r.ok && compact(r.code) ==
+                    "varN;(function(N){N.flag=true;N.obj={flag:N.flag};})(N||(N={}));",
+          "namespace shorthand property");
+  }
+  {
+    StripResult r = strip("namespace N { export const obj = { flag }; }");
+    check(r.ok && compact(r.code) == "varN;(function(N){N.obj={flag};})(N||(N={}));",
+          "namespace keeps undeclared shorthand property");
+  }
+  {
+    StripResult r = strip("namespace A.B.C { export const v = 1; }");
+    check(r.ok && compact(r.code) ==
+                    "varA;(function(A){varB;(function(B){varC;(function(C){C.v=1;})"
+                    "(C=B.C||(B.C={}));})(B=A.B||(A.B={}));})(A||(A={}));",
+          "dotted namespace codegen");
+  }
+  {
+    StripResult r = strip("namespace N { export const x = 1; function f(x: number) { return x; } }");
+    check(!r.ok && r.diagnostics.find("shadowed") != std::string::npos,
+          "shadowed namespace export rejected");
   }
   {
     StripResult r = strip("class C { constructor(private x: number) {} }");
     check(r.ok && compact(r.code) == "classC{constructor(x){this.x=x;}}",
           "parameter property codegen");
-  }
-  {
-    StripResult r = strip("namespace N { export const x = 1; }");
-    check(!r.ok && r.diagnostics.find("namespace") != std::string::npos, "namespace rejected");
   }
   {
     StripResult r = strip("function f(@dec x: number) {}");
@@ -226,11 +289,17 @@ int main(int argc, char** argv) {
   // Differential corpus: each *.ts has a tsc-emitted *.expected.js. Compare
   // compact (whitespace-independent) outputs; whitespace/length preservation
   // is checked separately.
-  if (argc > 1) {
+  //
+  // The first directory holds type-only sources, where the stripper must
+  // preserve the byte length and the newline count. The second directory holds
+  // sources that require code generation (`enum`, runtime `namespace`), where
+  // the emitted code differs in size from the input and only the structural
+  // comparison applies.
+  auto run_corpus = [&](const std::string& dir, bool strict) {
     namespace fs = std::filesystem;
     std::vector<fs::path> files;
     std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(argv[1], ec)) {
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
       if (entry.path().extension() == ".ts") files.push_back(entry.path());
     }
     std::sort(files.begin(), files.end());
@@ -257,12 +326,12 @@ int main(int argc, char** argv) {
         ok = false;
         continue;
       }
-      if (r.code.size() != src.size()) {
+      if (strict && r.code.size() != src.size()) {
         std::cerr << "ts_strip corpus length changed: " << path.filename().string() << "\n";
         ok = false;
       }
-      if (std::count(r.code.begin(), r.code.end(), '\n') !=
-          std::count(src.begin(), src.end(), '\n')) {
+      if (strict && std::count(r.code.begin(), r.code.end(), '\n') !=
+                        std::count(src.begin(), src.end(), '\n')) {
         std::cerr << "ts_strip corpus newline count changed: " << path.filename().string() << "\n";
         ok = false;
       }
@@ -277,7 +346,9 @@ int main(int argc, char** argv) {
         ok = false;
       }
     }
-  }
+  };
+  if (argc > 1) run_corpus(argv[1], true);
+  if (argc > 2) run_corpus(argv[2], false);
 
   if (!ok) {
     std::cerr << "ts_strip tests failed\n";
