@@ -502,11 +502,23 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
     （`agent.cpp::emitMessageEvents`）。All 模式下两条 steering 会依次发出
     `queue_update([s2])` → `message_start(s1)` → `queue_update([])` → `message_start(s2)`。
     同时移除了仅服务于旧 `RunPhase` 的 `AgentOptions::onRunPrepared` 钩子。
-  - **扩展命令触发 prompt 的封存边界（未修）**：扩展命令在独立 worker 线程执行，命令循环
-    同时继续读输入；上游扩展命令 handler 的返回值并不会启动内部 prompt，`{prompt}` 是
-    pi-cpp 自有的异步快捷路径，没有可对应的“命令线程封存点”。该路径仍在 worker 里直接调
-    `agent_->prompt(message)`（由 agent 在 `prompt()` 开始时取初始 steering 快照），并加了
-    注释说明；如需更强的跨线程顺序保证，需要把该启动请求回投命令循环，属于后续独立设计。
+  - **扩展命令触发 prompt 的封存边界（已补）**：`handleExtensionCommandPrompt()` 启动
+    worker 时设置命令屏障；handler 返回 `{prompt}` 后把 run 启动回投命令循环，由命令循环
+    封存 `takeInitialSteering()` 并走统一的 `armRunReady()`/`awaitRunReady()`。屏障期间
+    `extension_ui_response` 仍即时处理（避免 UI 等待死锁），其余 RPC 命令延迟到本轮
+    初始轮询封存且首个模型请求发出后再处理。
+  - **跨线程 `ctx.sendUserMessage`/`sendMessage` 桥接**：`handlePrompt()` 增加线程归属检查；
+    非命令线程调用时在调用线程执行 input/before_agent_start 钩子准备（保持扩展 runtime
+    可重入），再通过命令屏障把 run 启动与 steering 封存回投命令循环；`sendMessage`/
+    `sendUserMessage` 的虚拟模块桥接在 Node 后端改用 `callHostAsync`（QuickJS 回退同步）。
+    命令循环在等待首个模型请求时仍即时处理 `extension_ui_response`，其他命令排队。
+  - **移除 5 秒握手超时兜底**：`handlePrompt()` 等待首个模型请求改为无超时等待
+    （`awaitRunReady()`，由条件变量驱动），并仍以 `resolveRunReady()` 在 run 提前结束时
+    兜底；等待期间由独立 stdin reader 线程喂入输入，命令循环自行排队/处理 UI 响应，
+    避免阻塞读取导致扩展 UI 死锁，也不再在慢钩子场景下于 5 秒后提前放行下一条命令。
+  - **输入循环改为 reader 线程 + 命令队列**：`run()` 用独立 stdin reader 线程解析行并
+    通知条件变量；命令循环按「posted task → deferred commands → stdin lines」调度，
+    支持跨线程启动请求与命令屏障。
 - **新增/调整测试**：
   - `tests/rpc_test.py::test_prompt_initial_steering_order`：
     - 单次写入 `prompt(ORDER_BASE)+steer(ORDER_STEER)`：断言 `prompt response` 先于
@@ -521,14 +533,17 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
     `queue_update` 逐条递减顺序（`queue:s2` 在 `message_start(s1)` 前，`queue:` 在
     `message_start(s2)` 前）。
 - **验证**：针对性运行 `pi-cpp-test-agent`、`test_basic_rpc`、
-  `test_streaming_abort_and_queues`、`test_prompt_initial_steering_order` 全部通过。
-  全量 `ctest --test-dir build --output-on-failure`：**14/15 通过**（`rpc` 256.3s、
-  `rpc_conformance` 6.8s 等全部通过）；`rpc_upstream_parity` 失败为本机上游 `pi`
+  `test_streaming_abort_and_queues`、`test_prompt_initial_steering_order`、
+  `test_extension_prompt_order`、`test_pi_ext_advanced`、`test_pi_ext_m2c` 全部通过。
+  `ctest --test-dir build --output-on-failure -E rpc_upstream_parity`：**14/14 通过**
+  （`rpc` 106.0s、`rpc_conformance` 2.8s 等）；`rpc_upstream_parity` 未通过为本机上游 `pi`
   运行环境问题（Node v20.19.2 不支持 `module.registerHooks`、全局扩展
   `@pi-vault/pi-dcp`/`better-sqlite3` 加载失败，导致上游侧记录数为 0），
   失败形态与本轮改动前 `LastTest.log`（12:42）一致，未通过状态如实保留。
-- **遗留**：`rpc_upstream_parity` 依赖本机可用上游 `pi` 环境（`E1`/`E2` 环境问题）；
-  扩展命令 `{prompt}` 路径仍绕过命令线程封存（见上）。
+- **新增测试**：`tests/rpc_test.py::test_extension_prompt_order`（单写扩展命令
+  `/extorder` + `steer`：断言扩展响应成功、`agent_start` 先于 steer 响应与 `queue_update`、
+  首个模型请求仅含 `EXT_ORDER_BASE`、第二个请求含 `EXT_ORDER_STEER`）。
+- **遗留**：`rpc_upstream_parity` 依赖本机可用上游 `pi` 环境（`E1`/`E2` 环境问题）。
 
 ---
 

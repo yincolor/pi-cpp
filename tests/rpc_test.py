@@ -3953,6 +3953,77 @@ def test_prompt_initial_steering_order(binary: str, server: MockServer) -> None:
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def test_extension_prompt_order(binary: str, server: MockServer) -> None:
+    """Extension command prompts seal steering before queued RPC commands."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-ext-order-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi", "extensions", "order-ext")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write("""export default function (pi) {
+  pi.registerCommand("extorder", {
+    description: "Ordered extension prompt",
+    handler: async () => ({ prompt: "EXT_ORDER_BASE" }),
+  });
+}""")
+
+    try:
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--approve", "--no-mcp"])
+        try:
+            before = len(server.request_bodies)
+            rpc.send_raw((
+                json.dumps({"id": "eo-p", "type": "prompt", "message": "/extorder"}) + "\n" +
+                json.dumps({"id": "eo-s", "type": "steer", "message": "EXT_ORDER_STEER"}) + "\n"
+            ).encode("utf-8"))
+            records: list[dict[str, Any]] = []
+            deadline = time.time() + 8.0
+            while time.time() < deadline and not (
+                any(r.get("type") == "response" and r.get("id") == "eo-s" for r in records)
+                and any(r.get("type") == "agent_settled" for r in records)
+            ):
+                records.append(rpc.next_record(max(0.05, deadline - time.time())))
+            check(any(
+                r.get("type") == "response" and r.get("id") == "eo-p"
+                and r.get("success") is True
+                and r.get("data", {}).get("disposition") == "handled"
+                for r in records
+            ), f"extension prompt response missing: {records!r}")
+            agent_start = next(
+                (i for i, r in enumerate(records) if r.get("type") == "agent_start"), -1)
+            steer_response = next(
+                (i for i, r in enumerate(records)
+                 if r.get("type") == "response" and r.get("id") == "eo-s"), -1)
+            check(agent_start >= 0 and steer_response > agent_start,
+                  f"pipelined steer beaten by extension run start: {records!r}")
+            queue_update = next(
+                (i for i, r in enumerate(records)
+                 if r.get("type") == "queue_update"
+                 and "EXT_ORDER_STEER" in (r.get("steering") or [])), -1)
+            check(queue_update > agent_start,
+                  f"extension steer queue_update preceded run start: {records!r}")
+            bodies = server.request_bodies[before:]
+            user_texts = [
+                [content_text(m.get("content")) for m in body.get("messages", [])
+                 if isinstance(m, dict) and m.get("role") == "user"]
+                for body in bodies
+            ]
+            check(len(user_texts) >= 2, f"expected two extension model requests: {user_texts!r}")
+            if user_texts:
+                check(user_texts[0] == ["EXT_ORDER_BASE"],
+                      f"first extension request must exclude steer: {user_texts[0]!r}")
+            if len(user_texts) >= 2:
+                check(user_texts[1] == ["EXT_ORDER_BASE", "EXT_ORDER_STEER"],
+                      f"second extension request must carry steer: {user_texts[1]!r}")
+        finally:
+            rpc.close()
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def test_streaming_abort_and_queues(binary: str, server: MockServer) -> None:
     temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-slow-")
     agent_dir = os.path.join(temp, "agent")
@@ -17251,6 +17322,7 @@ def main() -> int:
     try:
         test_basic_rpc(binary, server)
         test_prompt_initial_steering_order(binary, server)
+        test_extension_prompt_order(binary, server)
         test_streaming_abort_and_queues(binary, server)
         test_session_persistence_and_skill(binary, server)
         test_branch_summary(binary, server)

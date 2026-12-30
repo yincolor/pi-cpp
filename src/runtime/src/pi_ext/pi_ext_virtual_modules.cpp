@@ -1565,14 +1565,14 @@ class URL {
       navigateTree: async (targetId, options) => callHost("session.navigateTree", { targetId: targetId === undefined ? null : targetId, options: options === undefined ? null : options }) || { cancelled: false },
       switchSession: async (sessionPath, options) => callHost("session.switch", { sessionPath: sessionPath === undefined ? null : String(sessionPath), options: options === undefined ? null : options }) || { cancelled: false },
       reload: async () => callHost("host.reload", {}),
-      sendMessage: (message, options) => Promise.resolve(callHost("host.sendMessage", {
+      sendMessage: (message, options) => callHostAsync("host.sendMessage", {
         message: message === undefined ? null : message,
         options: options === undefined ? null : options,
-      })),
-      sendUserMessage: (text, options) => Promise.resolve(callHost("host.sendUserMessage", {
+      }),
+      sendUserMessage: (text, options) => callHostAsync("host.sendUserMessage", {
         text: String(text),
         options: options === undefined ? null : options,
-      })),
+      }),
       appendEntry: (type, data) => { callHost("session.appendEntry", { type: String(type), data: data === undefined ? null : data }); },
       appendUsage: (record) => {
         const rec = record && typeof record === "object" ? record : {};
@@ -1942,16 +1942,24 @@ class URL {
         piHost.call("ext.sync", "thinking.set", { level: String(level) });
       },
       sendMessage(message, options) {
-        return Promise.resolve(piHost.call("ext.sync", "host.sendMessage", {
+        const payload = {
           message: message === undefined ? null : message,
           options: options === undefined ? null : options,
-        }));
+        };
+        if (typeof piHost.callAsync === "function") {
+          return piHost.callAsync("ext.sync", "host.sendMessage", payload);
+        }
+        return Promise.resolve(piHost.call("ext.sync", "host.sendMessage", payload));
       },
       sendUserMessage(text, options) {
-        return Promise.resolve(piHost.call("ext.sync", "host.sendUserMessage", {
+        const payload = {
           text: String(text),
           options: options === undefined ? null : options,
-        }));
+        };
+        if (typeof piHost.callAsync === "function") {
+          return piHost.callAsync("ext.sync", "host.sendUserMessage", payload);
+        }
+        return Promise.resolve(piHost.call("ext.sync", "host.sendUserMessage", payload));
       },
       appendEntry(type, data) {
         piHost.call("ext.sync", "session.appendEntry", { type: String(type), data: data === undefined ? null : data });

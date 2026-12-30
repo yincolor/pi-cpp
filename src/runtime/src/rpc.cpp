@@ -662,37 +662,113 @@ class RpcServer {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
-    std::string buffer;
-    char chunk[4096];
-    for (;;) {
-#ifdef _WIN32
-      int bytes = _read(_fileno(stdin), chunk, sizeof(chunk));
-#else
-      ssize_t bytes = ::read(STDIN_FILENO, chunk, sizeof(chunk));
-#endif
-      if (bytes > 0) {
-        buffer.append(chunk, static_cast<size_t>(bytes));
-        size_t start = 0;
-        for (;;) {
-          size_t newline = buffer.find('\n', start);
-          if (newline == std::string::npos) break;
-          std::string line = buffer.substr(start, newline - start);
-          if (!line.empty() && line.back() == '\r') line.pop_back();
-          handleLine(line);
-          start = newline + 1;
+    {
+      std::lock_guard<std::mutex> lock(loopMutex_);
+      commandThreadId_ = std::this_thread::get_id();
+      inputEof_ = false;
+      loopStopping_.store(false);
+      extensionBarrierActive_ = false;
+      pendingPromptPrepCount_ = 0;
+      inputLines_.clear();
+      deferredLines_.clear();
+      postedTasks_.clear();
+      runReadyArmed_ = false;
+    }
+    // A dedicated reader keeps the command loop responsive to work posted by
+    // extension command workers even while stdin is idle. The command loop
+    // remains the only thread that mutates runtime state.
+    std::thread inputThread([this]() {
+      auto pushLine = [this](std::string line) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        {
+          std::lock_guard<std::mutex> lock(loopMutex_);
+          inputLines_.push_back(std::move(line));
         }
-        buffer.erase(0, start);
-      } else if (bytes == 0) {
-        break;
-      } else {
-        if (errno == EINTR) continue;
-        break;
+        loopCv_.notify_all();
+      };
+      std::string buffer;
+      char chunk[4096];
+      for (;;) {
+#ifdef _WIN32
+        int bytes = _read(_fileno(stdin), chunk, sizeof(chunk));
+#else
+        ssize_t bytes = ::read(STDIN_FILENO, chunk, sizeof(chunk));
+#endif
+        if (bytes > 0) {
+          buffer.append(chunk, static_cast<size_t>(bytes));
+          size_t start = 0;
+          for (;;) {
+            size_t newline = buffer.find('\n', start);
+            if (newline == std::string::npos) break;
+            pushLine(buffer.substr(start, newline - start));
+            start = newline + 1;
+          }
+          buffer.erase(0, start);
+        } else if (bytes == 0) {
+          break;
+        } else {
+          if (errno == EINTR) continue;
+          break;
+        }
       }
+      if (!buffer.empty()) pushLine(std::move(buffer));
+      {
+        std::lock_guard<std::mutex> lock(loopMutex_);
+        inputEof_ = true;
+      }
+      loopCv_.notify_all();
+    });
+
+    for (;;) {
+      std::function<void()> task;
+      std::string line;
+      bool haveTask = false;
+      bool haveLine = false;
+      bool eof = false;
+      {
+        std::unique_lock<std::mutex> lock(loopMutex_);
+        loopCv_.wait(lock, [this]() {
+          return !postedTasks_.empty() ||
+                 (!extensionBarrierActive_ && pendingPromptPrepCount_ == 0 &&
+                  !deferredLines_.empty()) ||
+                 !inputLines_.empty() || inputEof_;
+        });
+        if (!postedTasks_.empty()) {
+          task = std::move(postedTasks_.front());
+          postedTasks_.pop_front();
+          haveTask = true;
+        } else if (!extensionBarrierActive_ && pendingPromptPrepCount_ == 0 &&
+                   !deferredLines_.empty()) {
+          line = std::move(deferredLines_.front());
+          deferredLines_.pop_front();
+          haveLine = true;
+        } else if (!inputLines_.empty()) {
+          std::string candidate = std::move(inputLines_.front());
+          inputLines_.pop_front();
+          if ((extensionBarrierActive_ || pendingPromptPrepCount_ > 0) &&
+              !isUiControlLine(candidate)) {
+            deferredLines_.push_back(std::move(candidate));
+          } else {
+            line = std::move(candidate);
+            haveLine = true;
+          }
+        } else if (inputEof_) {
+          eof = true;
+        }
+      }
+      if (haveTask) {
+        task();
+        continue;
+      }
+      if (haveLine) {
+        handleLine(line);
+        continue;
+      }
+      if (eof) break;
     }
-    if (!buffer.empty()) {
-      if (buffer.back() == '\r') buffer.pop_back();
-      handleLine(buffer);
-    }
+    loopStopping_.store(true);
+    loopCv_.notify_all();
+    if (inputThread.joinable()) inputThread.join();
     shutdown();
     return 0;
   }
@@ -2599,29 +2675,76 @@ class RpcServer {
     }
   }
 
-  // Registers the promise resolved when the run reaches its first model
+  bool onCommandThread() const {
+    return std::this_thread::get_id() == commandThreadId_;
+  }
+
+  static bool isUiControlLine(const std::string& line) {
+    std::string parseError;
+    Json command = Json::parse(line, &parseError);
+    if (!parseError.empty() || !command.isObject()) return false;
+    const std::string type = command.stringOr("type");
+    return type == "extension_ui_response" || type == "custom_ui_input" ||
+           type == "custom_ui_cancel" || type == "editor_input";
+  }
+
+  void postLoopTask(std::function<void()> task) {
+    {
+      std::lock_guard<std::mutex> lock(loopMutex_);
+      postedTasks_.push_back(std::move(task));
+    }
+    loopCv_.notify_all();
+  }
+
+
+  // Registers the handshake resolved when the run reaches its first model
   // request (`options.streamFn`), the point where upstream's prompt microtask
   // chain yields to the next queued stdin command.
-  std::shared_ptr<std::promise<void>> armRunReady() {
-    auto promise = std::make_shared<std::promise<void>>();
-    {
-      std::lock_guard<std::mutex> lock(runReadyMutex_);
-      pendingRunReady_ = promise;
-    }
-    return promise;
+  void armRunReady() {
+    std::lock_guard<std::mutex> lock(loopMutex_);
+    runReadyArmed_ = true;
   }
 
   void resolveRunReady() {
-    std::shared_ptr<std::promise<void>> promise;
+    bool notify = false;
     {
-      std::lock_guard<std::mutex> lock(runReadyMutex_);
-      promise = std::move(pendingRunReady_);
-      pendingRunReady_.reset();
+      std::lock_guard<std::mutex> lock(loopMutex_);
+      if (runReadyArmed_) {
+        runReadyArmed_ = false;
+        notify = true;
+      }
     }
-    if (!promise) return;
-    try {
-      promise->set_value();
-    } catch (...) {
+    if (notify) loopCv_.notify_all();
+  }
+
+  // Waits for the first model request without dropping RPC ordering: while
+  // waiting, extension UI responses are still delivered (hooks may await them)
+  // and every other command is deferred until the run's initial steering poll
+  // has been sealed and its first request issued. There is no timeout fallback.
+  void awaitRunReady() {
+    for (;;) {
+      std::vector<std::function<void()>> tasks;
+      std::vector<std::string> uiLines;
+      {
+        std::unique_lock<std::mutex> lock(loopMutex_);
+        if (!runReadyArmed_) break;
+        while (!inputLines_.empty()) {
+          std::string line = std::move(inputLines_.front());
+          inputLines_.pop_front();
+          if (isUiControlLine(line)) uiLines.push_back(std::move(line));
+          else deferredLines_.push_back(std::move(line));
+        }
+        while (!postedTasks_.empty()) {
+          tasks.push_back(std::move(postedTasks_.front()));
+          postedTasks_.pop_front();
+        }
+        if (tasks.empty() && uiLines.empty() && runReadyArmed_) {
+          loopCv_.wait(lock);
+          continue;
+        }
+      }
+      for (auto& task : tasks) task();
+      for (auto& line : uiLines) handleLine(line);
     }
   }
 
@@ -6031,7 +6154,46 @@ class RpcServer {
     });
   }
 
-  void handlePrompt(const std::optional<Json>& id, const Json& command) {
+  void handlePrompt(const std::optional<Json>& id, const Json& command,
+                    std::shared_ptr<std::promise<void>> startedSignal = nullptr) {
+    auto signalStarted = [&]() {
+      if (!startedSignal) return;
+      try {
+        startedSignal->set_value();
+      } catch (...) {
+      }
+      startedSignal.reset();
+    };
+    struct StartSignalGuard {
+      std::function<void()> signal;
+      ~StartSignalGuard() { signal(); }
+    } startSignalGuard{signalStarted};
+
+    // A cross-thread prompt (an extension bridge such as ctx.sendUserMessage)
+    // still prepares its hooks on the calling thread (the extension runtime
+    // may need re-entrant host access), but its steering poll and run start are
+    // handed to the command loop. The prep barrier keeps queued RPC commands
+    // out until that start is sealed, even while hooks run.
+    struct PrepBarrierGuard {
+      RpcServer* self;
+      ~PrepBarrierGuard() {
+        {
+          std::lock_guard<std::mutex> lock(self->loopMutex_);
+          --self->pendingPromptPrepCount_;
+        }
+        self->loopCv_.notify_all();
+      }
+    };
+    std::unique_ptr<PrepBarrierGuard> prepBarrier;
+    if (!onCommandThread()) {
+      {
+        std::lock_guard<std::mutex> lock(loopMutex_);
+        ++pendingPromptPrepCount_;
+      }
+      loopCv_.notify_all();
+      prepBarrier = std::make_unique<PrepBarrierGuard>(PrepBarrierGuard{this});
+    }
+
     std::string text;
     try {
       std::string rawInput = requireMessageText(command);
@@ -6046,6 +6208,28 @@ class RpcServer {
         if (piExtensions_ && piExtensions_->hasCommand(commandName)) {
           const std::string args =
               spaceIndex == std::string::npos ? std::string() : rawInput.substr(spaceIndex + 1);
+          if (!onCommandThread()) {
+            auto commandCopy = command;
+            auto signal = std::make_shared<std::promise<void>>();
+            std::future<void> future = signal->get_future();
+            postLoopTask([this, id, commandName, args, rawInput, signal]() {
+              try {
+                handleExtensionCommandPrompt(id, commandName, args, rawInput);
+              } catch (const std::exception& error) {
+                std::cerr << "pi-cpp: extension command start failed: " << error.what()
+                          << "\n";
+              }
+              try {
+                signal->set_value();
+              } catch (...) {
+              }
+            });
+            while (future.wait_for(std::chrono::milliseconds(20)) !=
+                   std::future_status::ready) {
+              if (loopStopping_.load()) return;
+            }
+            return;
+          }
           handleExtensionCommandPrompt(id, commandName, args, rawInput);
           return;
         }
@@ -6109,34 +6293,66 @@ class RpcServer {
       runBeforeAgentStartHook(text);
       recordPromptHistory(text);
       AgentMessage message = makeUserMessage(text, std::move(images));
-      if (runThread_.joinable()) runThread_.join();
-      {
-        std::lock_guard<std::mutex> lock(runMutex_);
-        running_ = true;
+
+      if (!onCommandThread()) {
+        auto signal = std::make_shared<std::promise<void>>();
+        std::future<void> future = signal->get_future();
+        postLoopTask([this, id, message = std::move(message), signal]() mutable {
+          ScopedOutputSuppress suppress;
+          try {
+            startPromptRun(id, std::move(message), signal);
+          } catch (const std::exception& error) {
+            resolveRunReady();
+            try {
+              signal->set_value();
+            } catch (...) {
+            }
+            emitError(id, "prompt", error.what());
+          }
+        });
+        while (future.wait_for(std::chrono::milliseconds(20)) !=
+               std::future_status::ready) {
+          if (loopStopping_.load()) return;
+        }
+        return;
       }
-      // Seal the initial steering poll here, on the command thread. Upstream
-      // runs the poll inside the prompt's microtask chain, so it is always
-      // ordered before the next queued input; sealing it here gives pi-cpp the
-      // same guarantee without depending on the run thread's scheduling.
-      const pi::agent::Agent::InitialQueued initialQueued = agent_->takeInitialSteering();
-      Json data = Json::object();
-      data.set("disposition", "started");
-      emitSuccess(id, "prompt", &data);
-      // Start the run before waiting. Once the run reaches its first model
-      // request it resolves the handshake, and the command loop resumes with
-      // the run's initial events and steering poll already ordered before the
-      // next queued command (upstream gets the same guarantee from its single
-      // microtask chain).
-      std::shared_ptr<std::promise<void>> runReady = armRunReady();
-      std::future<void> runReadyFuture = runReady->get_future();
-      startRunThread(message, initialQueued);
-      if (runReadyFuture.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        resolveRunReady();
-      }
+
+      startPromptRun(id, std::move(message), startedSignal);
     } catch (const std::exception& error) {
       resolveRunReady();
       emitError(id, "prompt", error.what());
     }
+  }
+
+  void startPromptRun(const std::optional<Json>& id, AgentMessage message,
+                      std::shared_ptr<std::promise<void>> startedSignal = nullptr) {
+    if (runThread_.joinable()) runThread_.join();
+    {
+      std::lock_guard<std::mutex> lock(runMutex_);
+      running_ = true;
+    }
+    // Seal the initial steering poll here, on the command thread. Upstream
+    // runs the poll inside the prompt's microtask chain, so it is always
+    // ordered before the next queued input; sealing it here gives pi-cpp the
+    // same guarantee without depending on the run thread's scheduling.
+    const pi::agent::Agent::InitialQueued initialQueued = agent_->takeInitialSteering();
+    Json data = Json::object();
+    data.set("disposition", "started");
+    emitSuccess(id, "prompt", &data);
+    // Start the run before waiting. Once the run reaches its first model
+    // request it resolves the handshake, and the command loop resumes with
+    // the run's initial events and steering poll already ordered before the
+    // next queued command (upstream gets the same guarantee from its single
+    // microtask chain).
+    armRunReady();
+    startRunThread(message, initialQueued);
+    if (startedSignal) {
+      try {
+        startedSignal->set_value();
+      } catch (...) {
+      }
+    }
+    awaitRunReady();
   }
 
   void handleExtensionCommandPrompt(const std::optional<Json>& id,
@@ -6148,8 +6364,15 @@ class RpcServer {
       commandCancels_.push_back(cancel);
       ++activeCommands_;
     }
-    std::thread([this, id, commandName, args, rawInput, cancel]() {
+    // Extension commands execute on a worker thread while the command loop
+    // stays live (so extension UI responses can be delivered). Commands that
+    // arrive meanwhile wait behind this barrier so a {prompt} result can seal
+    // its initial steering poll before the next RPC command is processed.
+    extensionBarrierActive_ = true;
+    try {
+      std::thread([this, id, commandName, args, rawInput, cancel]() {
       bool responseEmitted = false;
+      bool promptScheduled = false;
       try {
         Json context = Json::object();
         context.set("cwd", config_.cwd);
@@ -6178,38 +6401,40 @@ class RpcServer {
         emitSuccess(id, "prompt", &data);
         responseEmitted = true;
         if (!promptText.empty()) {
-          syncMcpTools();
-          recordPromptHistory(promptText);
-          AgentMessage message = makeUserMessage(promptText, {});
-          bool busy = false;
-          {
-            std::lock_guard<std::mutex> lock(runMutex_);
-            busy = running_ || agent_->isStreaming();
-            if (!busy) running_ = true;
-          }
-          if (busy) {
-            agent_->followUp(message);
-          } else {
-            // Extension commands execute on their own worker thread while the
-            // command loop stays live; upstream extension command handlers also
-            // never start a prompt from a handler return, so this pi-cpp-only
-            // {prompt} shortcut has no command-thread sealing point to share
-            // with the normal prompt path. The agent still takes the initial
-            // steering snapshot when prompt() starts.
-            RunResult runResult = runAgentPromptWithRetry(
-                [&]() { return agent_->prompt(message); });
-            const bool aborted = runResult.stopReason == pi::ai::StopReason::Aborted;
-            if (!aborted) {
-              try {
-                maybeAutoCompact();
-              } catch (const std::exception& error) {
-                std::cerr << "pi-cpp: auto-compaction failed: " << error.what() << "\n";
-                emitCompactionFailure("threshold", error.what());
+          promptScheduled = true;
+          // Hand the run start back to the command loop. The loop seals the
+          // initial steering poll there before it handles any queued command,
+          // matching the normal prompt path and upstream's microtask ordering.
+          postLoopTask([this, promptText]() mutable {
+            try {
+              syncMcpTools();
+              recordPromptHistory(promptText);
+              AgentMessage message = makeUserMessage(promptText, {});
+              bool busy = false;
+              {
+                std::lock_guard<std::mutex> lock(runMutex_);
+                busy = running_ || agent_->isStreaming();
               }
+              if (busy) {
+                agent_->followUp(message);
+              } else {
+                if (runThread_.joinable()) runThread_.join();
+                {
+                  std::lock_guard<std::mutex> lock(runMutex_);
+                  running_ = true;
+                }
+                const pi::agent::Agent::InitialQueued initialQueued =
+                    agent_->takeInitialSteering();
+                armRunReady();
+                startRunThread(message, initialQueued);
+                awaitRunReady();
+              }
+            } catch (const std::exception& error) {
+              resolveRunReady();
+              std::cerr << "pi-cpp: extension command failed: " << error.what() << "\n";
             }
-            finishRun();
-            emitAgentSettled(aborted);
-          }
+            extensionBarrierActive_ = false;
+          });
         }
       } catch (const std::exception& error) {
         if (!responseEmitted) {
@@ -6217,6 +6442,9 @@ class RpcServer {
         } else {
           std::cerr << "pi-cpp: extension command failed: " << error.what() << "\n";
         }
+      }
+      if (!promptScheduled) {
+        postLoopTask([this]() { extensionBarrierActive_ = false; });
       }
       {
         std::lock_guard<std::mutex> lock(commandMutex_);
@@ -6229,7 +6457,22 @@ class RpcServer {
         --activeCommands_;
       }
       commandCv_.notify_all();
-    }).detach();
+      }).detach();
+    } catch (...) {
+      extensionBarrierActive_ = false;
+      {
+        std::lock_guard<std::mutex> lock(commandMutex_);
+        for (auto it = commandCancels_.begin(); it != commandCancels_.end(); ++it) {
+          if (it->get() == cancel.get()) {
+            commandCancels_.erase(it);
+            break;
+          }
+        }
+        --activeCommands_;
+      }
+      commandCv_.notify_all();
+      throw;
+    }
   }
 
   void handleQueue(const std::optional<Json>& id, const Json& command,
@@ -9293,10 +9536,19 @@ class RpcServer {
   // prompt's initial events and first model request inside one microtask chain,
   // so the next queued command is handled only after the first request is
   // issued. pi-cpp starts the run thread synchronously from handlePrompt and
-  // waits for the run thread to resolve this promise at its first model request
-  // (`options.streamFn`), keeping the same ordering.
-  std::mutex runReadyMutex_;
-  std::shared_ptr<std::promise<void>> pendingRunReady_;
+  // waits for the run thread to resolve this handshake at its first model
+  // request (`options.streamFn`), keeping the same ordering.
+  std::mutex loopMutex_;
+  std::condition_variable loopCv_;
+  std::deque<std::string> inputLines_;
+  std::deque<std::string> deferredLines_;
+  std::deque<std::function<void()>> postedTasks_;
+  bool inputEof_ = false;
+  std::atomic<bool> loopStopping_{false};
+  bool runReadyArmed_ = false;
+  bool extensionBarrierActive_ = false;
+  int pendingPromptPrepCount_ = 0;
+  std::thread::id commandThreadId_;
 
   detail::RuntimeConfig config_;
   pi::ai::ExternalSchemaResolver schemaResolver_;

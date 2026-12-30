@@ -128,18 +128,25 @@
 - **`queue_update` 与上游逐条递减对齐**（`src/agent/src/agent.cpp`）：
   `takeInitialSteering()`/`drainSteering()`/`drainFollowUp()` 不再在取队时删除 pending 镜像；
   改为每条 user 消息 `message_start` 前移除一条并先发 `queue_update`（All 模式逐条递减）。
-- **扩展命令 `{prompt}` 路径**：仍在 worker 线程直接 `agent_->prompt(message)`，不经过命令
-  线程封存；上游扩展命令 handler 返回值不会启动内部 prompt，该路径为 pi-cpp 自有的异步
-  快捷路径，已加代码注释说明，未做跨线程回投设计，列为遗留。
+- **扩展命令 `{prompt}` 路径（已补边界）**：worker 执行命令时设置命令屏障，返回 `{prompt}`
+  后把 run 启动回投命令循环，由命令循环封存 `takeInitialSteering()` 并走
+  `armRunReady()`/`awaitRunReady()`；屏障期间仅放行 `extension_ui_response`，其余命令等待。
+- **跨线程 `sendMessage`/`sendUserMessage` 桥接**：`handlePrompt()` 按线程路由；非命令线程
+  在调用线程完成钩子准备后把启动/封存回投命令循环；虚拟模块桥接在 Node 后端改用
+  `callHostAsync`。`run()` 改为独立 stdin reader 线程 + 事件队列，移除 5 秒握手超时兜底，
+  等待首个模型请求期间仍处理 `extension_ui_response` 并延迟其他命令。
 - **测试**：
   - `tests/rpc_test.py::test_prompt_initial_steering_order`（单写 `prompt+steer` 的首请求不含
     steer / `agent_start` 先于下一条命令；单写 `prompt+abort` 的完整事件序列与 settled）；
     `test_basic_rpc` 的 pipelined abort 改为单次写入并断言 `agent_settled`。
   - `tests/test_agent.cpp::testInitialSteeringQueueUpdates`（All 模式逐条 `queue_update`）。
-  - 针对性测试全部通过；全量 `ctest` **14/15 通过**（`rpc` 256.3s、`rpc_conformance` 6.8s）。
+  - `tests/rpc_test.py::test_extension_prompt_order`（扩展命令 `/extorder` + `steer`：
+    扩展响应、`agent_start`、首请求不含 steer、第二请求带 steer）。
+  - 针对性测试全部通过；`ctest --test-dir build --output-on-failure -E rpc_upstream_parity`
+    **14/14 通过**（`rpc` 106.0s、`rpc_conformance` 2.8s 等）。
     `rpc_upstream_parity` 因本机上游 `pi` 环境失败（Node v20.19.2 无 `module.registerHooks`、
-    全局扩展/`better-sqlite3` 加载失败，上游侧记录数为 0），与本轮改动前 `LastTest.log`
-    的失败形态一致，如实记录为未通过；其余 14 项通过。
+    全局扩展/`better-sqlite3` 加载失败，上游侧记录数为 0），如实记录为未通过；
+    其余 14 项通过。
 - **未提交**：本轮与此前所有批次的改动均**未提交**（用户要求直接改、不提交）。
 
 ## 历史状态（2026-12-29 晚 批次 A1/A2/E5：嵌套工具调用、AgentOptions 钩子、C++ SDK 文档）

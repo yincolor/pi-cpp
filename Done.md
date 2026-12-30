@@ -3249,3 +3249,37 @@
   - `pi config` 的资源发现规则按 pi-cpp 的目录约定实现，与上游的 package 资源解析不是同一套；
     包内资源切换未实现。
 - 本轮与此前所有批次的改动**均未提交**（用户要求直接改、不提交）。
+
+## 2026-12-30 下午 — 修复 RPC 响应与初始 steering 轮询的两个边界
+
+- **范围**：补齐上一轮 §4.14.1 遗留的两个边界：(1) 扩展命令 `{prompt}` 与跨线程
+  `sendMessage`/`sendUserMessage` 的初始 steering 封存顺序；(2) 移除 5 秒握手超时兜底。
+- **实现**：
+  - `src/runtime/src/rpc.cpp`：`run()` 改为独立 stdin reader 线程 + 条件变量事件循环
+    （posted task 优先，其次 deferred commands，再 stdin 行）；`handlePrompt()` 增加
+    `onCommandThread()` 路由，跨线程调用在调用线程做钩子准备并加 `pendingPromptPrepCount_`
+    屏障，然后把 run 启动回投命令循环。
+  - 扩展命令 `handleExtensionCommandPrompt()` 设置 `extensionBarrierActive_` 屏障；返回
+    `{prompt}` 后把 run 启动回投命令循环，由命令循环封存 `takeInitialSteering()` 并走
+    `armRunReady()`/`awaitRunReady()`；屏障期间仅即时处理 `extension_ui_response`。
+  - 握手改为无超时的条件变量等待 `awaitRunReady()`（替代 `wait_for(5s)`），等待期间泵送
+    扩展 UI 响应与其他命令延迟；`resolveRunReady()` 仍在 run 提前结束时兜底。
+  - 新增 `startPromptRun()` 统一 run 启动/响应/握手；移除 `postLoopTaskAndWait` 与
+    `std::promise/future` 超时逻辑。
+  - `src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp`：`sendMessage`/`sendUserMessage`
+    虚拟模块桥接改用 `callHostAsync`/`piHost.callAsync`（QuickJS 无 callAsync 时回退同步），
+    避免 Node 同步 hostCall 阻塞导致 run 钩子死锁。
+- **测试**：
+  - `tests/rpc_test.py::test_extension_prompt_order`：单写 `/extorder` + `steer`，验证扩展
+    响应为 handled、`agent_start` 先于 steer 响应/`queue_update`、首个模型请求仅含
+    `EXT_ORDER_BASE`、第二个请求含 `EXT_ORDER_STEER`。
+  - 针对性运行 `test_prompt_initial_steering_order`、`test_extension_prompt_order`、
+    `test_extension_commands_and_ui`、`test_basic_rpc`、`test_pi_ext_advanced`、
+    `test_pi_ext_m2c`、`test_streaming_abort_and_queues`、`test_nested_tool_calls` 全部通过；
+    `pi-cpp-test-agent` 通过。
+  - `ctest --test-dir build --output-on-failure -E rpc_upstream_parity`：**14/14 通过**
+    （`rpc` 106.0s、`rpc_conformance` 2.8s 等）；`rpc_upstream_parity` 仍因本机上游 `pi`
+    环境问题未纳入（见上一轮记录）。
+- **遗留/风险**：扩展 runtime 的跨线程钩子准备仍在调用线程执行（保持 QuickJS 可重入
+  语义）；`rpc_upstream_parity` 仍受本机上游 `pi` 环境限制。
+- 本轮与此前所有批次的改动**均未提交**（用户要求直接改、不提交）。
