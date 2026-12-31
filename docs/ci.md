@@ -2,13 +2,18 @@
 
 pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.github/workflows/ci.yml`（macOS 构建已按需求移出 CI）。
 
+当前状态（2026-12-31）：GitHub Actions CI 已全部通过——`linux` 全量 `ctest` 15/15、
+`windows` MSVC portable + 便携 ZIP 校验、`package-debian12` 全量 `ctest` 15/15 与 deb/rpm/tar 打包冒烟；
+本轮同时清理了 Windows MSVC 编译/告警（OpenSSL/FTXUI/simdjson）并修复 Debian 12 缺少 Node 与
+`test_extension_prompt_order` 时序竞态。
+
 ## CI 矩阵
 
 | Job | 运行环境 | 配置 | 测试范围 |
 | --- | --- | --- | --- |
 | `linux` | `ubuntu-latest` | GCC + Ninja + Release，安装 curl/OpenSSL/zlib/zstd/PNG/JPEG/WebP 开发包（搜索工具使用仓库内置 `fd`/`rg`） | 完整 `ctest`（15 项） |
 | `windows` | `windows-latest` | MSVC（CMake 默认 Visual Studio 生成器 x64）+ vcpkg `curl`/`openssl`/`zlib`/`zstd`/`libpng`/`libjpeg-turbo` + Release | `ctest -L portable`（10 项）、`--version`/`--help` 冒烟、生成并校验 Windows ZIP（含 `pi-cpp.exe`/`fd.exe`/`rg.exe`） |
-| `package-debian12` | `debian:12` 容器 | GCC + Ninja + Release，DPKG/RPM 打包工具（测试与打包使用仓库内置 `fd`/`rg`，不安装系统 ripgrep/fd-find） | 完整 `ctest`（15 项）+ CPack 生成 deb/rpm/通用 tar.gz + tar 包解压冒烟 + DEB 安装冒烟 + RPM 元数据检查 |
+| `package-debian12` | `debian:12` 容器 | GCC + Ninja + Release，DPKG/RPM 打包工具 + `nodejs`（`pi_ext` fork 与 `RpcClient` `.mjs` 需要；测试与打包使用仓库内置 `fd`/`rg`，不安装系统 ripgrep/fd-find） | 完整 `ctest`（15 项）+ CPack 生成 deb/rpm/通用 tar.gz + tar 包解压冒烟 + DEB 安装冒烟 + RPM 元数据检查 |
 | `release` | `ubuntu-latest` | 仅 `v*` tag 触发 | 发布 `package-debian12`（deb/rpm/tar.gz）与 `windows`（ZIP）产物到 GitHub Release |
 
 此外 `.github/workflows/real-provider.yml` 为手动触发的真实厂商 key 冒烟测试

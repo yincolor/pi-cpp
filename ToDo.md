@@ -7,13 +7,22 @@
 > 已知 flaky（已修复）：`rpc_conformance` 的 `06_async_queue_cancel_recovery` 夹具时序竞争已通过轮询等待 + try/except 加固，
 > 全量 ctest 通过。
 
-## 最新状态（2026-12-31 阶段 3B+ 收口）
+## 最新状态（2026-12-31 最终收口：CI 全绿 + mock-remote-mcp 验收）
+
+- **GitHub Actions 全绿**：`linux` 全量 `ctest` 15/15、`windows` MSVC portable + 便携 ZIP、`package-debian12` 全量 `ctest` 15/15 + deb/rpm/tar 打包冒烟全部通过；`release` 按 `v*` tag 触发。
+- **CI 修复**：清理 Windows MSVC 编译错误/告警（`config_cli` `_fileno(stdin)` 头文件、变量遮蔽/类型收窄/未使用变量/返回类型/隐藏虚函数、OpenSSL deprecated 抑制、FTXUI `/wd4005`、simdjson SYSTEM include、image.cpp pragma）；Debian job 增加 `nodejs`；`test_extension_prompt_order` MockHandler 对 `EXT_ORDER_BASE` 延迟首轮响应消除 slow-runner 时序竞态；`compare_rpc.py --baseline` 用隔离临时 profile 并处理 abort 场景。
+- **远程 MCP/OAuth 本地实服务验收**：本地 `mock-remote-mcp`（HTTP 18080 / HTTPS 18081，`auto-approve=false`、`stateful=true`）完成 8/8 项：401 诊断、DCR+PKCE、静态 Bearer、自动 refresh、403 step-up、fail_tool/分页/JSON 协商、revoke 后重登、无真实账号约束；验收报告 `tmp/mcp-accept/acceptance-report.md`。
+- **产品修复**：`src/runtime/src/mcp.cpp` 先处理 401/403 `WWW-Authenticate`/step-up challenge 再返回 JSON-RPC error body，修复 403 + JSON-RPC error 导致 `lastChallenge` 未写入、step-up 无法执行的问题；`tests/rpc_test.py` step-up 夹具改为真实 `403 + JSON-RPC body` 回归。mock 服务端实现无缺陷；`ACCEPTANCE.md` 示例参数顺序需为 `pi-cpp mcp list --json --agent-dir <dir>` / `pi-cpp mcp login mock-remote --no-browser --agent-dir <dir>`。
+- **验证**：本地 `cmake --build build` 成功，`ctest` 15/15 通过（`rpc` 157.56s）；Debian 12 容器（含 nodejs）`pi_ext`、`rpc`（159.14s）通过；`git diff --check` 通过。
+- **仍延后/边界**：真实外部 provider/MCP/OAuth 账号验收；Windows 原生扩展运行时边界（文档已明确）；macOS/Windows Terminal 实机验收暂缓；marketplace 与远程自更新/Homebrew/npm 分发按用户要求暂不做；fork 真 IPC、worker SharedArrayBuffer/完整 transferable 等长尾保持 Node 兜底/不做。
+
+## 状态（2026-12-31 阶段 3B+ 收口）
 
 - **测试稳定性**：修复 `rpc_conformance` `06_async_queue_cancel_recovery` 时序竞争（SLOW 响应等待改为循环 + try/except；连续 3 次该夹具与全套 6 夹具通过；见 Done）。
 - **扩展审计与配置**：`pi config` 支持 package 内 extensions/skills/prompts/themes 资源列出/开关（`+/-relativePath` 写入 `packages` filter，JSON 带 `source`/`relativePath`）；`emitResourcesDiscover` 收集 `themePaths` 不再抛错；定向 `test_pi_config_cli` 通过。
 - **QuickJS Node 兼容**：`webcrypto.subtle` 补非对称 RSA-PSS/RSASSA-PKCS1-v1_5/ECDSA/ECDH（SPKI/PKCS8 导入导出、密钥生成、签名验签、ECDH deriveBits）；`X509Certificate` 经 OpenSSL 真解析/校验（subject/issuer/SAN/serial/fingerprint/keyUsage/validity/ca/check*/verify）；`node:http` 服务端补 chunked 请求体与 HTTP/1.1 keep-alive。`test_pi_ext_quickjs` 与 `test_pi_ext_net_worker` 定向通过。
 - **TUI**：md4c Markdown 已接入；`get_ui_settings` 提供 `sessionDir`；`/settings`、`/tree`、扩展 `select` 支持搜索；`/tree` 支持左右键折叠/展开；`/share`、`/bug` 支持引号/转义参数；相关测试更新。
-- **E6 本地真实包**：`pi-mcp-adapter@7.0.1` + stdio mock MCP 在 `--runtime node` 通过；QuickJS 报 `Extension JavaScript promise timed out` 已记录；真实 provider/OAuth 仍需账号，Windows CI 实跑待提交后由用户在 GitHub Actions 验证；远程自更新/Homebrew/npm 分发按用户要求本轮不做。
+- **E6 本地真实包**：`pi-mcp-adapter@7.0.1` + stdio mock MCP 在 `--runtime node` 通过；QuickJS 报 `Extension JavaScript promise timed out` 已记录；真实 provider/OAuth 仍需账号；Windows CI 已由 GitHub Actions 实际运行通过（见上最新状态）；远程自更新/Homebrew/npm 分发按用户要求本轮不做。
 - **验证**：完整 `ctest` 与 `rpc_test` 结果见最新一次运行记录；本轮改动未提交。
 
 ## 状态（2026-12-31 阶段 3B：T6/S10 + X8 剩余 + 本地终端验收）

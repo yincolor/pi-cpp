@@ -3560,3 +3560,22 @@
 - **Windows 边界**：文档明确 Windows 下 Node 扩展后端不可用、QuickJS socket/server/spawn 不完整，建议复杂扩展使用 WSL/Git Bash；Windows CI 实跑按用户要求待提交后验证。
 - **验证**：`cmake --build build` 成功；定向 `test_pi_ext_quickjs`、`test_pi_ext_net_worker`、`test_pi_config_cli` 通过；全量 `ctest --test-dir build --output-on-failure -j$(nproc)` **15/15 通过**（`rpc` 151.87s）；`audit_pi_ext_exports.py --stubs` 17 项均为明确边界。
 - **遗留/边界**：真实 provider/MCP 凭据验收、marketplace、远程自更新/Homebrew/npm 分发、fork 真 IPC、worker SharedArrayBuffer/完整 transferable、Windows 原生扩展运行时仍保持延后/明确不做；本轮改动未提交。
+
+## 2026-12-31 — 最终收口：GitHub Actions 全绿 + mock-remote-mcp OAuth 验收
+
+- **GitHub Actions 全部通过**：推送后 `linux`（全量 `ctest` 15/15）、`windows`（MSVC portable + 便携 ZIP 校验）、`package-debian12`（全量 `ctest` 15/15 + deb/rpm/tar 打包与冒烟）全部成功；`release` 按 `v*` tag 触发。
+- **Windows 编译/告警修复**：
+  - `config_cli.cpp` 补 `#include <cstdio>` 支持 `_fileno(stdin)`；修复日志中的变量遮蔽、类型收窄、未使用变量、返回类型、隐藏虚函数等 MSVC 警告；
+  - `pi_ext_host.cpp` 文件顶部定义 `OPENSSL_SUPPRESS_DEPRECATED` 抑制 OpenSSL 3 deprecated 告警；`formatIpAddress` 替代 Windows 缺失的 `inet_ntop`；
+  - `cmake/ftxui.cmake` 对 FTXUI targets 加 `/wd4005`；`cmake/simdjson.cmake` include 改为 `SYSTEM`；`image.cpp` 局部抑制 C4324/C4611。
+- **Debian CI 修复**：
+  - `.github/workflows/ci.yml` Debian 依赖加入 `nodejs`（`pi_ext` fork 与 `RpcClient` `.mjs` 依赖系统 Node）；
+  - `tests/rpc_test.py` MockHandler 对 `EXT_ORDER_BASE` 延迟首轮响应，消除 `test_extension_prompt_order` 在慢 runner 上 steer 入队时序竞态；
+  - `scripts/compare_rpc.py --baseline` 使用隔离临时 agent profile（mock provider/model/settings），并处理 abort 场景，避免 CI 无默认模型造成 parity 形状差异/等待超时。
+- **本地 `mock-remote-mcp` OAuth 验收（8/8）**：
+  - 本地 `mock-remote-mcp`（HTTP `127.0.0.1:18080/mcp`、HTTPS `127.0.0.1:18081/mcp`，`auto-approve=false`、`stateful=true`、自签 TLS）验证：401 诊断、DCR+PKCE 登录与 tools/resources/prompts、静态 Bearer、过期 token refresh+retry、403 step-up 二次登录与 `write_note`、`fail_tool`/分页/JSON 协商、`revoke_all` 后重登恢复、全程无真实账号；
+  - 发现并修复 `src/runtime/src/mcp.cpp`：收到 `403` + JSON-RPC error body 时原先提前返回 RPC error，跳过 `WWW-Authenticate` challenge，导致 `lastChallenge` 未写入；现改为先处理 401/403 OAuth challenge 再返回错误；`tests/rpc_test.py` step-up 夹具改用真实 `403 + JSON-RPC body` 回归；
+  - 验收报告：`tmp/mcp-accept/acceptance-report.md`。mock 服务端实现无缺陷；`ACCEPTANCE.md` 示例参数顺序已反馈（`pi-cpp mcp list --json --agent-dir <dir>`、`mcp login ... --no-browser --agent-dir <dir>`）。
+- **验证**：本地 `cmake --build build` 成功；`ctest --test-dir build --output-on-failure -j$(nproc)` **15/15 通过**（`rpc` 157.56s）；Debian 12 容器（含 nodejs）`pi_ext`、`rpc`（159.14s）通过；`git diff --check` 通过；GitHub Actions CI 全绿由用户确认。
+- **文档同步**：`docs/parity-status-2026-12-29.md`（顶部、E4/E6 行、§4.21、§6）、`docs/gap-analysis.md`、`docs/acceptance-runbook.md`、`docs/ci.md`、`GAPS.md`、`ToDo.md`、`Done.md`。
+- **仍延后/边界**：真实外部 provider/MCP/OAuth 账号验收；Windows 原生扩展运行时边界；macOS/Windows Terminal 实机验收暂缓；marketplace 与远程自更新/Homebrew/npm 分发按用户要求暂不做；fork 真 IPC、worker SharedArrayBuffer/完整 transferable 等保持 Node 兜底/不做。

@@ -1,18 +1,18 @@
 # 阶段 3A 验收执行手册（E2 / E3 / E4 / E6）
 
 本手册用于执行 `docs/parity-status-2026-12-29.md` 批次 F 的外部验收收尾。
-本地无需外部凭据/平台即可完成的部分已在本轮验证；真实账号、真实 MCP/OAuth 服务、
-Windows runner、macOS/真实终端验收依赖外部条件，按下方步骤执行后把结果记入
+本地无需外部凭据/平台即可完成的部分已在本轮验证；真实外部账号、真实外部 MCP/OAuth 服务、
+macOS/真实终端验收依赖外部条件（Windows runner CI 已实际通过），按下方步骤执行后把结果记入
 `docs/terminal-acceptance.md` / `docs/parity-status-2026-12-29.md` 与 `Done.md`。
 
-## 状态总览（2026-12-31 阶段 3B）
+## 状态总览（2026-12-31 阶段 3B+ / CI 全绿）
 
 | 项 | 本地可验证部分 | 外部条件 | 当前状态 |
 | --- | --- | --- | --- |
 | E2 真实 provider | `--dry-run` 计划、凭据 env 检测、OAuth `auth.json` 检测、JSON 报告、CI 手动触发配置 | 各 provider 真实 API key / OAuth 账号 | 本地 dry-run 已验证；真实账号待外部 |
-| E6 真实 MCP/OAuth | `smoke_pi_mcp_runtime.py --dry-run`、脚本参数校验 | 已安装依赖的 `pi-mcp-adapter` 包、真实 MCP server / OAuth 账号 | 本地 dry-run 已验证；真实服务待外部 |
+| E6 真实 MCP/OAuth | `smoke_pi_mcp_runtime.py` 本地包冒烟；本地 `mock-remote-mcp` OAuth 全流程（8 项） | `pi-mcp-adapter@7.0.1`、真实 MCP server / OAuth 账号 | `pi-mcp-adapter` Node 后端通过；`mock-remote-mcp` 8/8 通过（修复 403 step-up bug）；真实外部服务待账号 |
 | E3 终端交互 | Linux PTY 自动化矩阵（Kitty/iTerm2/半块/auto）、键盘协议、验收清单 | 真实 Kitty/iTerm2/xterm 终端、macOS、Windows Terminal | Linux PTY 自动化 + 真实 Kitty 0.26.5/XTerm 379 各 31/31 已验证；macOS/Windows Terminal 按用户要求暂缓 |
-| E4 发布物 | Linux TGZ/DEB 打包/解包/可执行检查；CI 配置/YAML 校验 | Windows runner（ZIP）、RPM 构建环境 | 本地 TGZ/DEB 已验证；Windows ZIP 待 Windows CI，RPM 见阶段0记录 |
+| E4 发布物 | Linux TGZ/DEB 打包/解包/可执行检查；CI 配置/YAML 校验 | Windows runner（ZIP）、RPM 构建环境 | 本地 TGZ/DEB 已验证；GitHub Actions Windows portable + ZIP 与 Debian 打包已全部通过；RPM 见阶段0记录 |
 
 ## E2：真实 provider E2E
 
@@ -99,6 +99,28 @@ python3 scripts/smoke_pi_mcp_runtime.py \
 `mcp done`、MCP `initialize`/`tools/call` 日志、无 stderr。真实外部 MCP server/OAuth 需在
 该本地链路通过后，按 `docs/mcp.md` 配置真实 server 与 OAuth 流程实机执行并记录结果。
 
+### 本地 `mock-remote-mcp` OAuth 验收（2026-12-31，无需真实账号）
+
+服务：本地 `mock-remote-mcp`（HTTP `127.0.0.1:18080/mcp`、HTTPS `127.0.0.1:18081/mcp`，
+`auto-approve=false`、`stateful=true`、self-signed TLS）。验收报告：`tmp/mcp-accept/acceptance-report.md`。
+
+已验证 8 项全部通过：
+1. 无 token 401 诊断与 `resource_metadata` 提示；
+2. DCR + PKCE 登录，`tools`/`resources`/`prompts` 列表与调用；
+3. 静态 Bearer `whoami=remote-auth:static:none`；
+4. 过期 token 自动 refresh + 原请求重试；
+5. 403 `insufficient_scope` step-up 二次登录后 `write_note=note:hello`；
+6. `fail_tool` 返回 `isError=true`、分页与 JSON 协商；
+7. `revoke_all` 后重新登录恢复；
+8. 全程本地 mock、无真实账号。
+
+验收中修复 pi-cpp 客户端 bug：`src/runtime/src/mcp.cpp` 原先在收到 `403` + JSON-RPC error body 时
+先返回 RPC error，跳过了 `WWW-Authenticate` challenge 处理，导致 `lastChallenge` 未写入；
+现改为先处理 401/403 OAuth challenge 再返回错误，回归测试使用真实 `403 + JSON-RPC body` 夹具。
+mock 服务端实现无缺陷；`ACCEPTANCE.md` 示例参数顺序应为
+`build/pi-cpp mcp list --json --agent-dir <dir>` 与
+`build/pi-cpp mcp login mock-remote --no-browser --agent-dir <dir>`。
+
 ## E3：终端交互验收
 
 自动化入口（Linux PTY，已纳入 `rpc` ctest）：
@@ -147,8 +169,8 @@ cd build && cpack -G DEB && cpack -G RPM
 
 在 Windows runner 上运行 CI `windows` job 或本地 `cmake --build build --config Release`
 后执行 `cpack -C Release -G ZIP`，解压检查 `bin/pi-cpp.exe` 与
-`libexec/pi-cpp/bin/{fd,rg}.exe` 并执行 `--version`。当前本地 Linux 环境无法执行 Windows
-runner，需在 GitHub Actions 手动触发/推送后记录 artifact 结果。
+`libexec/pi-cpp/bin/{fd,rg}.exe` 并执行 `--version`。GitHub Actions 的 Windows job 已实际通过
+portable 测试与 ZIP artifact 校验（2026-12-31）。
 
 ## 验收记录（填写后保留在本页或 parity-status）
 
@@ -163,4 +185,5 @@ runner，需在 GitHub Actions 手动触发/推送后记录 artifact 结果。
 | 待执行 | E2 真实 provider | 外部凭据 | 待外部条件 | 按本页 E2 步骤记录 |
 | 待执行 | E6 真实外部 MCP/OAuth | 真实外部服务/凭据 | 待外部条件 | 本地 `pi-mcp-adapter` + stdio mock MCP 已通过（Node runtime）；外部 MCP/OAuth 按本页 E6 步骤记录 |
 | 暂缓 | E3 macOS/Windows Terminal | macOS/Windows 真机 | 按用户要求暂缓 | Linux 已完成；按 `terminal-acceptance.md` 清单后续执行 |
-| 待执行 | E4 Windows ZIP | Windows runner | 待外部条件 | 触发 `ci.yml` windows job 后记录 |
+| 2026-12-31 | E4 Windows ZIP | GitHub Actions `windows` runner | 通过 | MSVC portable + 便携 ZIP 产物校验成功 |
+| 2026-12-31 | E6 本地 `mock-remote-mcp` OAuth | Linux 本地 mock 服务，无真实账号 | 通过 | 8/8 项（401/DCR+PKCE/静态 Bearer/refresh/403 step-up/fail_tool+分页/revoke 重登/无账号）；修复 403 challenge 优先级 bug |

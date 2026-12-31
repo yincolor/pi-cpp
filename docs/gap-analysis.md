@@ -6,12 +6,14 @@
 > E3 终端协议自动矩阵/验收清单、E2/E6 `--dry-run` 流程（真实凭据与真机验收待外部条件）。
 > 阶段3A（2026-12-31）新增 [acceptance-runbook.md](acceptance-runbook.md)：补齐 E2/E3/E4/E6
 > 凭据/平台矩阵、执行命令与验收记录模板；`real_provider_e2e.py` 增加 `--agent-dir` 与 OAuth
-> `authStoreAvailable`，本地复验 dry-run、TGZ/DEB 解压与 15/15 ctest，真实账号/真机/Windows runner 待外部。
+> `authStoreAvailable`，本地复验 dry-run、TGZ/DEB 解压与 15/15 ctest，真实账号/真机待外部（Windows runner 已在后续最终 CI 通过）。
 >
-> **2026-12-31 最新进展（阶段3B+）**：`rpc_conformance` flaky 夹具加固；`pi config` package 资源开关；
+> **2026-12-31 最终进展（阶段3B+ 收口）**：`rpc_conformance` flaky 夹具加固；`pi config` package 资源开关；
 > QuickJS `webcrypto.subtle` 非对称/`X509Certificate` 解析/`node:http` chunked+keep-alive；
 > TUI md4c Markdown、搜索/树折叠、`sessionDir`、`/share`/`/bug` 引号解析；E6 本地 `pi-mcp-adapter`
-> Node 后端通过。真实账号验收、Windows CI 实跑与 marketplace/远程分发仍延后（Windows 扩展运行边界已文档化）。
+> Node 后端通过；本地 `mock-remote-mcp` 远程 MCP/OAuth 验收 8/8 通过并修复 403 challenge 优先级 bug。
+> 修复 Windows MSVC 编译/告警与 Debian Node/RPC 测试问题后，GitHub Actions CI 已全部通过
+> （Linux/Windows/Debian 12）。真实账号/外部 MCP 服务验收、macOS/Windows Terminal 实机验收、marketplace/远程分发仍延后。
 >
 > 结论概览：核心自动化/协议矩阵/TUI/扩展运行时/MCP/packages 主体已接近 parity；本轮已完成
 > P1 行为边缘（OpenAI thinkingFormat 全量、Google/Interactions/Azure/Cloudflare compat 与错误
@@ -19,7 +21,7 @@
 > registry/GitHub git packages 安装/加载/更新/移除验收（同时补齐扩展 `agent_settled` 事件）。
 > 剩余差距集中在 **其他 provider/MCP/OAuth 真实账号验收（当前仅 DeepSeek 实机通过；其余只做
 > mock + `--dry-run` 流程）、扩展 SDK 边缘（真实 npm/git 远端临时刷新、marketplace；`runToolCall` 与调度器边缘已补齐）、
-> 真实终端与 Windows CI 实机验收；Linux deb/rpm/tar 与 Windows 便携 ZIP 已接入 Release CI。**
+> macOS/Windows Terminal 实机验收；Linux deb/rpm/tar 与 Windows 便携 ZIP 已接入 Release CI 并通过 CI 校验。**
 
 ## 一、AI Provider / 协议 / 认证
 
@@ -70,14 +72,14 @@
 | stdio / Streamable HTTP / OAuth（DCR/预注册/CIMD/refresh/step-up） | ✅ 已对齐（P0-7 补齐 CIMD/step-up/外部登录重连/removeServer 清理/结构化 list） | — |
 | resources/prompts/sampling/elicitation | ✅ 已对齐 | — |
 | MCPApps UI 渲染 | 🚫 不做（明确） | 保持不做 |
-| 真实 OAuth/MCP 服务 | 仅 mock 验收 | 真实服务实机 |
+| 真实 OAuth/MCP 服务 | 本地 `mock-remote-mcp` 完整 OAuth 验收 8/8（DCR/PKCE/refresh/403 step-up/revoke/重连），并修复 403 challenge 优先级 bug | 外部真实账号/服务实机 |
 
 ## 六、TUI
 
 | 域 | 差距 | 补足计划 |
 | --- | --- | --- |
 | 行式对话/面板/编辑器/选择器/图片/斜杠命令 | ✅ 已对齐（含 /share /bug /trust、Ctrl+R、半块图片） | — |
-| Markdown 渲染与选择器搜索 | ✅ 已接入内嵌 md4c 0.5.3（标题/段落/强调/链接/代码/引用/列表/任务列表/表格/围栏等）；`/settings`、扩展 select、`/tree` 支持 `/` 搜索过滤；`/share`、`/bug` 支持引号/转义路径 tokenizer；`sessionDir` 使用 RPC 解析的有效目录 | 后续可按需补树折叠等交互细节 |
+| Markdown 渲染与选择器搜索 | ✅ 已接入内嵌 md4c 0.5.3（标题/段落/强调/链接/代码/引用/列表/任务列表/表格/围栏等）；`/settings`、扩展 select、`/tree` 支持 `/` 搜索过滤；`/tree` 支持左右键折叠/展开；`/share`、`/bug` 支持引号/转义路径 tokenizer；`sessionDir` 使用 RPC 解析的有效目录 | — |
 | Keybindings 运行时 | ✅ 平台默认 + legacy 迁移 + 冲突诊断 + `/settings` 与 `/reload` 热更新（阶段3） | — |
 | 主题运行时子系统 | 🚫 明确不做；插件/扩展修改主题直接抛错崩溃（用户 m08786） | 保持不做 |
 | 真 overlay/坐标焦点/完整主题组件库/富编辑器 | 🚫 明确不做 | 保持不做 |
@@ -89,7 +91,7 @@
 | --- | --- | --- |
 | CLI 子命令 | ✅ auth/mcp/sessions/stats/doctor/completion/extensions/import/usage/run limits/export | 对齐线上订阅额度、Radius 上传 |
 | Packages | ✅ 复用原版 pi-agent 扩展 package 包：settings `packages`（user/project）解析、npm/git/本地目录 source、`packages install/remove|uninstall/update/list` CLI、config 资源注入、`DefaultPackageManager` 最小语义；旧 `pi-package.json` CLI 保留兼容；真实 npm registry（pi-squeeze/billion-context-pi/pi-caveman 安装、pi-caveman 1.0.11→1.0.12 更新、remove）与 GitHub git 远端（clone/update/load/remove）已隔离验收 | 保持本地自动化回归覆盖；远端安装为手动验收 |
-| 预编译发布/安装器/远程自更新 | ✅ 阶段1 已完成（2026-12-31）：CPack 生成 Linux deb/rpm/通用 tar.gz 与 Windows 便携 ZIP；Linux 包由 Debian 12 容器构建/解压校验，Windows ZIP 由 Windows CI 校验并随 Release 发布；不做远程自更新，macOS 安装包不在当前范围 | 首次 Windows CI Release 实际运行确认 |
+| 预编译发布/安装器/远程自更新 | ✅ 阶段1 已完成（2026-12-31）：CPack 生成 Linux deb/rpm/通用 tar.gz 与 Windows 便携 ZIP；Linux 包由 Debian 12 容器构建/解压校验，Windows ZIP 已在 Windows CI 实际校验通过并随 Release 发布；不做远程自更新，macOS 安装包不在当前范围 | 正式 tag Release 发布待发版 |
 | 跨平台 CI | ✅ GitHub Actions 双端已通过（Linux 全量 + Debian 12 打包、Windows MSVC portable）；阶段1 新增 Windows 便携 ZIP 与 Linux tar 产物校验；macOS CI 已按需求移除 | Windows 实机人工验收与发行版兼容 |
 | 公共 C++ SDK / ABI | ✅ [sdk.md](sdk.md) 已完成五层公开头、依赖方向、线程模型、嵌套调用与 ABI 约定 | 随 API 变更维护 |
 

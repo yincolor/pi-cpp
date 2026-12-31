@@ -4,7 +4,9 @@
 > 基准：`tmp/pi-1.11.0`（原版 TypeScript `pi`，下称 **pi 1.11**）、`tmp/pi-rust-0.13.9`（下称 **pi-rust**）。  
 > 本文记录 pi-cpp 当前**已完成能力、剩余差距、有意不做项与后续计划**；完成证据见 `Done.md`，当前任务见 `ToDo.md`，模块细节见 `docs/`。下方 2026-12-25 起的进度记录为历史追加，最新状态以本页顶部矩阵为准。
 >
-> **2026-12-31 最新进展（阶段3B）**：完成 `T6`/`S10`（内置嵌入 `CHANGELOG.md`、`/changelog` 数据源、
+> **2026-12-31 最终进展（CI 全绿 + OAuth 验收）**：GitHub Actions Linux/Windows/Debian 12 CI 全部通过；修复 Windows MSVC 编译/告警与 Debian Node/RPC 测试时序问题；本地 `mock-remote-mcp` OAuth 验收 8/8 通过并修复 403 challenge 优先级 bug；QuickJS webcrypto/X509、HTTP chunked/keep-alive、TUI md4c Markdown/搜索/树折叠、package 资源配置已完成。远程自更新/Homebrew/npm 分发按用户要求暂不做，macOS/Windows Terminal 实机验收暂缓。
+>
+> **2026-12-31 进展（阶段3B）**：完成 `T6`/`S10`（内置嵌入 `CHANGELOG.md`、`/changelog` 数据源、
 > 升级后首次启动「What's New」与 `lastChangelogVersion`/`collapseChangelog`、扩展更新提示）；完成
 > `X8` 剩余三项（TLS ALPN、`diffieHellman(serialized)`、worker `MessagePort` 转移）；本地 Kitty 0.26.5
 > 与 xterm 379 真实终端各 31/31 验收已记录（修复真实终端键盘协议/Shift+Enter），macOS/Windows Terminal
@@ -13,13 +15,13 @@
 > **2026-12-31 进展（阶段3A）**：新增 [acceptance-runbook.md](docs/acceptance-runbook.md)（E2 凭据矩阵/
 > 命令、E6 MCP 冒烟步骤、E3 终端验收、E4 发布物验证与记录模板）；`real_provider_e2e.py` 增加
 > `--agent-dir` 与 dry-run `authStoreAvailable`；本地复验 13 provider dry-run、E6 dry-run、
-> TGZ/DEB 解包可执行与 15/15 ctest；真实凭据、真实终端与 Windows runner 仍待外部条件。
+> TGZ/DEB 解包可执行与 15/15 ctest；真实凭据、真实终端仍待外部条件（Windows runner 已在最终 CI 通过）。
 >
 > **2026-12-31 进展（阶段2）**：完成 P1（pi-messages `debug=1`/请求级 `onPayload`）、P2（工具
 > `details`/`structuredContent` 对齐及扩展 `afterToolCall` 透传、机器化断言）、X7（`NodeExecutionEnv.watch`
 > 轮询实现）、X8 可行子集（`crypto.scrypt`/密钥生成/ECDH/DH、`tls.connect`、非 IPC `fork`、
 > `moveMessagePortToContext` 基础兼容）；文档同步。阶段1 的 E4 发布物、E3 自动矩阵、E2/E6 dry-run 亦已完成。
-> `ctest` **15/15** 通过。真实 provider/MCP/OAuth 凭据、真实终端与 Windows CI 实机验收仍待外部条件。
+> `ctest` **15/15** 通过。GitHub Actions CI 已全绿；真实外部 provider/MCP/OAuth 凭据与 macOS/Windows Terminal 实机验收仍待外部条件。
 > 详细逐项状态以 `docs/parity-status-2026-12-29.md` 为准。
 
 ## 图例
@@ -880,4 +882,4 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 ## 2026-12-31 阶段 3B+ 收口更新
 
 - 已完成：`rpc_conformance` flaky 夹具加固；`pi config` package 资源开关与来源展示；`emitResourcesDiscover` themePaths；QuickJS `webcrypto.subtle` 非对称（RSA-PSS/RSASSA/ECDSA/ECDH）、`X509Certificate` 真实解析校验、`node:http` chunked/keep-alive；TUI md4c Markdown、搜索、树折叠、sessionDir、`/share`/`/bug` 引号解析；E6 本地 `pi-mcp-adapter` Node 后端冒烟记录。
-- 仍延后/边界：真实 provider/OAuth/MCP 账号验收；Windows Node 扩展后端与 QuickJS Windows socket/spawn（文档已明确边界，Windows CI 待提交后验证）；marketplace 与远程临时刷新；远程自更新/Homebrew/npm 分发（按用户要求本轮不做）；fork 真 IPC、worker SharedArrayBuffer/完整 transferable 等长尾；macOS/Windows Terminal 实机验收按用户要求暂缓。
+- 仍延后/边界：真实 provider/OAuth/MCP 外部账号验收（本地 `mock-remote-mcp` OAuth 8/8 已通过）；Windows Node 扩展后端与 QuickJS Windows socket/spawn（文档已明确边界；Windows CI 已实际通过）；marketplace 与远程临时刷新；远程自更新/Homebrew/npm 分发（按用户要求本轮不做）；fork 真 IPC、worker SharedArrayBuffer/完整 transferable 等长尾；macOS/Windows Terminal 实机验收按用户要求暂缓。

@@ -11,10 +11,12 @@
 > `X11` **只补 `enum` + 运行时 `namespace`**，decorator/JSX 保持显式诊断（§4.4）。
 > 详见 §2 的 `A1`/`A2`/`E5` 行、§4.11 与 §6 批次 C/E/F。
 >
+> **实施记录（2026-12-31 最终收口）**：GitHub Actions CI 已全部通过（Linux 全量、Windows MSVC portable + 便携 ZIP、Debian 12 全量与 deb/rpm/tar）；修复 Windows MSVC 编译/告警、Debian CI Node 依赖与 RPC 测试时序竞态。新增本地 `mock-remote-mcp` OAuth 实服务验收 8/8 通过，并修复 403 `insufficient_scope` challenge 被 JSON-RPC error 提前返回吞掉的客户端优先级 bug；详细记录见 §4.21。远程自更新与 Homebrew/npm 分发按用户要求暂不做，macOS/Windows Terminal 实机验收暂缓。
+>
 > **实施记录（2026-12-31 阶段 3B+）**：完成 flaky `rpc_conformance` 夹具加固、`pi config` package 资源开关、
 > `emitResourcesDiscover` themePaths、QuickJS `webcrypto.subtle` 非对称/`X509Certificate` 实际解析/
 > `node:http` chunked+keep-alive、TUI md4c Markdown 与搜索/树折叠/`sessionDir`/参数引号解析；
-> E6 本地 `pi-mcp-adapter` Node 后端冒烟已记录。Windows 扩展后端边界已写入文档，Windows CI 待提交后验证；
+> E6 本地 `pi-mcp-adapter` Node 后端冒烟已记录。Windows 扩展后端边界已写入文档（后续最终收口 CI 已全绿，见顶部/§4.21）；
 > 真实账号验收与远程自更新/分发按用户当前条件延后。
 >
 > **实施记录（2026-12-31 阶段 3B）**：完成 `T6`+`S10`（构建时嵌入 `CHANGELOG.md`、`/changelog` 数据源、
@@ -271,9 +273,9 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 | `E1` | **已完成（见 §2/§4.12）**：仓库内提交录制基线 `tests/fixtures/rpc-baseline/default.json`（上游 pi 1.11.0），`compare_rpc.py --baseline` 可离线复现对拍；另附可选刷新脚本 `scripts/install_pi_baseline.sh` | — | — | — |
 | `E2` | **dry-run 流程与验收手册已完成（2026-12-31 阶段1/3A）**：`real_provider_e2e.py --dry-run` 在凭据检查前输出全部选中 provider 的 `would-run` 计划（模型/鉴权/凭据与必需 env 状态）；阶段3A 增加 `--agent-dir` 与 OAuth `authStoreAvailable`、[acceptance-runbook.md](acceptance-runbook.md) 凭据矩阵/实跑命令/记录模板；本地 13 provider dry-run 复验通过。真实账号仅 DeepSeek 实测过，其余协议仍只有 mock | [acceptance-runbook.md](acceptance-runbook.md)；`scripts/real_provider_e2e.py`；[auth.md](auth.md) | P1 | S（真实账号为外部依赖） |
 | `E3` | **Linux 真实验收完成（2026-12-31 阶段3B）**：`tests/rpc_test.py::test_tui_bridge` 覆盖强制 Kitty/iTerm2/半块与 auto 环境变量探测（Kitty/WezTerm/Ghostty/iTerm2）、键盘协议启用与 CSI-u 回归；[terminal-acceptance.md](terminal-acceptance.md) 记录真实 Kitty 0.26.5 与 XTerm 379 各 31/31 通过（Linux Debian 12/X11）及执行/记录步骤。macOS 与 Windows Terminal 按用户要求明确暂缓（macOS 已移出 CI） | [acceptance-runbook.md](acceptance-runbook.md)；[.github/workflows/ci.yml](.github/workflows/ci.yml)；[tui.md](tui.md)；[terminal-acceptance.md](terminal-acceptance.md) | P2 | S（macOS/Windows 暂缓） |
-| `E4` | **已完成（2026-12-31 阶段1/3A）**：CPack 生成 Linux deb/rpm/通用 `tar.gz` 与 Windows 便携 ZIP；`package-debian12` 校验 tar 包解压与工具可执行，`windows` job 校验 ZIP 含 `pi-cpp.exe`/`fd.exe`/`rg.exe`，`release` 汇总发布两平台产物；阶段3A 新增 [acceptance-runbook.md](acceptance-runbook.md) 发布物验证步骤，本地复验 TGZ/DEB 解包与可执行（含 fd/rg），Windows ZIP 待 Windows CI 实跑；不含 macOS 安装包 | [acceptance-runbook.md](acceptance-runbook.md)；[.github/workflows/ci.yml](.github/workflows/ci.yml)；[install.md](install.md) | — | — |
+| `E4` | **已完成（2026-12-31 阶段1/3A + CI 全绿）**：CPack 生成 Linux deb/rpm/通用 `tar.gz` 与 Windows 便携 ZIP；`package-debian12` 校验 tar 包解压与工具可执行，`windows` job 校验 ZIP 含 `pi-cpp.exe`/`fd.exe`/`rg.exe`，`release` 汇总发布两平台产物；阶段3A 新增 [acceptance-runbook.md](acceptance-runbook.md) 发布物验证步骤，本地复验 TGZ/DEB 解包与可执行（含 fd/rg）；GitHub Actions 上 Windows MSVC portable 与 ZIP 校验已实际通过，Linux/Debian 全量 15/15 通过；不含 macOS 安装包 | [acceptance-runbook.md](acceptance-runbook.md)；[.github/workflows/ci.yml](.github/workflows/ci.yml)；[install.md](install.md) | — | — |
 | `E5` | 已完成（见 §2/§4.11）：[sdk.md](sdk.md) 覆盖全部五层公开头、依赖方向、线程模型、嵌套调用与循环钩子语义、ABI/稳定性约定 | — | — | — |
-| `E6` | **本地真实包冒烟已完成（2026-12-31 阶段3B+）**：`smoke_pi_mcp_runtime.py --dry-run` 无需 package-dir/凭据即可校验并输出计划 JSON；已用本地安装的 `pi-mcp-adapter@7.0.1`（无账号）+ stdio mock MCP server 在 `--runtime node` 跑通（`ok=true`、`tool_result=echo:mcp-hi`、`final_text=mcp done`）；`--runtime quickjs` 报 `Extension JavaScript promise timed out`（已知限制）；外部真实 MCP/OAuth 仍待账号/服务条件 | [acceptance-runbook.md](acceptance-runbook.md)；`scripts/smoke_pi_mcp_runtime.py` | P1 | S（真实外部凭据为外部依赖） |
+| `E6` | **本地链路全通过（2026-12-31 阶段3B+ / 最终收口）**：`smoke_pi_mcp_runtime.py --dry-run` 无需 package-dir/凭据即可校验并输出计划 JSON；本地安装的 `pi-mcp-adapter@7.0.1`（无账号）+ stdio mock MCP 在 `--runtime node` 跑通（`ok=true`、`tool_result=echo:mcp-hi`、`final_text=mcp done`）；`--runtime quickjs` 报 `Extension JavaScript promise timed out`（已知限制）。另用本地 `mock-remote-mcp` 服务完成 8 项 OAuth/远程 MCP 验收（401 诊断、DCR+PKCE、静态 Bearer、refresh、403 step-up、fail_tool/分页/JSON 协商、revoke 后重登、无需真实账号），期间修复 403 challenge 优先级 bug；外部真实 MCP/OAuth 账号仍待服务条件 | [acceptance-runbook.md](acceptance-runbook.md)；`scripts/smoke_pi_mcp_runtime.py` | P1 | S（真实外部凭据为外部依赖） |
 | `E7`（新） | 已完成（见 §2 备注）：根因为 TUI `update_settings` 响应竞态重新打开已关闭的设置选择器，以及命令通知在发送请求之后写入导致慢响应覆盖；已改为同步更新 + 先置 loading 通知，并给 `test_tui_bridge` 增加失败诊断（通知序列/关键状态/等待时长）与 turn 结束同步 | — | — | — |
 
 ### 4.8 本次复核变更汇总（2026-12-29 晚）
@@ -714,7 +716,7 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 - **TUI Markdown**：内嵌 `tmp/md4c-0.5.3` 提取为项目源码并接入 CMake；assistant/text 消息由 md4c 解析后映射为 FTXUI 元素，覆盖标题、段落、强调、链接、代码/围栏、引用、列表/任务列表、表格等；原始 HTML 按纯文本处理，不执行；测试更新 Markdown 渲染断言，`docs/tui.md` 同步说明。
 - **TUI 小步增强**：`get_ui_settings` 增加 `sessionDir`，`/resume` 使用 RPC 解析后的有效会话目录；`/settings` 与 `/tree` 支持 `/` 搜索过滤（保持 `/settings` 默认平铺行兼容现有测试）、扩展 `select` 支持输入搜索过滤与 backspace/Esc 清空；`/share`、`/bug` 改用 shell-like tokenizer 支持带空格引号/转义路径；`/tree` 搜索显示父级匹配路径（无匹配自动关闭并提示）。
 - **E6 本地真实包**：用本地 npm 安装的 `pi-mcp-adapter@7.0.1`（40 个依赖，本地安装目录）跑真实 stdio mock MCP：`--runtime node` 全通过；`--runtime quickjs` 报 `Extension JavaScript promise timed out`，已记录在 `acceptance-runbook.md` 与 `terminal-acceptance.md`/本页 E6 行，外部 MCP/OAuth 仍待账号。
-- **验证**：`cmake --build build -j$(nproc)` 通过；`python3 tests/rpc_test.py build/pi-cpp` 全量通过（含 `/settings`、扩展 select 搜索、树/扩展 UI 与新增 CSI-u 回归）；`ctest --test-dir build --output-on-failure -j` 15/15 通过；`smoke_pi_npm.py --packages pi-caveman --runtime node --runtime-smoke` 通过（loaded=1）。Windows CI 实跑按用户要求待提交后 GitHub Actions 验证；远程自更新/Homebrew/npm 分发本轮不做。
+- **验证**：`cmake --build build -j$(nproc)` 通过；`python3 tests/rpc_test.py build/pi-cpp` 全量通过（含 `/settings`、扩展 select 搜索、树/扩展 UI 与新增 CSI-u 回归）；`ctest --test-dir build --output-on-failure -j` 15/15 通过；`smoke_pi_npm.py --packages pi-caveman --runtime node --runtime-smoke` 通过（loaded=1）。Windows CI 后续已在 GitHub Actions 实际通过（见 §4.21）；远程自更新/Homebrew/npm 分发本轮不做。
 
 ### 4.20 阶段 3B+ 收口（2026-12-31）
 
@@ -726,7 +728,16 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
   - `node:http` 服务端支持 chunked 请求体与 HTTP/1.1 keep-alive；测试补 keep-alive 连续请求与 raw chunked POST。
 - **TUI**：md4c 0.5.3 vendored 接入；`sessionDir` 经 `get_ui_settings` 传递；`/settings`、`/tree`、扩展 select 支持 `/` 或输入搜索；`/tree` 支持 `←`/`→` 折叠/展开；`/share`、`/bug` 支持 shell-like 引号/转义分词。
 - **E6 本地真实包**：`pi-mcp-adapter@7.0.1` + stdio mock 在 `--runtime node` 通过，`--runtime quickjs` 超时已记录；真实 provider/OAuth 仍需凭据。
-- **验证**：定向 `test_pi_ext_quickjs`、`test_pi_ext_net_worker`、`test_pi_config_cli` 通过；全量 `ctest` **15/15 通过**（`rpc` 151.87s、`rpc_conformance` 1.84s）；`audit_pi_ext_exports.py --stubs` 为 17 个明确的 host/Cloudflare/Interactive/inspector/fork 边界项（无未标注 stub）。Windows CI 待提交后由用户验证；远程自更新/Homebrew/npm 分发本轮不做。
+- **验证**：定向 `test_pi_ext_quickjs`、`test_pi_ext_net_worker`、`test_pi_config_cli` 通过；全量 `ctest` **15/15 通过**（`rpc` 151.87s、`rpc_conformance` 1.84s）；`audit_pi_ext_exports.py --stubs` 为 17 个明确的 host/Cloudflare/Interactive/inspector/fork 边界项（无未标注 stub）。远程自更新/Homebrew/npm 分发本轮不做。
+
+### 4.21 最终收口：GitHub Actions 全绿与 mock-remote-mcp OAuth 验收（2026-12-31）
+
+- **GitHub Actions 全部通过**：推送后 CI 三个构建 job 成功——`linux` 全量 `ctest` 15/15、`windows` MSVC portable + 便携 ZIP 校验、`package-debian12` 全量 `ctest` 15/15 + deb/rpm/tar 打包与冒烟；`release` 按 `v*` tag 触发。
+- **Windows 编译/告警修复**：修复 `config_cli.cpp` Windows `_fileno(stdin)` 头文件、变量遮蔽/类型收窄/未使用变量/返回类型/隐藏虚函数等 MSVC 警告；OpenSSL 文件顶部抑制 deprecated 告警，FTXUI 加 `/wd4005`，simdjson 改 SYSTEM include，`image.cpp` 局部抑制 C4324/C4611。
+- **Debian CI 修复**：Debian job 增加 `nodejs`（`pi_ext` fork 依赖系统 Node、`RpcClient` `.mjs` 启动也依赖 Node）；`test_extension_prompt_order` 的 MockHandler 对 `EXT_ORDER_BASE` 延迟首轮响应，消除慢环境 steer 入队时序竞态；`compare_rpc.py --baseline` 改用隔离临时 profile 并处理 abort 场景，避免 CI 无默认模型导致 parity 形状差异或等待超时。
+- **本地 mock-remote-mcp 验收（8/8）**：针对本地 HTTP `127.0.0.1:18080` / HTTPS `127.0.0.1:18081` 的 `mock-remote-mcp` 实服务验证：401 诊断、DCR+PKCE 登录与 tools/resources/prompts、静态 Bearer、expired-token refresh+retry、403 step-up 二次登录与 `write_note`、`fail_tool`/分页/JSON 协商、`revoke_all` 后重登恢复、本地无真实账号约束；验收报告在 `tmp/mcp-accept/acceptance-report.md`。
+- **产品 bug 修复**：`src/runtime/src/mcp.cpp` 在 401/403 OAuth challenge 场景先处理 `WWW-Authenticate` / step-up，再返回 JSON-RPC error body；此前 403 + JSON-RPC error 会被提前当作普通 RPC 错误返回，导致 `mcp-auth.json` 未写入 `lastChallenge`、step-up 无法进行。`tests/rpc_test.py` 的 step-up 夹具改为真实 `403 + JSON-RPC body` 回归并通过。mock 服务端实现无问题；`ACCEPTANCE.md` 示例参数顺序已反馈（`pi-cpp mcp list --json --agent-dir <dir>`、`mcp login ... --no-browser --agent-dir <dir>`）。
+- **验证**：本地 `cmake --build build` 与 `ctest` **15/15 通过**（`rpc` 157.56s）；Debian 12 容器（含 nodejs）`pi_ext`、`rpc`（159.14s）通过；`git diff --check` 通过；CI 全绿由 GitHub Actions 实际运行确认。
 
 ## 5. 明确不做（不计入差距）
 
@@ -838,7 +849,6 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
 1. 阶段 2/3A/3B 已完成（2026-12-31）：`P1`/`P2`/`X7`/`X8` 可行范围、验收执行手册与本地 dry-run/打包复验、
    `T6`/`S10`、`X8` 剩余 ALPN/`diffieHellman(serialized)`/worker `MessagePort` 转移；`X8` 的 fork 真 IPC、
    共享内存/完整 transferable、Cloudflare 沙箱等明确不做/Node 兜底
-2. 批次 F 收尾：`E3` Linux Kitty/xterm 本地实机验收已完成并记录；剩余 macOS/Windows Terminal 明确暂缓，
-   `E2`/`E6` 真实凭据验收与 Windows runner ZIP 实跑待外部条件
+2. 批次 F 收尾：`E3` Linux Kitty/xterm 本地实机验收已完成并记录；`E4` Windows CI portable + 便携 ZIP 与 Debian 打包已实际通过；剩余 macOS/Windows Terminal 明确暂缓，`E2`/`E6` 外部真实账号/服务验收待外部条件
 3. 下一步修复/增强计划：按 `ToDo.md` 后续批次推进长尾兼容与真实环境验收
 4. 明确不做：§5 列出的项目（含 2026-12-29 追加的 `T4` 上传服务、`X11` decorator/JSX）；`A6` 的 provider composer 按上游实际不存在；`A5` 保持撤回（§3）
