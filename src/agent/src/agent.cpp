@@ -873,6 +873,12 @@ void Agent::applyAfterToolCall(const PreparedToolCall& prepared, ExecutedToolCal
     AfterToolCallContext context{&prepared.assistant, &prepared.call, &prepared.args,
                                  &executed.result, executed.isError, parentToolCallId};
     AfterToolCallResult overrideResult = afterToolCall_(context, cancel);
+    if (overrideResult.structuredContent && !overrideResult.structuredContent->isNull()) {
+      executed.result.structuredContent = *overrideResult.structuredContent;
+    } else if (overrideResult.content) {
+      // Upstream: afterResult.structuredContent ?? (afterResult.content ? undefined : result.structuredContent)
+      executed.result.structuredContent.reset();
+    }
     if (overrideResult.content) executed.result.content = *overrideResult.content;
     if (overrideResult.details) executed.result.details = *overrideResult.details;
     if (overrideResult.usage) executed.result.usage = *overrideResult.usage;

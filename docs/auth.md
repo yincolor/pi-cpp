@@ -194,7 +194,7 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
 - 内置模型列表：当 registry 中没有 `openai-codex` provider 且 auth 中存在可用凭据时，自动注册上游
   catalog 的 11 个模型（含 contextWindow、标准价格、`thinkingLevelMap: {minimal:"low", xhigh:"xhigh"}`）；
   如已有 `models.json`/`models-store.json` 定义则优先使用外部定义。
-- 当前实现/限制：Codex Responses SSE 请求体在构建时探测到 libzstd 时使用 `Content-Encoding: zstd` 压缩（缺失时回退明文 JSON）；WebSocket 帧按上游保持未压缩；
+- 当前实现/限制：Codex Responses SSE 请求体始终使用 `Content-Encoding: zstd` 压缩（构建要求系统 libzstd）；WebSocket 帧按上游保持未压缩；
   不实现 `supportsMidConvoEffort`/`configuration_update`、`tool_search`/`additional_tools`、
   grammar tools、`service_tier` 成本倍率、context-window maxTokens clamp、
   完整跨 provider tool-call-id 归一化与 `endTurn` 字段；真实 ChatGPT 账号仍未实机验收。
@@ -713,7 +713,13 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
 - **真实 provider E2E**：`scripts/real_provider_e2e.py` 按 `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/
   `GEMINI_API_KEY`/`OPENROUTER_API_KEY`/`MISTRAL_API_KEY`/`GROQ_API_KEY`/`DEEPSEEK_API_KEY`/
   `XAI_API_KEY`/`CEREBRAS_API_KEY`/Azure env 自动选择 provider，未配置 key 的 provider 跳过；
-  支持 `PI_E2E_PROVIDERS`、`PI_E2E_MODEL_<PROVIDER>`、`--json-out`、`--dry-run`。
+  支持 `PI_E2E_PROVIDERS`、`PI_E2E_MODEL_<PROVIDER>`、`--agent-dir`（OAuth `auth.json`）、
+  `--json-out`、`--dry-run`。
+  `--dry-run` 在凭据检查之前为每个选中 provider 输出 `would-run` 计划（模型、鉴权方式、已配置/
+  缺失的凭据与必需环境变量、OAuth `authStoreAvailable`），不发网络请求、不启动子进程；
+  缺少真实 key/OAuth 时也可用于验证脚本与 CI 流程。
+  手动触发 `.github/workflows/real-provider.yml` 时可选择 `dry_run` 输入。
+  完整凭据矩阵、命令与验收记录模板见 [acceptance-runbook.md](acceptance-runbook.md)。
 
 ## models.json 配置值解析（`!command` / 环境变量 / headers）
 

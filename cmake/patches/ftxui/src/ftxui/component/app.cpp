@@ -8,6 +8,7 @@
 #include <csignal>  // for signal, SIGTSTP, SIGABRT, SIGWINCH, raise, SIGFPE, SIGILL, SIGINT, SIGSEGV, SIGTERM, __sighandler_t, size_t
 #include <cstdint>
 #include <cstdio>  // for fileno, stdin
+#include <cstdlib>  // for getenv
 #include <ftxui/component/app.hpp>
 #include <ftxui/component/task.hpp>  // for Task, Closure, AnimationTask
 #include <ftxui/screen/screen.hpp>  // for Cell, Screen::Cursor, Screen, Screen::Cursor::Hidden
@@ -686,6 +687,31 @@ void App::Internal::Install() {
   enable({
       DECMode::kBracketedPaste,
   });
+
+  // pi-cpp overlay: enable enhanced key reporting so Shift+Enter is
+  // distinguishable from Enter in real terminals. Kitty/WezTerm/Ghostty use
+  // the Kitty keyboard protocol; xterm uses modifyOtherKeys level 1 (which
+  // reports Shift+Enter as CSI 27;2;13~). The input parser recognizes both
+  // sequences as newline. Reset on exit to keep the terminal state clean.
+  auto envValue = [](const char* name) -> std::string {
+    const char* value = std::getenv(name);
+    return value ? value : "";
+  };
+  const std::string term = envValue("TERM");
+  const std::string term_program = envValue("TERM_PROGRAM");
+  const bool kitty_keyboard =
+      !envValue("KITTY_WINDOW_ID").empty() ||
+      term.find("kitty") != std::string::npos ||
+      term == "xterm-ghostty" ||
+      !envValue("WEZTERM_EXECUTABLE").empty() ||
+      term_program == "WezTerm" || term_program == "ghostty";
+  if (kitty_keyboard) {
+    TerminalSend("\033[>1u");
+    on_exit_functions.emplace([this] { TerminalSend("\033[<u"); });
+  } else if (term.rfind("xterm", 0) == 0) {
+    TerminalSend("\033[>4;1m");
+    on_exit_functions.emplace([this] { TerminalSend("\033[>4;0m"); });
+  }
 
   if (track_mouse_) {
     enable({DECMode::kMouseVt200});

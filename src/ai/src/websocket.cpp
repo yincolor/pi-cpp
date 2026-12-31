@@ -1,7 +1,9 @@
 #include "pi/ai/websocket.hpp"
 
 #include <curl/curl.h>
+#if LIBCURL_VERSION_NUM >= 0x075600
 #include <curl/websockets.h>
+#endif
 
 #include <algorithm>
 #include <chrono>

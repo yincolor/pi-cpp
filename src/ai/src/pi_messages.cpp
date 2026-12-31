@@ -491,6 +491,7 @@ PreparedRequest PiMessagesAdapter::buildRequest(const ProviderConfig& provider,
   PreparedRequest prepared;
   const std::string baseUrl = trimTrailingSlash(!model.baseUrl.empty() ? model.baseUrl : provider.baseUrl);
   prepared.url = baseUrl + "/messages";
+  if (request.debug) prepared.url += "?debug=1";
   const std::string apiKey = resolveApiKey(provider);
   if (apiKey.empty()) throw std::runtime_error("No API key for provider: " + model.provider);
 

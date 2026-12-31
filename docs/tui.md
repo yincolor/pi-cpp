@@ -39,22 +39,29 @@
     - 默认自动探测终端原生图像协议：Kitty/WezTerm/Ghostty 走 Kitty graphics
       （`f=32` RGBA + `a=T` 分块传输，`C=1` 不移动光标，按行数占位），iTerm2 走
       `OSC 1337 File=inline=1`，其他终端回退 truecolor Unicode 半块字符 `▀`；可用环境变量
-      `PI_TUI_IMAGE_PROTOCOL=auto|halfblock|kitty|iterm2` 强制选择。原生协议经 ftxui
+      `PI_TUI_IMAGE_PROTOCOL=auto|halfblock|kitty|iterm2` 强制选择。auto 探测依据
+      `KITTY_WINDOW_ID`、`TERM=xterm-ghostty`、`WEZTERM_EXECUTABLE`（Kitty）以及
+      `TERM_PROGRAM=iTerm.app|WezTerm`、`LC_TERMINAL=iTerm2`（iTerm2）。原生协议经 ftxui
       Screen raw escape slot 在光标位置输出原位图序列。
     - `classify` 工具结果显示格式化摘要（`Classification (provider/model):` + 每个问题的
       `choice=... [probabilities] confidence=...` / `score=...` / `probability=...`），不再直接
       展示原始 JSON；无 answers 时回退文本。
-  - **基础 Markdown 渲染**（assistant 文本）：`#` 标题（加粗青色）、无序列表 `- `/`* `
-    （`•`）、`>` 引用、围栏代码块（隐藏 ``` 标记、逐行浅灰显示）、行内 `**粗体**` 与
-    `` `code` `` 着色。
+  - **Markdown 渲染**（assistant 文本，使用内嵌 md4c 0.5.3 解析）：ATX/Setext 标题
+    （加粗青色）、段落与自动换行、无序/有序/嵌套/任务列表、`>` 引用、围栏/缩进代码块
+    （隐藏围栏标记、逐行浅灰显示）、表格（单元格以 `│` 分隔）、行内粗体/斜体/删除线/
+    行内代码/链接（链接显示蓝色下划线文本及 URL）、实体解码。
   - 底部：多行输入框、状态/通知、扩展 status/widget、slash 建议列表、帮助提示与累计 cost。
-- **多行输入**：
+- **多行输入 / 键盘协议**：
   - Enter（`Ctrl+M`）发送；`Ctrl+J` 插入换行；`Shift+Enter`（Kitty CSI-u `CSI 13;2u`、
     xterm modifyOtherKeys `CSI 27;2;13~`、`ESC CR`）也插入换行。
+  - 启动时按终端启用增强键盘协议：Kitty/WezTerm/Ghostty 发送 Kitty keyboard protocol
+    `CSI >1u`（退出复位 `CSI <u`）；xterm 兼容终端发送 modifyOtherKeys level 1
+    `CSI >4;1m`（退出 `CSI >4;0m`）。CSI-u 解析支持 `CSI codepoint[;modifier]u` 的通用
+    修饰键组合（Ctrl+字母、Shift+Enter、Shift+Tab、大写字母、UTF-8 等）。
   - 多行内容存在时上/下方向键交给输入框移动光标/行；单行时仍用于 prompt history。
   - 说明：FetchContent 引入的 FTXUI 7.0.3 通过 `cmake/patches/ftxui` overlay 打了最小补丁
-    （保留 `\r` 与 `\n` 区别以区分 Enter 与 Ctrl+J、识别 Shift+Enter 序列、支持 bracketed
-    paste 与 Kitty/iTerm2 行内图像 raw escape slots）。
+    （保留 `\r` 与 `\n` 区别以区分 Enter 与 Ctrl+J、通用 CSI-u 解码、终端增强键盘协议启用/复位、
+    支持 bracketed paste 与 Kitty/iTerm2 行内图像 raw escape slots）。
 - **交互**：
   - 本地 `/quit`、`/exit` 退出；本地 `/help` 显示内建/扩展命令；`/status`、`/compact`、
     `/new`、`/name`、`/reload` 以及扩展命令/模板/技能经 RPC 复用。
@@ -89,8 +96,9 @@
       重复 id / 文件缺失显示 RPC 错误。
     - `/scoped-models`：打开 `Enable Models for Cycling` 多选列表（`[x]`/`[ ]`，Enter 切换）；
       Esc 保存为 settings `enabledModels`（全选等价于不限定，写入空数组），Ctrl+P 循环随之收窄。
-    - `/changelog`：读取可执行文件目录或 cwd 的 `CHANGELOG.md`，按 `## [x.y.z]` 解析并倒序显示
-      （`What's New`）；无文件/无版本条目显示 `No changelog entries found.`。
+    - `/changelog`：读取构建时嵌入的内置 `CHANGELOG.md`，按 `## [x.y.z]` 解析并倒序显示
+      （`What's New`）；无版本条目显示 `No changelog entries found.`。版本变化后首次启动按
+      `lastChangelogVersion`/`collapseChangelog` 自动显示新版本摘要并更新设置。
     - `/hotkeys`：按 `keybindingDefinitions()` 展示生效键位（含用户覆盖）与扩展快捷键。
     - `/share [--gist] [--output <file>]`：经 RPC `share_session` 导出当前活动会话为自包含 HTML
       （默认 cwd `pi-cpp-share-<id>.html`，显示 `Session HTML exported: <path>`）；`--gist` 调
@@ -145,17 +153,21 @@
 - `/session` 信息面板与 `/tree` 树视图（含不摘要切换与自定义 prompt 分支摘要切换）；
 - `TUI_MEDIA` 工具链：`generate_images` 生成图缩略图（`▀`）与 caption、`classify` 格式化答案
   （choice/score/bool）展示；
+- 终端图片协议矩阵：强制 Kitty/iTerm2/半块与 auto 环境探测（`KITTY_WINDOW_ID`、
+  `TERM=xterm-ghostty`、`WEZTERM_EXECUTABLE`、`TERM_PROGRAM=iTerm.app|WezTerm`、`LC_TERMINAL=iTerm2`）
+  的转义序列断言（见 `docs/terminal-acceptance.md`）；
 - `/share --output ...` 导出当前会话 HTML 并校验内容；`/bug ... --json --output ...` 生成脱敏报告；
 - `/trust` 选择器保存 trusted/untrusted 并校验 `trust.json`/继承与 `saved` 状态；
 - `/resume` 选择预置会话并加载历史消息；
-- `Ctrl+J` 与 `Shift+Enter`（CSI-u）多行输入；
+- `Ctrl+J`（CSI-u）与 `Shift+Enter`（CSI-u）多行输入；启动后断言 xterm modifyOtherKeys
+  `CSI >4;1m` 启用序列；
 - Markdown 标题/列表/代码块渲染（断言围栏标记不显示）；
 - 扩展 `confirm` 模态、`select` 模态 10 项滚动与选择值回传（`Option 10`）；
 - `/login` provider 选择器、OpenAI Codex OAuth 选择 `device_code` 完成登录并写入凭据、
   `/login mock --api-key` 秘密输入登录；
 - Ctrl-C 退出码 0；
 - 第二个 untrusted TUI 进程验证子进程 stderr（trust 诊断）被捕获为 `stderr:` 通知；
-- `/settings` 出现 `Hide thinking block`/`Skill commands` 行；`Ctrl+T` 提示
+- `/settings` 出现 `Collapse changelog` 等行；`Ctrl+T` 提示
   `Thinking blocks: hidden|visible` 并写入 `settings.json`；
 - `tests/rpc_test.py::test_quiet_startup` 校验 `quietStartup` 三态（`get_ui_settings` 返回
   `false` / `"header"` / `true`）、非法值回退与诊断、`--verbose` 覆盖优先级；
@@ -170,27 +182,33 @@
 
 ## 已知限制 / 后续
 
-- 选择器为本地列表，无搜索/过滤输入框；`/resume` 使用 `--session-dir`/agent-dir 默认会话目录，
-  暂不读取 settings.json 中的自定义 `sessionDir`（`/resume` 与 `--resume` 均走同一列表）。
+- `/resume` 使用 RPC `get_ui_settings` 解析后的有效 `sessionDir`（读取 settings.json 自定义值，
+  缺省回退 agent-dir 会话目录）；扩展 `select` 支持输入搜索过滤、backspace/Esc 清空；
+  `/settings` 与 `/tree` 支持 `/` 搜索过滤。
 - `/tree` 支持选择条目并调用 RPC `switch_leaf` 切换分支及 branch summary 选择/自定义指令 UI；
-  摘要 LLM 调用期间 RPC 同步处理（与手动 `/compact` 一样不能即时 abort）。
-- Markdown 为行级基础渲染：不支持表格、链接、斜体、嵌套列表；含行内标记的行使用 hbox，
-  超长行不自动折行。
+  支持搜索时显示父级匹配路径、`←`/`→` 折叠/展开节点（折叠状态仅本次 TUI 会话保持）；摘要 LLM
+  调用期间 RPC 同步处理（与手动 `/compact` 一样不能即时 abort）。
+- Markdown 由 md4c 解析并渲染为 FTXUI 元素：支持标题、段落换行、嵌套/任务列表、引用、
+  代码块、表格（基础列分隔，无对齐/跨列）、粗体/斜体/删除线/行内代码/链接（文本+URL）。
+  未启用原始 HTML（按纯文本处理）；不支持 LaTeX 公式、图片内嵌 Markdown 渲染与复杂表格样式。
+  链接仅展示文本和 URL，不处理 OSC 8 超链接点击。
 - 输入框支持 bracketed paste（CSI 200~ / 201~，粘贴内容含换行不触发提交）与鼠标滚轮滚动/
   PageUp/PageDown（`Ctrl+R` 历史与 selector 仍为键盘优先）；粘贴图片仍依赖终端原生粘贴，
   扩展 UI `select` 仅键盘操作。
 - 图片渲染默认按终端选择 Kitty/iTerm2/Unicode 半块；不读取像素尺寸元数据之外的 EXIF/动画帧；
   缩略图缓存上限 32 项。
 - `/share` 仅导出当前活动会话；`--gist` 依赖外部 `gh` 且不上传 Radius；`/bug` 本地脱敏不上传，
-  不支持选择是否附带 transcript（与 CLI `bug` 一致）。`/share`/`/bug` 参数按简单空白分词，
-  不支持带空格路径的引号解析（需先 cd 到目标 cwd 或使用简单路径）。
+  不支持选择是否附带 transcript（与 CLI `bug` 一致）。`/share`/`/bug` 参数使用 shell-like
+  分词，支持引号与反斜杠转义带空格路径。
 - `/trust` 只保存持久决定并提示重启生效；不提供 session-only 选项。启动期仅在未信任、存在 trust
   敏感资源且没有已保存决定时自动弹选择器；已有决定时只显示提示。
 - `/settings` 编辑覆盖当前支持的主要运行时项（含 codemode、compaction、branchSummary、retry、http/images）
-  并持久化到 `settings.json`（不含完整上游 settings 分类子菜单、warnings/notices 等全部 TUI 设置）；
+  并持久化到 `settings.json`；支持 `/` 增量搜索过滤；仍为平铺行（不做上游完整分类子菜单、warnings/notices 等全部 TUI 设置）；
   `/scoped-models` 已本地实现（写 `enabledModels`），`/export` 仍经 RPC；
   `/login` 的 provider 选择器为普通本地列表，不含搜索过滤。
-- 未对 Windows/macOS 终端实机验收；FTXUI 7 行为差异可能存在。
+- Linux 真实 Kitty 0.26.5 与 xterm 379 已按 `docs/terminal-acceptance.md` 清单完成 31/31 实机验收
+  （含键盘协议、Shift+Enter/Ctrl+J、图片协议/半块回退、OSC 52、流式取消）；macOS 与 Windows Terminal
+  按用户要求暂缓实机验收。Kitty 0.26.5 的 OSC 52 退出 SIGSEGV 为外部终端缺陷，不影响 pi-cpp 退出码。
 
 
 ## 扩展渲染与自定义 UI（M2-C / M5）

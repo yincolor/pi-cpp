@@ -97,6 +97,7 @@ ToolResult ToolResult::text(std::string value) {
 
 ToolResult ToolResult::error(std::string message) {
   ToolResult result = text(std::move(message));
+  result.details = pi::ai::Json::object();
   result.isError = true;
   return result;
 }

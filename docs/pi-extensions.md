@@ -93,7 +93,8 @@ SQLite 由 SQLite 3.50.4 静态库与宿主桥接，并提供 `node:sqlite` Data
 可重复运行级 smoke：
 - MCP 全链路：`python3 scripts/smoke_pi_mcp_runtime.py --package-dir <已安装依赖的 pi-mcp-adapter 目录>`
   （内建 stdio MCP mock 与 OpenAI SSE mock model，验证 `mcp` proxy tool 返回 `echo:mcp-hi`
-  且最终回复 `mcp done`，无 stderr；已实测通过）；
+  且最终回复 `mcp done`，无 stderr；已实测通过）；无真实依赖包/凭据时可加 `--dry-run`
+  只校验 `--pi-cpp` 与配置并输出计划 JSON，不启动 mock/不发请求；
 - 注册/初始化级：`python3 scripts/smoke_pi_npm.py --runtime-smoke ...` 在加载后追加
   `get_state`/`get_messages` RPC 校验（已用本地合成扩展包 selftest 验证 `runtime_ok=true`）。
   脚本同时为子进程设置 `NODE_OPTIONS=--dns-result-order=ipv4first --no-network-family-autoselection`
@@ -381,8 +382,7 @@ M3-A 已实现：
   `btoa`/`atob`/`URLSearchParams`/`AbortController`
 - `node:fs`/`fs/promises` 新增 truncate/symlink/readlink/utimes 等及完整 promises；`node:url`
   URL/URLSearchParams 写回、`node:util` format 修正与 `node:util/types`
-- `node:crypto`：createHash/createHmac/pbkdf2/hkdf/webcrypto.subtle/sign/verify/AES-CBC/GCM 等
-  （RSA/EC/Ed25519 密钥与完整 X509 未实现，详见 `docs/node-compat.md`）
+- `node:crypto`：createHash/createHmac/pbkdf2/hkdf/webcrypto.subtle（含 RSA-PSS/RSASSA/ECDSA/ECDH 非对称）/sign/verify/AES-CBC/GCM、密钥生成、X509Certificate 真实解析校验等，详见 `docs/node-compat.md`
 - `node:zlib`：同步/回调/流 API + crc32（宿主 zlib；无 brotli/zstd）
 - `node:console`/`node:perf_hooks`/`node:test`、`node:punycode`/`url.domainTo*`/`path.matchesGlob`/`path.win32`、
   `node:fs`（glob/cp/watch/realpath/Stats）、`readline/promises`、`stream` 扩展
@@ -391,13 +391,16 @@ M3-A 已实现：
   （prependListener/once/EventEmitter.on 异步迭代）
 - `node:child_process`：execSync/spawnSync/execFileSync + exec/execFile 伪异步 + `spawn` POSIX 真实
   交互式管道子进程（MCP stdio 可用）；
-  `fork` 明确抛 `ERR_PI_UNSUPPORTED`
+  `fork` 使用系统 `node` 启动 JS 模块（非 IPC，`send` 仍抛 `ERR_PI_UNSUPPORTED`）
 - `fetch` 经宿主 libcurl 流式桥（`node.fetchStart/poll/abort/dispose`，GET/POST/任意方法、headers、
   `Response.body` 流式读取、AbortSignal 取消；旧缓冲 `node.fetch` 保留回退；见 node-compat 差异）
 - `node:sqlite`：`DatabaseSync`/`StatementSync` 基础 SQL/事务/参数绑定/查询/关闭，经宿主 SQLite 静态库桥接；
   不完整支持 `backup`/session/extension 等高级 API
 - 明确不支持的 Node 模块：`cluster`/`dgram`/`http2`/`repl`/`wasi` 导入即抛
-  `ERR_PI_UNSUPPORTED`；`dns.resolve*`、`tls.connect`、`WebAssembly` 与完整 `worker_threads` 语义也受限；
+  `ERR_PI_UNSUPPORTED`；`dns.resolve*`、`WebAssembly` 与完整 `worker_threads` 语义仍受限；
+  `tls.connect` + ALPN、`crypto.generateKeyPair/createECDH/createDiffieHellman/scrypt/diffieHellman(serialized)`、
+  `child_process.fork`（非 IPC）、worker `MessagePort` 转移/host-backed `MessageChannel` 与
+  `moveMessagePortToContext` 已提供基础实现；
   `process.binding`/`dlopen`/`exit` 同样抛错。默认 `auto` 加载失败时会回退系统 Node，也可显式
   `--extension-runtime node`。
 
@@ -491,8 +494,10 @@ worker/socket 语义按约定由系统 Node 兜底（详见 `docs/node-compat.md
   与 `AgentSessionRuntime` 的 projectTrust/session services 仍有轻量近似；Node 模块缺口见
   `docs/node-compat.md`。
 - M3-B 剩余（仅影响 QuickJS 后端）：`cluster`/`dgram`/`http2`/`repl`/`wasi`/`WebAssembly`、
-  `dns.resolve*`、`tls.connect` 与完整 worker/socket 语义（导入/调用抛 `ERR_PI_UNSUPPORTED` 或受限，
-  详见 `node-compat.md`；默认由系统 Node 兜底）。
+  `dns.resolve*` 与完整 worker/socket 语义（导入/调用抛 `ERR_PI_UNSUPPORTED` 或受限；
+  `tls.connect` + ALPN、常用 `crypto` 生成/派生/scrypt/`diffieHellman(serialized)`、非 IPC `fork`、
+   worker `MessagePort` 转移/`MessageChannel`、`moveMessagePortToContext` 基础兼容已补，
+  `pi-durable` `NodeExecutionEnv.watch()` 采用轮询实现；详见 `node-compat.md`，默认由系统 Node 兜底）。
 - Node 后端：默认 `auto` 为 QuickJS 优先、加载失败回退系统 Node；要求系统 Node 22+，Windows
   构建暂不支持创建 Node 子进程（回退失败时保留 QuickJS 结果）；Node 后端的嵌套扩展工具
   `ctx.executeTool` 通过异步宿主桥（`hostCallAsync`/`hostResultAsync`）支持，不再因同步桥阻塞而报错；Node 子进程 stderr 警告（如

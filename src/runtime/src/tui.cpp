@@ -25,9 +25,15 @@
 #include <reproc++/reproc.hpp>
 
 #include "auth_cli.hpp"
+#include "changelog.hpp"
 #include "clipboard.hpp"
+#include "pi_changelog.hpp"
 #include "ecosystem_cli.hpp"
 #include "keybindings.hpp"
+#include "md4c.h"
+extern "C" {
+#include "entity.h"
+}
 #include "pi/ai/image.hpp"
 #include "pi/ai/json.hpp"
 #include "pi/session/prompt_history.hpp"
@@ -375,91 +381,598 @@ std::string keyIdFromEvent(const Event& event) {
   return "";
 }
 
-Element inlineMarkdown(const std::string& line) {
-  Elements parts;
-  std::string buffer;
-  auto flush = [&]() {
-    if (!buffer.empty()) {
-      parts.push_back(text(buffer));
-      buffer.clear();
-    }
-  };
-  size_t index = 0;
-  while (index < line.size()) {
-    if (line.compare(index, 2, "**") == 0) {
-      const size_t end = line.find("**", index + 2);
-      if (end != std::string::npos) {
-        flush();
-        parts.push_back(text(line.substr(index + 2, end - index - 2)) | bold);
-        index = end + 2;
-        continue;
-      }
-    }
-    if (line[index] == '`') {
-      const size_t end = line.find('`', index + 1);
-      if (end != std::string::npos) {
-        flush();
-        parts.push_back(text(line.substr(index + 1, end - index - 1)) |
-                        color(Color::Yellow));
-        index = end + 1;
-        continue;
-      }
-    }
-    buffer.push_back(line[index++]);
-  }
-  flush();
-  if (parts.empty()) return text("");
-  if (parts.size() == 1) return parts.front();
-  return hbox(std::move(parts));
+namespace {
+
+struct MarkdownStyle {
+  bool bold = false;
+  bool italic = false;
+  bool code = false;
+  bool link = false;
+  bool strike = false;
+  bool underline = false;
+  bool heading = false;
+  bool tableHeader = false;
+};
+
+struct MarkdownPiece {
+  std::string text;
+  MarkdownStyle style;
+};
+
+struct MarkdownWord {
+  std::vector<MarkdownPiece> pieces;
+};
+
+struct MarkdownListState {
+  bool ordered = false;
+  unsigned next = 1;
+  bool tight = true;
+};
+
+struct MarkdownItemState {
+  std::string marker;
+  std::string continuation;
+  bool firstLine = true;
+};
+
+struct MarkdownLinkState {
+  std::string href;
+  std::string visible;
+  bool image = false;
+};
+
+bool sameMarkdownStyle(const MarkdownStyle& a, const MarkdownStyle& b) {
+  return a.bold == b.bold && a.italic == b.italic && a.code == b.code &&
+         a.link == b.link && a.strike == b.strike && a.underline == b.underline &&
+         a.heading == b.heading && a.tableHeader == b.tableHeader;
 }
 
-Elements markdownElements(const std::string& markdown) {
-  Elements out;
-  std::istringstream stream(markdown);
-  std::string line;
-  bool inCode = false;
-  while (std::getline(stream, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    const std::string trimmed = trim(line);
-    if (trimmed.rfind("```", 0) == 0) {
-      inCode = !inCode;
-      continue;
-    }
-    if (inCode) {
-      out.push_back(text(line) | color(Color::GrayLight));
-      continue;
-    }
-    if (trimmed.empty()) {
-      out.push_back(text(""));
-      continue;
-    }
-    size_t hashes = 0;
-    while (hashes < line.size() && line[hashes] == '#') ++hashes;
-    if (hashes > 0 && hashes < line.size() && line[hashes] == ' ') {
-      out.push_back(text(trim(line.substr(hashes))) | bold | color(Color::Cyan));
-      continue;
-    }
-    if (line.rfind("> ", 0) == 0) {
-      out.push_back(text("│ " + line.substr(2)) | color(Color::GrayDark));
-      continue;
-    }
-    if ((line.rfind("- ", 0) == 0 || line.rfind("* ", 0) == 0) &&
-        line.size() > 2) {
-      out.push_back(hbox({text(" • ") | color(Color::Cyan),
-                          inlineMarkdown(line.substr(2))}));
-      continue;
-    }
-    if (line.find("**") != std::string::npos ||
-        line.find('`') != std::string::npos) {
-      out.push_back(inlineMarkdown(line));
-    } else {
-      out.push_back(paragraph(line));
-    }
+void appendUtf8Codepoint(std::string& out, unsigned cp) {
+  if (cp <= 0x7f) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7ff) {
+    out.push_back(static_cast<char>(0xc0 | ((cp >> 6) & 0x1f)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+  } else if (cp <= 0xffff) {
+    out.push_back(static_cast<char>(0xe0 | ((cp >> 12) & 0xf)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+  } else if (cp <= 0x10ffff) {
+    out.push_back(static_cast<char>(0xf0 | ((cp >> 18) & 0x7)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
   }
-  if (out.empty()) out.push_back(text(""));
+}
+
+std::string decodeMarkdownEntity(const MD_CHAR* raw, size_t size) {
+  if (!raw || size < 3 || raw[0] != '&' || raw[size - 1] != ';') {
+    return raw ? std::string(raw, size) : std::string();
+  }
+  if (size > 3 && raw[1] == '#') {
+    unsigned cp = 0;
+    bool valid = true;
+    size_t i = 2;
+    if (i < size - 1 && (raw[i] == 'x' || raw[i] == 'X')) {
+      ++i;
+      if (i >= size - 1) valid = false;
+      for (; valid && i < size - 1; ++i) {
+        const char c = raw[i];
+        unsigned digit = 0;
+        if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
+        else valid = false;
+        if (valid) cp = cp * 16 + digit;
+        if (cp > 0x10ffff) valid = false;
+      }
+    } else {
+      for (; valid && i < size - 1; ++i) {
+        const char c = raw[i];
+        if (c < '0' || c > '9') {
+          valid = false;
+          break;
+        }
+        cp = cp * 10 + static_cast<unsigned>(c - '0');
+        if (cp > 0x10ffff) valid = false;
+      }
+    }
+    if (valid && cp > 0) {
+      std::string out;
+      appendUtf8Codepoint(out, cp);
+      return out;
+    }
+    return std::string(raw, size);
+  }
+  const ENTITY* entity = entity_lookup(raw, size);
+  if (!entity) return std::string(raw, size);
+  std::string out;
+  if (entity->codepoints[0]) appendUtf8Codepoint(out, entity->codepoints[0]);
+  if (entity->codepoints[1]) appendUtf8Codepoint(out, entity->codepoints[1]);
   return out;
 }
 
+std::string decodeMarkdownAttribute(const MD_ATTRIBUTE& attr) {
+  if (!attr.text || attr.size == 0) return "";
+  if (!attr.substr_offsets || !attr.substr_types) {
+    return std::string(attr.text, attr.size);
+  }
+  std::string out;
+  for (int i = 0; attr.substr_offsets[i] < attr.size; ++i) {
+    const MD_OFFSET off = attr.substr_offsets[i];
+    const MD_SIZE len = attr.substr_offsets[i + 1] - off;
+    if (attr.substr_types[i] == MD_TEXT_ENTITY) {
+      out += decodeMarkdownEntity(attr.text + off, len);
+    } else if (attr.substr_types[i] != MD_TEXT_NULLCHAR) {
+      out.append(attr.text + off, len);
+    }
+  }
+  return out;
+}
+
+int markdownDisplayWidth(const std::string& value) {
+  int width = 0;
+  for (size_t i = 0; i < value.size();) {
+    const unsigned char c = static_cast<unsigned char>(value[i]);
+    if (c < 0x80) {
+      ++i;
+      ++width;
+    } else if ((c & 0xe0) == 0xc0) {
+      i += 2;
+      ++width;
+    } else if ((c & 0xf0) == 0xe0) {
+      i += 3;
+      width += (c == 0xe2 && i <= value.size() &&
+                (static_cast<unsigned char>(value[i - 2]) == 0x98 ||
+                 static_cast<unsigned char>(value[i - 2]) == 0x99))
+                   ? 2
+                   : 1;
+    } else {
+      i += 4;
+      ++width;
+    }
+  }
+  return width;
+}
+
+Element markdownStyledText(const std::string& value, const MarkdownStyle& style) {
+  Element element = text(value);
+  if (style.bold) element = element | bold;
+  if (style.italic) element = element | italic;
+  if (style.underline) element = element | underlined;
+  if (style.strike) element = element | strikethrough;
+  if (style.code) element = element | color(Color::Yellow);
+  if (style.link) element = element | color(Color::Blue) | underlined;
+  if (style.heading) element = element | color(Color::Cyan);
+  if (style.tableHeader) element = element | color(Color::Cyan);
+  return element;
+}
+
+class MarkdownRenderer {
+ public:
+  Elements render(const std::string& markdown) {
+    MD_PARSER parser = {};
+    parser.abi_version = 0;
+    parser.flags = MD_DIALECT_GITHUB | MD_FLAG_COLLAPSEWHITESPACE | MD_FLAG_NOHTML;
+    parser.enter_block = &MarkdownRenderer::enterBlockCb;
+    parser.leave_block = &MarkdownRenderer::leaveBlockCb;
+    parser.enter_span = &MarkdownRenderer::enterSpanCb;
+    parser.leave_span = &MarkdownRenderer::leaveSpanCb;
+    parser.text = &MarkdownRenderer::textCb;
+    md_parse(markdown.data(), static_cast<MD_SIZE>(markdown.size()), &parser, this);
+    flushLine();
+    if (out_.empty()) out_.push_back(text(""));
+    return std::move(out_);
+  }
+
+ private:
+  static int enterBlockCb(MD_BLOCKTYPE type, void* detail, void* user) {
+    return static_cast<MarkdownRenderer*>(user)->enterBlock(type, detail);
+  }
+  static int leaveBlockCb(MD_BLOCKTYPE type, void* detail, void* user) {
+    return static_cast<MarkdownRenderer*>(user)->leaveBlock(type, detail);
+  }
+  static int enterSpanCb(MD_SPANTYPE type, void* detail, void* user) {
+    return static_cast<MarkdownRenderer*>(user)->enterSpan(type, detail);
+  }
+  static int leaveSpanCb(MD_SPANTYPE type, void* detail, void* user) {
+    return static_cast<MarkdownRenderer*>(user)->leaveSpan(type, detail);
+  }
+  static int textCb(MD_TEXTTYPE type, const MD_CHAR* textPtr, MD_SIZE size, void* user) {
+    return static_cast<MarkdownRenderer*>(user)->onText(type, textPtr, size);
+  }
+
+  MarkdownStyle currentStyle() const {
+    MarkdownStyle result = style_;
+    if (headingLevel_ > 0) {
+      result.bold = true;
+      result.heading = true;
+    }
+    if (tableHeaderCell_) result.bold = true;
+    return result;
+  }
+
+  void finishWord() {
+    if (!currentWord_.pieces.empty()) {
+      words_.push_back(std::move(currentWord_));
+      currentWord_ = MarkdownWord();
+    }
+  }
+
+  void appendPiece(const std::string& value, const MarkdownStyle& style) {
+    if (value.empty()) return;
+    if (!currentWord_.pieces.empty() &&
+        sameMarkdownStyle(currentWord_.pieces.back().style, style)) {
+      currentWord_.pieces.back().text += value;
+    } else {
+      currentWord_.pieces.push_back(MarkdownPiece{value, style});
+    }
+  }
+
+  void appendText(const std::string& input, bool preserveSpaces = false,
+                  const MarkdownStyle* overrideStyle = nullptr) {
+    if (input.empty()) return;
+    const MarkdownStyle style = overrideStyle ? *overrideStyle : currentStyle();
+    if (!links_.empty() && !overrideStyle) links_.back().visible += input;
+    if (preserveSpaces) {
+      appendPiece(input, style);
+      return;
+    }
+    for (char ch : input) {
+      if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+        finishWord();
+      } else {
+        appendPiece(std::string(1, ch), style);
+      }
+    }
+  }
+
+  std::string linePrefix() const {
+    std::string prefix;
+    for (int i = 0; i < quoteDepth_; ++i) prefix += "│ ";
+    if (!items_.empty()) {
+      for (size_t i = 0; i + 1 < items_.size(); ++i) prefix += items_[i].continuation;
+      prefix += items_.back().firstLine ? items_.back().marker : items_.back().continuation;
+    }
+    return prefix;
+  }
+
+  void markLineEmitted() {
+    if (!items_.empty()) items_.back().firstLine = false;
+  }
+
+  void flushLine() {
+    finishWord();
+    if (words_.empty()) return;
+    bool singleStyle = true;
+    MarkdownStyle uniformStyle;
+    for (size_t i = 0; i < words_.size(); ++i) {
+      if (words_[i].pieces.size() != 1) {
+        singleStyle = false;
+        break;
+      }
+      if (i == 0) {
+        uniformStyle = words_[i].pieces.front().style;
+      } else if (!sameMarkdownStyle(uniformStyle, words_[i].pieces.front().style)) {
+        singleStyle = false;
+        break;
+      }
+    }
+    Element content;
+    const std::string prefix = linePrefix();
+    if (singleStyle && uniformStyle.heading) {
+      std::string joined;
+      for (const auto& word : words_) {
+        if (!joined.empty()) joined += ' ';
+        joined += word.pieces.front().text;
+      }
+      words_.clear();
+      content = markdownStyledText(joined, uniformStyle);
+      if (prefix.empty()) {
+        out_.push_back(std::move(content));
+      } else {
+        out_.push_back(hbox({text(prefix), std::move(content) | flex}));
+      }
+      markLineEmitted();
+      return;
+    }
+    Elements parts;
+    parts.reserve(words_.size());
+    for (const auto& word : words_) {
+      if (word.pieces.size() == 1) {
+        parts.push_back(markdownStyledText(word.pieces.front().text, word.pieces.front().style));
+      } else {
+        Elements pieces;
+        pieces.reserve(word.pieces.size());
+        for (const auto& piece : word.pieces) {
+          pieces.push_back(markdownStyledText(piece.text, piece.style));
+        }
+        parts.push_back(hbox(std::move(pieces)));
+      }
+    }
+    words_.clear();
+    static const FlexboxConfig config = FlexboxConfig().SetGap(1, 0);
+    content = flexbox(std::move(parts), config);
+    if (prefix.empty()) {
+      out_.push_back(std::move(content));
+    } else {
+      out_.push_back(hbox({text(prefix), std::move(content) | flex}));
+    }
+    markLineEmitted();
+  }
+
+  void emitBlank() {
+    flushLine();
+    out_.push_back(text(""));
+  }
+
+  int enterBlock(MD_BLOCKTYPE type, void* detail) {
+    switch (type) {
+      case MD_BLOCK_QUOTE:
+        ++quoteDepth_;
+        break;
+      case MD_BLOCK_UL:
+        flushLine();
+        lists_.push_back(MarkdownListState{false, 1,
+                                           detail ? static_cast<MD_BLOCK_UL_DETAIL*>(detail)->is_tight != 0
+                                                  : true});
+        break;
+      case MD_BLOCK_OL: {
+        flushLine();
+        const auto* ol = static_cast<MD_BLOCK_OL_DETAIL*>(detail);
+        lists_.push_back(MarkdownListState{true, ol ? ol->start : 1,
+                                           ol ? ol->is_tight != 0 : true});
+        break;
+      }
+      case MD_BLOCK_LI: {
+        flushLine();
+        const auto* li = static_cast<MD_BLOCK_LI_DETAIL*>(detail);
+        MarkdownItemState item;
+        if (li && li->is_task) {
+          item.marker = li->task_mark == ' ' ? "☐ " : "☑ ";
+        } else if (!lists_.empty() && lists_.back().ordered) {
+          item.marker = std::to_string(lists_.back().next++) + ". ";
+        } else {
+          item.marker = "• ";
+        }
+        const int width = std::max(2, markdownDisplayWidth(item.marker));
+        item.continuation.assign(static_cast<size_t>(width), ' ');
+        item.firstLine = true;
+        items_.push_back(std::move(item));
+        break;
+      }
+      case MD_BLOCK_HR:
+        flushLine();
+        out_.push_back(text("────────") | color(Color::GrayDark));
+        break;
+      case MD_BLOCK_H: {
+        const auto* h = static_cast<MD_BLOCK_H_DETAIL*>(detail);
+        headingLevel_ = h ? static_cast<int>(h->level) : 1;
+        break;
+      }
+      case MD_BLOCK_CODE:
+        inCode_ = true;
+        codeBuffer_.clear();
+        break;
+      case MD_BLOCK_TABLE:
+        inTable_ = true;
+        break;
+      case MD_BLOCK_TR:
+        flushLine();
+        tableRowHasCell_ = false;
+        break;
+      case MD_BLOCK_TH:
+        if (tableRowHasCell_) appendText(" │ ", false);
+        tableRowHasCell_ = true;
+        tableHeaderCell_ = true;
+        break;
+      case MD_BLOCK_TD:
+        if (tableRowHasCell_) appendText(" │ ", false);
+        tableRowHasCell_ = true;
+        tableHeaderCell_ = false;
+        break;
+      case MD_BLOCK_P:
+        flushLine();
+        break;
+      default:
+        break;
+    }
+    return 0;
+  }
+
+  int leaveBlock(MD_BLOCKTYPE type, void* detail) {
+    (void)detail;
+    switch (type) {
+      case MD_BLOCK_QUOTE:
+        flushLine();
+        if (quoteDepth_ > 0) --quoteDepth_;
+        break;
+      case MD_BLOCK_UL:
+      case MD_BLOCK_OL:
+        flushLine();
+        if (!lists_.empty()) lists_.pop_back();
+        if (items_.empty() && quoteDepth_ == 0) emitBlank();
+        break;
+      case MD_BLOCK_LI:
+        flushLine();
+        if (!items_.empty()) items_.pop_back();
+        break;
+      case MD_BLOCK_HR:
+        if (items_.empty() && quoteDepth_ == 0) emitBlank();
+        break;
+      case MD_BLOCK_H:
+        flushLine();
+        headingLevel_ = 0;
+        if (items_.empty() && quoteDepth_ == 0) emitBlank();
+        break;
+      case MD_BLOCK_CODE: {
+        inCode_ = false;
+        std::vector<std::string> lines;
+        std::string line;
+        for (char ch : codeBuffer_) {
+          if (ch == '\n') {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(line);
+            line.clear();
+          } else {
+            line.push_back(ch);
+          }
+        }
+        if (!line.empty()) {
+          if (line.back() == '\r') line.pop_back();
+          lines.push_back(line);
+        }
+        codeBuffer_.clear();
+        for (const auto& codeLine : lines) {
+          const std::string prefix = linePrefix();
+          if (prefix.empty()) {
+            out_.push_back(text(codeLine) | color(Color::GrayLight));
+          } else {
+            out_.push_back(hbox({text(prefix), text(codeLine) | color(Color::GrayLight)}));
+          }
+          markLineEmitted();
+        }
+        if (items_.empty() && quoteDepth_ == 0) emitBlank();
+        break;
+      }
+      case MD_BLOCK_TABLE:
+        flushLine();
+        inTable_ = false;
+        tableHeaderCell_ = false;
+        tableRowHasCell_ = false;
+        if (items_.empty() && quoteDepth_ == 0) emitBlank();
+        break;
+      case MD_BLOCK_TR:
+        flushLine();
+        break;
+      case MD_BLOCK_P:
+        flushLine();
+        if (items_.empty() && quoteDepth_ == 0 && !inTable_) emitBlank();
+        break;
+      default:
+        break;
+    }
+    return 0;
+  }
+
+  int enterSpan(MD_SPANTYPE type, void* detail) {
+    styleStack_.push_back(style_);
+    switch (type) {
+      case MD_SPAN_EM:
+        style_.italic = true;
+        break;
+      case MD_SPAN_STRONG:
+        style_.bold = true;
+        break;
+      case MD_SPAN_CODE:
+        style_.code = true;
+        break;
+      case MD_SPAN_DEL:
+        style_.strike = true;
+        break;
+      case MD_SPAN_U:
+        style_.underline = true;
+        break;
+      case MD_SPAN_A: {
+        const auto* a = static_cast<MD_SPAN_A_DETAIL*>(detail);
+        style_.link = true;
+        links_.push_back(MarkdownLinkState{a ? decodeMarkdownAttribute(a->href) : "", "", false});
+        break;
+      }
+      case MD_SPAN_IMG: {
+        const auto* img = static_cast<MD_SPAN_IMG_DETAIL*>(detail);
+        style_.link = true;
+        links_.push_back(MarkdownLinkState{img ? decodeMarkdownAttribute(img->src) : "", "", true});
+        break;
+      }
+      default:
+        break;
+    }
+    return 0;
+  }
+
+  int leaveSpan(MD_SPANTYPE type, void* detail) {
+    (void)detail;
+    const bool isLink = type == MD_SPAN_A || type == MD_SPAN_IMG;
+    std::string href;
+    std::string visible;
+    bool image = false;
+    if (isLink && !links_.empty()) {
+      href = links_.back().href;
+      visible = links_.back().visible;
+      image = links_.back().image;
+      links_.pop_back();
+    }
+    style_ = styleStack_.empty() ? MarkdownStyle() : styleStack_.back();
+    if (!styleStack_.empty()) styleStack_.pop_back();
+    if (isLink) {
+      if (visible.empty() && !href.empty()) {
+        appendText(href);
+      } else if (!href.empty() && visible != href) {
+        MarkdownStyle urlStyle = currentStyle();
+        urlStyle.link = false;
+        urlStyle.underline = false;
+        appendText((image ? " [" : " (") + href + (image ? "]" : ")"), false, &urlStyle);
+      }
+    }
+    return 0;
+  }
+
+  int onText(MD_TEXTTYPE type, const MD_CHAR* textPtr, MD_SIZE size) {
+    if (inCode_) {
+      if (textPtr && size) codeBuffer_.append(textPtr, size);
+      return 0;
+    }
+    const std::string value = textPtr ? std::string(textPtr, size) : std::string();
+    switch (type) {
+      case MD_TEXT_BR:
+      case MD_TEXT_SOFTBR:
+        flushLine();
+        return 0;
+      case MD_TEXT_NULLCHAR:
+        return 0;
+      case MD_TEXT_ENTITY: {
+        const std::string decoded = decodeMarkdownEntity(textPtr, size);
+        appendText(decoded);
+        return 0;
+      }
+      case MD_TEXT_CODE: {
+        const MarkdownStyle style = currentStyle();
+        appendText(value, true, &style);
+        return 0;
+      }
+      case MD_TEXT_HTML:
+      case MD_TEXT_LATEXMATH:
+        return 0;
+      default:
+        appendText(value, currentStyle().code);
+        return 0;
+    }
+  }
+
+  Elements out_;
+  std::vector<MarkdownListState> lists_;
+  std::vector<MarkdownItemState> items_;
+  int quoteDepth_ = 0;
+  int headingLevel_ = 0;
+  bool inCode_ = false;
+  bool inTable_ = false;
+  bool tableHeaderCell_ = false;
+  bool tableRowHasCell_ = false;
+  std::string codeBuffer_;
+  MarkdownStyle style_;
+  std::vector<MarkdownStyle> styleStack_;
+  std::vector<MarkdownLinkState> links_;
+  std::vector<MarkdownWord> words_;
+  MarkdownWord currentWord_;
+};
+
+}  // namespace
+
+Elements markdownElements(const std::string& markdown) {
+  MarkdownRenderer renderer;
+  return renderer.render(markdown);
+}
 struct TranscriptItem {
   std::string role;  // "user" | "assistant" | "tool" | "error" | "system" | "custom" | "notice"
   std::string text;
@@ -483,11 +996,74 @@ struct PendingUi {
   std::string title;
   std::string message;
   std::vector<std::string> options;
+  std::vector<std::string> allOptions;
+  std::string search;
   int selected = 0;
   int scrollOffset = 0;
   bool inputModal = false;
   std::string savedDraft;
 };
+
+std::string lowerAscii(std::string value) {
+  for (char& c : value) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return value;
+}
+
+// Shell-like command argument splitting: supports single/double quotes and
+// backslash escapes so paths with spaces can be passed to /share, /bug, etc.
+std::vector<std::string> splitCommandWords(const std::string& line) {
+  std::vector<std::string> words;
+  std::string current;
+  bool inSingle = false;
+  bool inDouble = false;
+  bool escaped = false;
+  bool hasToken = false;
+  for (char c : line) {
+    if (escaped) {
+      current.push_back(c);
+      hasToken = true;
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (c == '\'') inSingle = false;
+      else current.push_back(c);
+      hasToken = true;
+      continue;
+    }
+    if (inDouble) {
+      if (c == '"') inDouble = false;
+      else if (c == '\\') escaped = true;
+      else current.push_back(c);
+      hasToken = true;
+      continue;
+    }
+    if (c == '\\') {
+      escaped = true;
+      hasToken = true;
+    } else if (c == '\'') {
+      inSingle = true;
+      hasToken = true;
+    } else if (c == '"') {
+      inDouble = true;
+      hasToken = true;
+    } else if (std::isspace(static_cast<unsigned char>(c))) {
+      if (hasToken) {
+        words.push_back(current);
+        current.clear();
+        hasToken = false;
+      }
+    } else {
+      current.push_back(c);
+      hasToken = true;
+    }
+  }
+  if (escaped) current.push_back('\\');
+  if (hasToken) words.push_back(current);
+  return words;
+}
 
 // ---------------------------------------------------------------------------
 // /scoped-models selection model
@@ -726,6 +1302,23 @@ void ensurePendingVisible(PendingUi& pending) {
   if (pending.scrollOffset < 0) pending.scrollOffset = 0;
 }
 
+void rebuildPendingSelectOptions(PendingUi& pending) {
+  if (pending.allOptions.empty() && !pending.options.empty()) {
+    pending.allOptions = pending.options;
+  }
+  const std::vector<std::string> source = pending.allOptions;
+  const std::string query = lowerAscii(pending.search);
+  pending.options.clear();
+  for (const auto& option : source) {
+    if (query.empty() || lowerAscii(option).find(query) != std::string::npos) {
+      pending.options.push_back(option);
+    }
+  }
+  pending.selected = 0;
+  pending.scrollOffset = 0;
+  ensurePendingVisible(pending);
+}
+
 void ensureSelectorVisible(Selector& selector) {
   if (selector.selected < selector.scrollOffset) selector.scrollOffset = selector.selected;
   if (selector.selected >= selector.scrollOffset + kSelectorPageSize) {
@@ -744,12 +1337,21 @@ struct SlashEntry {
 
 struct TuiState {
   std::vector<TranscriptItem> items;
+  // Startup-only transcript items (What's New / Extension Updates). Kept
+  // separate because init_messages/sync_messages replaces `items`.
+  std::vector<TranscriptItem> startupItems;
+  bool collapseChangelog = false;
+  std::string lastChangelogVersion;
+  bool radiusIntroShown = false;
+  std::map<std::string, std::string> extensionChangelogVersions;
+  std::vector<PackageChangelogEntry> extensionChangelogs;
   std::string provider;
   std::string model;
   std::string thinking = "off";
   std::string sessionId;
   std::string sessionName;
   std::string sessionFile;
+  std::string sessionDir;
   bool streaming = false;
   bool compacting = false;
   bool childExited = false;
@@ -780,6 +1382,9 @@ struct TuiState {
   // selector-local filter (toggleable with app.tree.filter.* keys).
   std::string treeFilterModeSetting = "default";
   std::string treeFilterMode = "default";
+  std::string treeSearch;
+  bool treeSearchEditing = false;
+  std::set<std::string> treeFolded;
   // `warnings`: display switches synced from get_ui_settings.
   bool warningsTrust = true;
   bool warningsSettings = true;
@@ -843,6 +1448,8 @@ struct TuiState {
   std::vector<Json> trustOptions;
   Json settingsData;
   int settingsSelectedIndex = 0;
+  std::string settingsSearch;
+  bool settingsSearchEditing = false;
   int assistantItemIndex = -1;
   double cost = 0.0;
   bool costKnown = false;
@@ -1336,6 +1943,9 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     addEditable(std::string("Hide thinking block: ") +
                     (data.boolOr("hideThinkingBlock", false) ? "true" : "false"),
                 "edit:hideThinkingBlock", "Enter to toggle");
+    addEditable(std::string("Collapse changelog: ") +
+                    (data.boolOr("collapseChangelog", false) ? "true" : "false"),
+                "edit:collapseChangelog", "Enter to toggle");
     addEditable(std::string("Skill commands: ") +
                     (data.boolOr("enableSkillCommands", true) ? "true" : "false"),
                 "edit:enableSkillCommands", "Enter to toggle");
@@ -1470,6 +2080,18 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     addReadOnly("outputPad", data.find("outputPad"));
     addReadOnly("autocompleteMaxVisible", data.find("autocompleteMaxVisible"));
     addReadOnly("showHardwareCursor", data.find("showHardwareCursor"));
+    if (!state.settingsSearch.empty()) {
+      const std::string query = lowerAscii(state.settingsSearch);
+      std::vector<SelectorItem> filtered;
+      for (auto& item : selector.items) {
+        if (lowerAscii(item.label).find(query) != std::string::npos ||
+            lowerAscii(item.value).find(query) != std::string::npos) {
+          filtered.push_back(std::move(item));
+        }
+      }
+      selector.items = std::move(filtered);
+      selector.title = "Effective Settings /" + state.settingsSearch;
+    }
     if (!selector.items.empty()) {
       const int maxIndex = static_cast<int>(selector.items.size()) - 1;
       selector.selected = std::max(0, std::min(state.settingsSelectedIndex, maxIndex));
@@ -1487,6 +2109,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     else if (state.treeFilterMode == "user-only") title += " [user]";
     else if (state.treeFilterMode == "labeled-only") title += " [labeled]";
     else if (state.treeFilterMode == "all") title += " [all]";
+    if (!state.treeSearch.empty()) title += " /" + state.treeSearch;
     selector.title = title;
     const std::string leafId = state.treeLeafId;
     state.treeEntryKinds.clear();
@@ -1536,8 +2159,10 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       }
     };
     if (state.treeData.isArray()) collectMeta(state.treeData);
-    std::function<void(const Json&, int)> walk = [&](const Json& nodes, int depth) {
-      if (!nodes.isArray()) return;
+    const std::string searchQuery = lowerAscii(state.treeSearch);
+    std::function<bool(const Json&, int)> walk = [&](const Json& nodes, int depth) -> bool {
+      if (!nodes.isArray()) return false;
+      bool subtreeAny = false;
       for (const auto& node : nodes.asArray()) {
         if (!node.isObject()) continue;
         const Json* entry = node.find("entry");
@@ -1574,8 +2199,8 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
             passes = !isSettingsEntry || isLeaf;
           }
         }
+        std::string summary;
         if (passes) {
-          std::string summary;
           if (message && message->isObject()) {
             std::string textValue = trim(messageText(*message));
             for (char& c : textValue) {
@@ -1592,19 +2217,46 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           } else {
             summary = entryType.empty() ? entryId : entryType;
           }
+        }
+        const Json* childrenNode = node.find("children");
+        const bool hasChildren = childrenNode && childrenNode->isArray() &&
+                                 !childrenNode->asArray().empty();
+        const bool folded = hasChildren && searchQuery.empty() &&
+                            state.treeFolded.count(entryId) != 0;
+        const size_t insertIndex = selector.items.size();
+        bool childAny = false;
+        if (hasChildren && !folded) {
+          childAny = walk(*childrenNode, depth + 1);
+        }
+        if (childAny) subtreeAny = true;
+        bool matches = searchQuery.empty();
+        if (passes && !matches) {
+          std::string haystack = summary;
+          if (labeled) haystack += " " + node.find("label")->asString();
+          matches = lowerAscii(haystack).find(searchQuery) != std::string::npos;
+        }
+        if (passes && (matches || childAny)) {
           std::string indent(static_cast<size_t>(depth) * 2, ' ');
           SelectorItem item;
-          item.label = (isLeaf ? "* " : "  ") + indent + summary;
+          const std::string foldMarker = hasChildren ? (folded ? "▸ " : "▾ ") : "";
+          item.label = (isLeaf ? "* " : "  ") + indent + foldMarker + summary;
           item.value = entryId;
-          if (isLeaf) selector.selected = static_cast<int>(selector.items.size());
-          selector.items.push_back(std::move(item));
-        }
-        if (const Json* children = node.find("children"); children && children->isArray()) {
-          walk(*children, depth + 1);
+          selector.items.insert(selector.items.begin() + static_cast<std::ptrdiff_t>(insertIndex),
+                                std::move(item));
+          subtreeAny = true;
         }
       }
+      return subtreeAny;
     };
     if (state.treeData.isArray()) walk(state.treeData, 0);
+    if (!leafId.empty()) {
+      for (size_t i = 0; i < selector.items.size(); ++i) {
+        if (selector.items[i].value == leafId) {
+          selector.selected = static_cast<int>(i);
+          break;
+        }
+      }
+    }
     return selector;
   };
 
@@ -1678,12 +2330,43 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
   };
 
   auto applyUiSettingsLocked = [&](const Json& data) {
+    if (const Json* dir = data.find("sessionDir"); dir && dir->isString()) {
+      state.sessionDir = dir->asString();
+    }
     state.showImages = data.boolOr("showImages", state.showImages);
     state.imageWidthCells = data.intOr("imageWidthCells", state.imageWidthCells);
     if (state.imageWidthCells < 1) state.imageWidthCells = 1;
     state.hideThinkingBlock = data.boolOr("hideThinkingBlock", state.hideThinkingBlock);
     if (data.find("externalEditor") && data.find("externalEditor")->isString()) {
       state.externalEditor = data.find("externalEditor")->asString();
+    }
+    state.collapseChangelog = data.boolOr("collapseChangelog", state.collapseChangelog);
+    if (const Json* last = data.find("lastChangelogVersion"); last && last->isString()) {
+      state.lastChangelogVersion = last->asString();
+    }
+    state.radiusIntroShown = data.boolOr("radiusIntroShown", state.radiusIntroShown);
+    if (const Json* versions = data.find("extensionChangelogVersions");
+        versions && versions->isObject()) {
+      state.extensionChangelogVersions.clear();
+      for (const auto& kv : versions->asObject()) {
+        if (kv.second.isString()) {
+          state.extensionChangelogVersions[kv.first] = kv.second.asString();
+        }
+      }
+    }
+    if (const Json* changelogs = data.find("extensionChangelogs");
+        changelogs && changelogs->isArray()) {
+      state.extensionChangelogs.clear();
+      for (const auto& item : changelogs->asArray()) {
+        if (!item.isObject()) continue;
+        PackageChangelogEntry entry;
+        entry.key = item.stringOr("key");
+        entry.name = item.stringOr("name");
+        entry.version = item.stringOr("version");
+        entry.changelogPath = item.stringOr("changelogPath");
+        if (entry.key.empty()) entry.key = entry.name;
+        state.extensionChangelogs.push_back(std::move(entry));
+      }
     }
     if (const Json* doubleEscape = data.find("doubleEscapeAction");
         doubleEscape && doubleEscape->isString()) {
@@ -2236,7 +2919,11 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         } else {
           state.treeData = Json::array();
         }
-        if (!reopening) state.treeFilterMode = state.treeFilterModeSetting;
+        if (!reopening) {
+          state.treeFilterMode = state.treeFilterModeSetting;
+          state.treeSearch.clear();
+          state.treeSearchEditing = false;
+        }
         Selector selector = buildTreeSelectorLocked();
         if (selector.selected >= static_cast<int>(selector.items.size())) selector.selected = 0;
         if (!state.treeReturnSelection.empty()) {
@@ -2427,6 +3114,8 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
             state.settingsData = *data;
             applyUiSettingsLocked(*data);
             state.settingsSelectedIndex = 0;
+            state.settingsSearch.clear();
+            state.settingsSearchEditing = false;
             state.selector = buildSettingsSelector(*data);
             state.notice = "Enter edits; changes are saved to settings.json.";
             state.noticeError = false;
@@ -2700,6 +3389,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
             if (value.isString()) pending.options.push_back(value.asString());
           }
         }
+        pending.allOptions = pending.options;
         state.pendingUi = std::move(pending);
       } else if (method == "custom") {
         state.customActive = true;
@@ -2823,7 +3513,13 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     std::error_code ec;
     const fs::path cwdPath = fs::current_path(ec);
     const std::string cwd = ec ? std::string(".") : cwdPath.string();
-    const auto sessions = detail::listSessions(cwd, options.sessionDir, configDir.string());
+    std::string sessionDir;
+    {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      sessionDir = state.sessionDir;
+    }
+    if (sessionDir.empty()) sessionDir = options.sessionDir;
+    const auto sessions = detail::listSessions(cwd, sessionDir, configDir.string());
     if (sessions.empty()) {
       std::lock_guard<std::recursive_mutex> lock(stateMutex);
       addNoticeLocked("No sessions found for " + cwd, true);
@@ -3152,6 +3848,8 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           patch.set("terminal", std::move(section));
         } else if (item.value == "edit:hideThinkingBlock") {
           patch.set("hideThinkingBlock", !data.boolOr("hideThinkingBlock", false));
+        } else if (item.value == "edit:collapseChangelog") {
+          patch.set("collapseChangelog", !data.boolOr("collapseChangelog", false));
         } else if (item.value == "edit:enableSkillCommands") {
           patch.set("enableSkillCommands", !data.boolOr("enableSkillCommands", true));
         } else if (item.value == "cycle:doubleEscapeAction") {
@@ -3541,50 +4239,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       return;
     }
     if (text == "/changelog") {
-      std::vector<std::pair<std::string, std::string>> entries;
-      const fs::path candidates[] = {exe.parent_path() / "CHANGELOG.md",
-                                     fs::current_path() / "CHANGELOG.md"};
-      for (const auto& candidate : candidates) {
-        std::error_code ec;
-        if (!fs::is_regular_file(candidate, ec)) continue;
-        std::ifstream stream(candidate);
-        if (!stream) continue;
-        std::string line;
-        std::string version;
-        std::string content;
-        bool inEntry = false;
-        const std::regex versionRe("##\\s+\\[?(\\d+)\\.(\\d+)\\.(\\d+)\\]?");
-        auto flush = [&]() {
-          if (inEntry && !content.empty()) entries.emplace_back(version, content);
-          content.clear();
-        };
-        while (std::getline(stream, line)) {
-          if (line.rfind("## ", 0) == 0) {
-            flush();
-            std::smatch match;
-            if (std::regex_search(line, match, versionRe)) {
-              version = match[1].str() + "." + match[2].str() + "." + match[3].str();
-              inEntry = true;
-              content = line;
-            } else {
-              inEntry = false;
-            }
-          } else if (inEntry) {
-            content += line + "\n";
-          }
-        }
-        flush();
-        if (!entries.empty()) break;
-      }
-      std::string lines;
-      if (entries.empty()) {
-        lines = "No changelog entries found.";
-      } else {
-        lines = "What's New";
-        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-          lines += "\n\n" + it->second;
-        }
-      }
+      const std::string lines = renderAllChangelog(kEmbeddedChangelog);
       std::lock_guard<std::recursive_mutex> lock(stateMutex);
       addNoticeLocked(lines, false);
       return;
@@ -3737,22 +4392,20 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       return;
     }
     if (text == "/share" || text.rfind("/share ", 0) == 0) {
-      std::istringstream tokens(text);
-      std::string commandToken;
-      tokens >> commandToken;
+      const auto words = splitCommandWords(text);
       bool gist = false;
       std::string outputPath;
       bool badUsage = false;
-      std::string token;
-      while (tokens >> token) {
+      for (size_t i = 1; i < words.size(); ++i) {
+        const std::string& token = words[i];
         if (token == "--gist") {
           gist = true;
         } else if (token == "--output" || token == "-o") {
-          if (!(tokens >> token) || token.empty()) {
+          if (i + 1 >= words.size() || words[i + 1].empty()) {
             badUsage = true;
             break;
           }
-          outputPath = token;
+          outputPath = words[++i];
         } else if (!token.empty() && token[0] == '-') {
           badUsage = true;
         } else {
@@ -3777,23 +4430,21 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       return;
     }
     if (text == "/bug" || text.rfind("/bug ", 0) == 0) {
-      std::istringstream tokens(text);
-      std::string commandToken;
-      tokens >> commandToken;
+      const auto words = splitCommandWords(text);
       bool jsonOutput = false;
       std::string outputPath;
       std::string hint;
       bool badUsage = false;
-      std::string token;
-      while (tokens >> token) {
+      for (size_t i = 1; i < words.size(); ++i) {
+        const std::string& token = words[i];
         if (token == "--json") {
           jsonOutput = true;
         } else if (token == "--output" || token == "-o") {
-          if (!(tokens >> token) || token.empty()) {
+          if (i + 1 >= words.size() || words[i + 1].empty()) {
             badUsage = true;
             break;
           }
-          outputPath = token;
+          outputPath = words[++i];
         } else if (!token.empty() && token[0] == '-') {
           badUsage = true;
         } else {
@@ -4285,6 +4936,31 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         return true;
       }
       if (pendingCopy.method == "select") {
+        if (keyIdFromEvent(event) == "backspace") {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (state.pendingUi.active && !state.pendingUi.search.empty()) {
+            state.pendingUi.search.pop_back();
+            rebuildPendingSelectOptions(state.pendingUi);
+          }
+          return true;
+        }
+        const std::string typed = keyDataFromEvent(event);
+        if (typed.size() == 1 && typed[0] >= 32 && typed[0] < 127) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (state.pendingUi.active) {
+            state.pendingUi.search += typed;
+            rebuildPendingSelectOptions(state.pendingUi);
+          }
+          return true;
+        }
+        if (matchesKey(event, "tui.select.cancel") && !pendingCopy.search.empty()) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (state.pendingUi.active) {
+            state.pendingUi.search.clear();
+            rebuildPendingSelectOptions(state.pendingUi);
+          }
+          return true;
+        }
         if (matchesKey(event, "tui.select.up")) {
           std::lock_guard<std::recursive_mutex> lock(stateMutex);
           if (state.pendingUi.active && state.pendingUi.selected > 0) {
@@ -4401,8 +5077,45 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       if (matchesKey(event, "tui.select.cancel")) {
         bool reopenTree = false;
         bool saveScoped = false;
+        bool clearTreeSearch = false;
+        bool clearSettingsSearch = false;
         {
           std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (state.selector.kind == "settings" &&
+              (!state.settingsSearch.empty() || state.settingsSearchEditing)) {
+            state.settingsSearch.clear();
+            state.settingsSearchEditing = false;
+            state.settingsSelectedIndex = 0;
+            Selector rebuilt = buildSettingsSelector(state.settingsData);
+            if (!rebuilt.items.empty()) {
+              rebuilt.selected = 0;
+              ensureSelectorVisible(rebuilt);
+              state.selector = std::move(rebuilt);
+              state.notice.clear();
+            }
+            clearSettingsSearch = true;
+          }
+          if (clearSettingsSearch) {
+            // handled below without closing the selector
+          } else
+          if (state.selector.kind == "tree" &&
+              (!state.treeSearch.empty() || state.treeSearchEditing)) {
+            state.treeSearch.clear();
+            state.treeSearchEditing = false;
+            Selector rebuilt = buildTreeSelectorLocked();
+            if (!rebuilt.items.empty()) {
+              rebuilt.selected = 0;
+              ensureSelectorVisible(rebuilt);
+              state.selector = std::move(rebuilt);
+              state.notice.clear();
+            } else {
+              state.selector = Selector{};
+            }
+            clearTreeSearch = true;
+          }
+          if (clearTreeSearch || clearSettingsSearch) {
+            // handled below without closing the selector
+          } else {
           if (state.selector.kind == "branch_summary_choice") {
             reopenTree = true;
             state.treeReturnSelection = state.pendingTreeEntryId;
@@ -4411,6 +5124,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
             saveScoped = true;
           }
           state.selector = Selector{};
+          }
         }
         if (reopenTree) sendSimpleRequest("sel_tree", "get_tree");
         if (saveScoped) persistScopedModels("Scoped models updated.");
@@ -4459,6 +5173,41 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         }
         activateSelector(current);
         return true;
+      }
+      if (selectorCopy.kind == "settings") {
+        bool editing = false;
+        {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          editing = state.settingsSearchEditing;
+        }
+        if (!editing && event == Event::Character('/')) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          state.settingsSearchEditing = true;
+          return true;
+        }
+        if (editing) {
+          if (keyIdFromEvent(event) == "backspace") {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            if (!state.settingsSearch.empty()) {
+              state.settingsSearch.pop_back();
+              state.settingsSelectedIndex = 0;
+              state.selector = buildSettingsSelector(state.settingsData);
+              state.selector.selected = 0;
+              ensureSelectorVisible(state.selector);
+            }
+            return true;
+          }
+          const std::string typed = keyDataFromEvent(event);
+          if (typed.size() == 1 && typed[0] >= 32 && typed[0] < 127) {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            state.settingsSearch += typed;
+            state.settingsSelectedIndex = 0;
+            state.selector = buildSettingsSelector(state.settingsData);
+            state.selector.selected = 0;
+            ensureSelectorVisible(state.selector);
+            return true;
+          }
+        }
       }
       if (selectorCopy.kind == "scoped_models") {
         // Upstream `app.models.*` actions of the /scoped-models selector.
@@ -4524,6 +5273,78 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         }
       }
       if (selectorCopy.kind == "tree" && !selectorCopy.readOnly) {
+        // `/` begins a search over session tree entries; during search all
+        // printable keys (including `r`) filter instead of triggering label edit.
+        {
+          bool editing = false;
+          {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            editing = state.treeSearchEditing;
+          }
+          if (!editing && event == Event::Character('/')) {
+            std::lock_guard<std::recursive_mutex> lock(stateMutex);
+            state.treeSearchEditing = true;
+            return true;
+          }
+          if (editing) {
+            if (keyIdFromEvent(event) == "backspace") {
+              std::lock_guard<std::recursive_mutex> lock(stateMutex);
+              if (!state.treeSearch.empty()) {
+                state.treeSearch.pop_back();
+                Selector rebuilt = buildTreeSelectorLocked();
+                if (!rebuilt.items.empty()) {
+                  rebuilt.selected = 0;
+                  ensureSelectorVisible(rebuilt);
+                  state.selector = std::move(rebuilt);
+                  state.notice.clear();
+                } else {
+                  state.selector = Selector{};
+                }
+              }
+              return true;
+            }
+            const std::string typed = keyDataFromEvent(event);
+            if (typed.size() == 1 && typed[0] >= 32 && typed[0] < 127) {
+              std::lock_guard<std::recursive_mutex> lock(stateMutex);
+              state.treeSearch += typed;
+              Selector rebuilt = buildTreeSelectorLocked();
+              if (!rebuilt.items.empty()) {
+                rebuilt.selected = 0;
+                ensureSelectorVisible(rebuilt);
+                state.selector = std::move(rebuilt);
+                state.notice.clear();
+              } else {
+                state.selector = Selector{};
+              }
+              return true;
+            }
+          }
+        }
+        if (event == Event::ArrowLeft || event == Event::ArrowRight) {
+          std::lock_guard<std::recursive_mutex> lock(stateMutex);
+          if (!state.treeSearchEditing && state.selector.selected >= 0 &&
+              state.selector.selected < static_cast<int>(state.selector.items.size())) {
+            const std::string entryId =
+                state.selector.items[static_cast<size_t>(state.selector.selected)].value;
+            if (!entryId.empty()) {
+              if (event == Event::ArrowLeft) state.treeFolded.insert(entryId);
+              else state.treeFolded.erase(entryId);
+              Selector rebuilt = buildTreeSelectorLocked();
+              if (!rebuilt.items.empty()) {
+                for (size_t i = 0; i < rebuilt.items.size(); ++i) {
+                  if (rebuilt.items[i].value == entryId) {
+                    rebuilt.selected = static_cast<int>(i);
+                    break;
+                  }
+                }
+                ensureSelectorVisible(rebuilt);
+                state.selector = std::move(rebuilt);
+                state.notice.clear();
+              }
+            }
+          }
+          return true;
+        }
         std::string requestedMode;
         bool isFilterKey = false;
         {
@@ -5219,6 +6040,12 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       }
     };
     Elements transcriptElements;
+    for (const auto& item : state.startupItems) {
+      if (item.role != "notice") continue;
+      transcriptElements.push_back(vbox({paragraph(truncateText(item.text, 4000)) |
+                                         color(Color::Yellow)}));
+      transcriptElements.push_back(separatorEmpty());
+    }
     for (const auto& item : state.items) {
       if (item.role == "custom") {
         const std::string cacheKey = "msg|" + item.customType + "|" +
@@ -5332,7 +6159,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     // details, `"header"` keeps only the header; `--verbose` forces both.
     const bool showStartupHeader = options.verbose || state.quietStartup != "all";
     const bool showStartupDetails = options.verbose || state.quietStartup == "off";
-    if (state.items.empty()) {
+    if (state.items.empty() && state.startupItems.empty()) {
       transcript = vbox({showStartupHeader
                              ? text("Welcome to pi-cpp. Type a message or /help; /reload reloads resources.") |
                                    dim
@@ -5379,6 +6206,9 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         inputArea.push_back(text("Press y to confirm, n/Esc to cancel") | dim);
       } else if (pending.method == "select") {
         inputArea.push_back(text("Select: " + pending.title) | bold | color(Color::Yellow));
+        if (!pending.search.empty()) {
+          inputArea.push_back(text("Filter: " + pending.search) | dim);
+        }
         const int total = static_cast<int>(pending.options.size());
         const int start = std::max(0, std::min(pending.scrollOffset,
                                                std::max(0, total - kSelectPageSize)));
@@ -5395,7 +6225,10 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         if (end < total) {
           inputArea.push_back(text("   ↓ " + std::to_string(total - end) + " more") | dim);
         }
-        inputArea.push_back(text("Arrow keys to choose, Enter confirm, Esc cancel") | dim);
+        if (total == 0) {
+          inputArea.push_back(text("   No matching options") | dim);
+        }
+        inputArea.push_back(text("Arrow keys to choose, type to filter, Enter confirm, Esc cancel") | dim);
       } else if (pending.method == "input" || pending.method == "editor") {
         inputArea.push_back(text((pending.method == "editor" ? "Editor: " : "Input: ") +
                                  pending.title) | bold | color(Color::Yellow));
@@ -5725,6 +6558,140 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     if (data && data->isObject()) {
       std::lock_guard<std::recursive_mutex> lock(stateMutex);
       applyUiSettingsLocked(*data);
+    }
+  }
+  // Startup changelog and extension update notices. These only run for empty
+  // sessions and persist the seen versions through update_settings.
+  {
+    Json patch = Json::object();
+    Json stateResponse = requestSync("get_state", Json::object(), 500);
+    const Json* stateData =
+        stateResponse.isObject() ? stateResponse.find("data") : nullptr;
+    const int64_t messageCount =
+        stateData && stateData->isObject() ? stateData->intOr("messageCount", 0) : 0;
+    if (messageCount == 0) {
+      std::lock_guard<std::recursive_mutex> lock(stateMutex);
+      std::vector<TranscriptItem> notices;
+      bool updated = false;
+      const std::string currentVersion = kPiCppVersion;
+      const auto entries = parseChangelogEntries(kEmbeddedChangelog);
+      if (state.lastChangelogVersion.empty()) {
+        state.lastChangelogVersion = currentVersion;
+        patch.set("lastChangelogVersion", currentVersion);
+        updated = true;
+      } else if (!parseChangelogVersion(state.lastChangelogVersion)) {
+        state.lastChangelogVersion = currentVersion;
+        patch.set("lastChangelogVersion", currentVersion);
+        updated = true;
+      } else {
+        const auto newEntries =
+            newerChangelogEntries(entries, state.lastChangelogVersion);
+        if (!newEntries.empty()) {
+          std::string text;
+          if (state.collapseChangelog) {
+            std::string latest = newEntries.front().version;
+            for (const auto& entry : newEntries) {
+              if (isVersionNewer(entry.version, latest)) latest = entry.version;
+            }
+            text = "Updated to v" + latest +
+                   ". Use /changelog to view full changelog.";
+          } else {
+            text = "What's New\n\n" + renderChangelogMarkdown(newEntries, true);
+          }
+          TranscriptItem item;
+          item.role = "notice";
+          item.customType = "changelog";
+          item.text = std::move(text);
+          notices.push_back(std::move(item));
+          state.lastChangelogVersion = currentVersion;
+          patch.set("lastChangelogVersion", currentVersion);
+          updated = true;
+        }
+      }
+
+      std::vector<std::string> collapsedExtensionNotices;
+      std::string expandedExtensionNotices;
+      for (const auto& extension : state.extensionChangelogs) {
+        if (extension.key.empty() || extension.version.empty() ||
+            extension.changelogPath.empty()) {
+          continue;
+        }
+        const std::string displayName =
+            extension.name.empty() ? extension.key : extension.name;
+        const auto existing = state.extensionChangelogVersions.find(extension.key);
+        bool recordVersion = false;
+        std::vector<ChangelogEntry> extensionEntries;
+        if (existing == state.extensionChangelogVersions.end()) {
+          recordVersion = true;
+        } else if (!parseChangelogVersion(existing->second)) {
+          recordVersion = true;
+        } else {
+          std::ifstream stream(extension.changelogPath);
+          if (!stream) {
+            recordVersion = true;
+          } else {
+            std::stringstream buffer;
+            buffer << stream.rdbuf();
+            extensionEntries = parseChangelogEntries(buffer.str());
+            const auto newer =
+                newerChangelogEntries(extensionEntries, existing->second);
+            if (!newer.empty()) {
+              recordVersion = true;
+              if (state.collapseChangelog) {
+                collapsedExtensionNotices.push_back(
+                    "Updated " + displayName + " to v" + extension.version + ".");
+              } else {
+                for (const auto& entry : newer) {
+                  std::string markdown = entry.markdown;
+                  if (markdown.rfind("## ", 0) == 0) {
+                    markdown = "## " + displayName + " " + markdown.substr(3);
+                  }
+                  if (!expandedExtensionNotices.empty()) {
+                    expandedExtensionNotices += "\n\n";
+                  }
+                  expandedExtensionNotices += markdown;
+                }
+              }
+            }
+          }
+        }
+        if (recordVersion) {
+          state.extensionChangelogVersions[extension.key] = extension.version;
+          updated = true;
+        }
+      }
+      if (!collapsedExtensionNotices.empty() || !expandedExtensionNotices.empty()) {
+        TranscriptItem item;
+        item.role = "notice";
+        item.customType = "extension_changelog";
+        if (state.collapseChangelog) {
+          std::string text = "Extension Updates\n\n";
+          for (size_t i = 0; i < collapsedExtensionNotices.size(); ++i) {
+            if (i > 0) text += "\n\n";
+            text += collapsedExtensionNotices[i];
+          }
+          item.text = std::move(text);
+        } else {
+          item.text = "Extension Updates\n\n" + expandedExtensionNotices;
+        }
+        notices.push_back(std::move(item));
+      }
+      if (!notices.empty()) {
+        state.startupItems.insert(state.startupItems.end(), notices.begin(),
+                                  notices.end());
+      }
+      if (updated) {
+        Json versions = Json::object();
+        for (const auto& kv : state.extensionChangelogVersions) {
+          versions.set(kv.first, kv.second);
+        }
+        patch.set("extensionChangelogVersions", std::move(versions));
+      }
+    }
+    if (patch.isObject() && !patch.asObject().empty()) {
+      Json updateRequest = Json::object();
+      updateRequest.set("patch", std::move(patch));
+      requestSync("update_settings", updateRequest, 1000);
     }
   }
   if (options.resume) openResumeSelector();

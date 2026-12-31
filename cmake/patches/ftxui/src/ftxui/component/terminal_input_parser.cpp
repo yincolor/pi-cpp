@@ -452,13 +452,81 @@ TerminalInputParser::Output TerminalInputParser::ParseCSI() {
         case 'c':
           return ParseDeviceAttributes(altered_greater, altered_question,
                                        std::move(arguments));
-        case 'u':
-          // Kitty/CSI-u: CSI 13;2u is Shift+Enter; treat it as a newline.
-          if (arguments.size() >= 2 && arguments[0] == 13 &&
-              arguments[1] == 2) {
-            pending_ = "\n";
+        case 'u': {
+          // Kitty keyboard protocol CSI-u:
+          //   CSI codepoint[;modifier]u
+          // modifier is 1 + (shift=1, alt=2, ctrl=4, super=8, hyper=16, meta=32).
+          // Decode the common keys pi-cpp's TUI needs so enabling the protocol
+          // does not drop Ctrl+<letter> shortcuts, Shift+Enter, etc.
+          if (arguments.empty()) {
+            return SPECIAL;
           }
-          return SPECIAL;
+          int codepoint = arguments[0];
+          int modifier = arguments.size() >= 2 && arguments[1] > 0
+                             ? arguments[1]
+                             : 1;
+          const int bits = modifier - 1;
+          const bool shift = (bits & 1) != 0;
+          const bool alt = (bits & 2) != 0;
+          const bool ctrl = (bits & 4) != 0;
+
+          auto encodeUtf8 = [](int cp) -> std::string {
+            std::string out;
+            if (cp < 0) return out;
+            if (cp < 0x80) {
+              out.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800) {
+              out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else if (cp < 0x10000) {
+              out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+              out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else {
+              out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+              out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+              out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+            return out;
+          };
+
+          if (codepoint == 13) {
+            // Enter: Shift+Enter is newline; plain Enter is submit.
+            pending_ = (shift && !ctrl && !alt) ? "\n" : "\r";
+            return SPECIAL;
+          }
+          if (codepoint == 9) {
+            if (shift) {
+              pending_ = "\x1b[Z";  // TabReverse
+              return SPECIAL;
+            }
+            pending_ = "\t";
+            return SPECIAL;
+          }
+          if (codepoint == 27 && !ctrl && !alt && !shift) {
+            pending_ = "\x1b";
+            return SPECIAL;
+          }
+          if (codepoint == 127) {
+            pending_ = "\x7f";
+            return SPECIAL;
+          }
+          if (ctrl && codepoint >= 64 && codepoint <= 127) {
+            codepoint &= 0x1F;
+          } else if (shift && codepoint >= 'a' && codepoint <= 'z') {
+            codepoint -= 'a' - 'A';
+          }
+          if (ctrl || alt) {
+            std::string seq;
+            if (alt) seq.push_back('\x1b');
+            seq += encodeUtf8(codepoint);
+            pending_ = std::move(seq);
+            return SPECIAL;
+          }
+          pending_ = encodeUtf8(codepoint);
+          return CHARACTER;
+        }
         case '~':
           // pi-cpp patch: enter bracketed paste mode on CSI 200~. The
           // payload is accumulated by Add() until CSI 201~.

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "packages_manager.hpp"
 
 #if defined(_WIN32)
 #include <io.h>
@@ -242,6 +243,35 @@ std::vector<ConfigResource> listConfigResources(const std::string& scope, const 
       }
     }
   }
+  // Package resources (resolved from packages configured in this scope).
+  PackageManagerOptions packageOptions;
+  packageOptions.userDir = fs::path(agentDir);
+  packageOptions.cwd = fs::path(cwd);
+  packageOptions.projectTrusted = true;
+  packageOptions.offline = true;
+  packageOptions.autoInstall = false;
+  std::vector<PackageSourceConfig> packages;
+  if (readSettingsPackages(settingsPath, scope, &packages, nullptr)) {
+    for (const auto& cfg : packages) {
+      for (const auto& status : listPackageResources(cfg, packageOptions)) {
+        const std::string canonical = canonicalPath(fs::path(status.path));
+        const bool duplicate = std::any_of(resources.begin(), resources.end(),
+                                           [&](const ConfigResource& resource) {
+                                             return resource.type == status.type &&
+                                                    resource.path == canonical;
+                                           });
+        if (duplicate) continue;
+        ConfigResource resource;
+        resource.type = status.type;
+        resource.path = canonical;
+        resource.display = status.display;
+        resource.source = cfg.source;
+        resource.relativePath = status.relativePath;
+        resource.enabled = status.enabled;
+        resources.push_back(std::move(resource));
+      }
+    }
+  }
   return resources;
 }
 
@@ -326,6 +356,7 @@ int runConfigCli(int argc, char** argv) {
       item.set("type", resource.type);
       item.set("path", resource.path);
       item.set("name", resource.display);
+      if (!resource.source.empty()) item.set("source", resource.source);
       item.set("enabled", resource.enabled);
       list.push(std::move(item));
     }
@@ -349,7 +380,9 @@ int runConfigCli(int argc, char** argv) {
       // Nothing to act on: print the resource list so scripts can inspect it.
       for (const auto& resource : resources) {
         std::cout << "[" << (resource.enabled ? "x" : " ") << "] " << resource.type << "  "
-                  << resource.display << "  (" << resource.path << ")\n";
+                  << resource.display
+                  << (resource.source.empty() ? "" : "  [package: " + resource.source + "]")
+                  << "  (" << resource.path << ")\n";
       }
       return 0;
     }
@@ -361,7 +394,9 @@ int runConfigCli(int argc, char** argv) {
     for (size_t i = 0; i < resources.size(); ++i) {
       const ConfigResource& resource = resources[i];
       std::cout << "  " << (i + 1) << ") [" << (resource.enabled ? "x" : " ") << "] "
-                << resource.type << "  " << resource.display << "  (" << resource.path << ")\n";
+                << resource.type << "  " << resource.display
+                << (resource.source.empty() ? "" : "  [package: " + resource.source + "]")
+                << "  (" << resource.path << ")\n";
     }
     std::cout << "q) quit\n> " << std::flush;
     std::string line;
@@ -386,29 +421,33 @@ int runConfigCli(int argc, char** argv) {
     resource.enabled = !resource.enabled;
     dirty = true;
     // Persist the new state for the resource type.
-    std::vector<std::string> entries = readResourceEntries(settingsPath.string(), resource.type);
-    const std::string pattern = resource.path;
-    std::vector<std::string> updated;
-    bool found = false;
-    for (const auto& entry : entries) {
-      std::string stripped = entry;
-      if (!stripped.empty() && (stripped[0] == '+' || stripped[0] == '-' || stripped[0] == '!')) {
-        stripped = stripped.substr(1);
+    if (!resource.source.empty()) {
+      if (!setPackageResourceEnabled(settingsPath, resource.source, resource.type,
+                                     resource.relativePath, resource.enabled, &error)) {
+        std::cout << "pi-cpp: " << error << "\n";
+        return 1;
       }
-      if (stripped == pattern) {
-        found = true;
-        continue;
-      }
-      updated.push_back(entry);
-    }
-    if (resource.enabled) {
-      updated.push_back("+" + pattern);
     } else {
-      updated.push_back("-" + pattern);
-    }
-    if (!writeResourceEntries(settingsPath.string(), resource.type, updated, &error)) {
-      std::cout << "pi-cpp: " << error << "\n";
-      return 1;
+      std::vector<std::string> entries = readResourceEntries(settingsPath.string(), resource.type);
+      const std::string pattern = resource.path;
+      std::vector<std::string> updated;
+      for (const auto& entry : entries) {
+        std::string stripped = entry;
+        if (!stripped.empty() && (stripped[0] == '+' || stripped[0] == '-' || stripped[0] == '!')) {
+          stripped = stripped.substr(1);
+        }
+        if (stripped == pattern) continue;
+        updated.push_back(entry);
+      }
+      if (resource.enabled) {
+        updated.push_back("+" + pattern);
+      } else {
+        updated.push_back("-" + pattern);
+      }
+      if (!writeResourceEntries(settingsPath.string(), resource.type, updated, &error)) {
+        std::cout << "pi-cpp: " << error << "\n";
+        return 1;
+      }
     }
   }
   if (dirty) {

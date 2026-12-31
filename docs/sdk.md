@@ -244,8 +244,9 @@ class Tool {
 
 截断常量与 `TruncationResult`（对齐 pi 的 `truncate.ts` 默认值）：
 `kDefaultMaxLines = 2000`、`kDefaultMaxBytes = 50 KiB`、`kGrepMaxLineLength = 500`。
-原生搜索后端（mtgrep / fnd）**仅 Linux**；其他平台走内置实现，语义与 ripgrep/fd 有差异
-（见 `docs/search-backends.md`）。
+`grep` / `find` 与上游一致，直接调用 `ripgrep`（`rg`）和 `fd`（兼容 `fdfind`），
+跨平台不再区分 Linux 原生后端与内置 C++ 回退；优先使用随 pi-cpp 分发的内置可执行文件
+（`libexec/pi-cpp/bin/`），查找顺序与参数语义见 `docs/search-backends.md`。
 
 ---
 

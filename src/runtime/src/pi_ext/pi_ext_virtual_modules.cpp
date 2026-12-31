@@ -7053,9 +7053,6 @@ export function formatReadLineRange(offset, limit) {
   if (offset !== undefined) return `:${offset}`;
   return `:1-${limit}`;
 }
-function unsupportedTool(name) {
-  return { name, label: name, description: name + " (built-in tool definitions are not available in extensions yet)", parameters: { type: "object", properties: {} }, async execute() { throw new Error("pi-cpp extension built-in tool " + name + " is not implemented"); } };
-}
 function hostToolList() {
   try { return piHost.call("ext.sync", "tools.listAll", {}) || []; } catch (_) { return []; }
 }
@@ -10336,7 +10333,7 @@ export class ExtensionRunner {
           const result = await handler({ type: "resources_discover", cwd, reason }, ctx);
           if (result && Array.isArray(result.skillPaths)) skillPaths.push(...result.skillPaths.map((p) => ({ path: p, extensionPath: ext.path })));
           if (result && Array.isArray(result.promptPaths)) promptPaths.push(...result.promptPaths.map((p) => ({ path: p, extensionPath: ext.path })));
-          if (result && Array.isArray(result.themePaths) && result.themePaths.length > 0) throw new Error("Theme runtime is not supported in pi-cpp");
+          if (result && Array.isArray(result.themePaths)) themePaths.push(...result.themePaths.map((p) => ({ path: p, extensionPath: ext.path })));
         } catch (error) { this.emitError({ extensionPath: ext.path, event: "resources_discover", error: error && error.message ? error.message : String(error), stack: error && error.stack }); }
       }
     }
@@ -17735,10 +17732,31 @@ export function spawn(command, args, options) {
   }
   return child;
 }
-export function fork() {
-  const err = new Error("child_process.fork is not supported in pi-cpp extensions");
-  err.code = "ERR_PI_UNSUPPORTED";
-  throw err;
+export function fork(modulePath, args, options) {
+  if (args && !Array.isArray(args)) { options = args; args = []; }
+  const opts = options && typeof options === "object" ? Object.assign({}, options) : {};
+  const argv = [];
+  if (Array.isArray(opts.execArgv)) argv.push(...opts.execArgv.map(String));
+  argv.push(String(modulePath));
+  argv.push(...(Array.isArray(args) ? args.map(String) : []));
+  const env = globalThis.process && globalThis.process.env ? globalThis.process.env : {};
+  const nodeExecutable = env.PI_NODE_EXECUTABLE || "node";
+  const child = spawn(nodeExecutable, argv, opts);
+  child.spawnfile = String(modulePath);
+  child.spawnargs = argv;
+  child.connected = false;
+  child.channel = undefined;
+  child.send = function send(_message, sendHandle, sendOptions, callback) {
+    let cb = callback;
+    if (typeof sendHandle === "function") cb = sendHandle;
+    else if (typeof sendOptions === "function") cb = sendOptions;
+    const error = new Error("IPC is not supported for child_process.fork in pi-cpp QuickJS extensions");
+    error.code = "ERR_PI_UNSUPPORTED";
+    if (typeof cb === "function") queueMicrotask(() => cb(error));
+    return false;
+  };
+  child.disconnect = function disconnect() { child.connected = false; child.channel = undefined; };
+  return child;
 }
 export default { execSync, spawnSync, execFileSync, execFile, exec, spawn, fork, ChildProcess };
 )PIJS";
@@ -17747,6 +17765,12 @@ const char* kNodeCrypto = R"PIJS(import { Buffer } from "node:buffer";
 function toBuffer(data, encoding) {
   if (Buffer.isBuffer(data)) return data;
   if (data instanceof Uint8Array) return Buffer.from(data);
+  if (data && typeof data === "object" && data._data !== undefined) {
+    const inner = data._data;
+    if (Buffer.isBuffer(inner)) return inner;
+    if (inner instanceof Uint8Array) return Buffer.from(inner);
+    return Buffer.from(String(inner), encoding);
+  }
   return Buffer.from(String(data === undefined ? "" : data), encoding);
 }
 export function randomBytes(size, callback) {
@@ -18009,19 +18033,113 @@ function webCryptoError(name, message) {
   err.name = name;
   return err;
 }
-function webAlgName(alg) { return String(typeof alg === "string" ? alg : (alg && alg.name) || "").toUpperCase(); }
+function webAlgName(alg) {
+  const name = String(typeof alg === "string" ? alg : (alg && alg.name) || "").toUpperCase();
+  return name === "RSASSA-PKCS1-V1_5" ? "RSASSA-PKCS1-v1_5" : name;
+}
 function webHashName(hash) { return digestKeyName(typeof hash === "string" ? hash : (hash && hash.name) || "SHA-256"); }
 function webHashDisplay(hash) { return "SHA-" + webHashName(hash).replace(/^sha/, "").toUpperCase(); }
 class CryptoKey {
-  constructor(type, algorithm, extractable, usages, keyData) {
+  constructor(type, algorithm, extractable, usages, keyData, keyFormat) {
     this.type = type;
     this.algorithm = algorithm;
     this.extractable = !!extractable;
     this.usages = Array.from(usages || []);
     this._key = Buffer.from(keyData);
+    this._format = keyFormat || "raw";
   }
 }
 function webKeyBytes(key) { if (!(key instanceof CryptoKey) || !key._key) throw new TypeError("Expected a CryptoKey"); return Buffer.from(key._key); }
+function webCurveInfo(namedCurve) {
+  const curve = String(namedCurve || "P-256");
+  const map = {
+    "P-256": { openssl: "prime256v1", bytes: 32 },
+    "P-384": { openssl: "secp384r1", bytes: 48 },
+    "P-521": { openssl: "secp521r1", bytes: 66 },
+  };
+  if (!map[curve]) throw webCryptoError("NotSupportedError", "Unsupported named curve: " + curve);
+  return Object.assign({ name: curve }, map[curve]);
+}
+function webAlgObject(name, alg) {
+  if (name === "ECDSA" || name === "ECDH") {
+    return { name, namedCurve: String((alg && alg.namedCurve) || "P-256") };
+  }
+  if (name === "RSASSA-PKCS1-v1_5" || name === "RSA-PSS" || name === "RSA-OAEP") {
+    const out = { name };
+    if (alg && alg.modulusLength !== undefined) out.modulusLength = Number(alg.modulusLength);
+    if (alg && alg.publicExponent !== undefined) out.publicExponent = webPublicExponent(alg.publicExponent);
+    out.hash = { name: webHashDisplay(alg && alg.hash || "SHA-256") };
+    return out;
+  }
+  if (name === "HMAC") return { name: "HMAC", hash: { name: webHashDisplay((alg && alg.hash) || "SHA-256") } };
+  if (name.startsWith("AES-")) return { name, length: alg && alg.length ? Number(alg.length) : undefined };
+  return { name };
+}
+function readDerLength(buf, offset) {
+  if (offset >= buf.length) throw webCryptoError("DataError", "Invalid DER");
+  let len = buf[offset++];
+  if (len < 0x80) return { len, offset };
+  const count = len & 0x7f;
+  if (count === 0 || count > 4 || offset + count > buf.length) throw webCryptoError("DataError", "Invalid DER length");
+  len = 0;
+  for (let i = 0; i < count; i++) len = (len << 8) | buf[offset++];
+  return { len, offset };
+}
+function encodeDerLength(len) {
+  if (len < 0x80) return Buffer.from([len]);
+  const parts = [];
+  while (len > 0) { parts.unshift(len & 0xff); len >>= 8; }
+  return Buffer.from([0x80 | parts.length].concat(parts));
+}
+function derToRawEcdsa(der, size) {
+  const buf = Buffer.from(der);
+  if (buf.length < 2 || buf[0] !== 0x30) throw webCryptoError("OperationError", "Invalid ECDSA signature");
+  let pos = 1;
+  const seq = readDerLength(buf, pos); pos = seq.offset;
+  if (pos + seq.len > buf.length || buf[pos] !== 0x02) throw webCryptoError("OperationError", "Invalid ECDSA signature");
+  pos++;
+  const rLen = readDerLength(buf, pos); pos = rLen.offset;
+  if (pos + rLen.len > buf.length) throw webCryptoError("OperationError", "Invalid ECDSA signature");
+  let r = buf.subarray(pos, pos + rLen.len); pos += rLen.len;
+  if (pos >= buf.length || buf[pos] !== 0x02) throw webCryptoError("OperationError", "Invalid ECDSA signature");
+  pos++;
+  const sLen = readDerLength(buf, pos); pos = sLen.offset;
+  if (pos + sLen.len > buf.length) throw webCryptoError("OperationError", "Invalid ECDSA signature");
+  let ss = buf.subarray(pos, pos + sLen.len);
+  while (r.length > 1 && r[0] === 0) r = r.subarray(1);
+  while (ss.length > 1 && ss[0] === 0) ss = ss.subarray(1);
+  if (r.length > size || ss.length > size) throw webCryptoError("OperationError", "Invalid ECDSA signature");
+  const out = Buffer.alloc(size * 2);
+  r.copy(out, size - r.length);
+  ss.copy(out, size * 2 - ss.length);
+  return out;
+}
+function rawToDerEcdsa(raw, size) {
+  const buf = Buffer.from(raw);
+  if (buf.length !== size * 2) throw webCryptoError("OperationError", "Invalid ECDSA signature length");
+  const encInt = (part) => {
+    let i = 0;
+    while (i < part.length - 1 && part[i] === 0) i++;
+    let body = part.subarray(i);
+    if (body[0] & 0x80) body = Buffer.concat([Buffer.from([0]), body]);
+    return Buffer.concat([Buffer.from([0x02]), encodeDerLength(body.length), body]);
+  };
+  const r = encInt(buf.subarray(0, size));
+  const s = encInt(buf.subarray(size));
+  const seq = Buffer.concat([r, s]);
+  return Buffer.concat([Buffer.from([0x30]), encodeDerLength(seq.length), seq]);
+}
+function webHash(algorithm, key) {
+  return webHashName((algorithm && algorithm.hash) || (key && key.algorithm && key.algorithm.hash) || "SHA-256");
+}
+function webPublicExponent(value) {
+  if (value instanceof Uint8Array || Array.isArray(value)) {
+    let n = 0;
+    for (const b of value) n = n * 256 + Number(b);
+    return n || 65537;
+  }
+  return Number(value || 65537);
+}
 const subtle = {
   async digest(algorithm, data) {
     const hash = webHashName(algorithm);
@@ -18034,52 +18152,142 @@ const subtle = {
   async importKey(format, keyData, algorithm, extractable, usages) {
     const alg = typeof algorithm === "string" ? { name: algorithm } : (algorithm || {});
     const name = webAlgName(alg);
-    let raw;
-    if (format === "raw") raw = Buffer.from(toBytes(keyData));
-    else if (format === "jwk" && keyData && keyData.kty === "oct") raw = Buffer.from(String(keyData.k || ""), "base64url");
-    else throw webCryptoError("NotSupportedError", "Unsupported key format: " + format);
-    if (name === "HMAC") return new CryptoKey("secret", { name: "HMAC", hash: { name: webHashDisplay(alg.hash || "SHA-256") } }, extractable, usages, raw);
-    if (name.startsWith("AES-")) return new CryptoKey("secret", { name, length: raw.length * 8 }, extractable, usages, raw);
-    if (name === "PBKDF2" || name === "HKDF") return new CryptoKey("secret", { name }, extractable, usages, raw);
-    throw webCryptoError("NotSupportedError", "Unsupported importKey algorithm: " + name);
+    const fmt = String(format || "").toLowerCase();
+    if (fmt === "raw" || (fmt === "jwk" && keyData && keyData.kty === "oct")) {
+      let raw;
+      if (fmt === "raw") raw = Buffer.from(toBytes(keyData));
+      else raw = Buffer.from(String(keyData.k || ""), "base64url");
+      if (name === "HMAC") return new CryptoKey("secret", webAlgObject(name, alg), extractable, usages, raw, "raw");
+      if (name.startsWith("AES-")) return new CryptoKey("secret", webAlgObject(name, alg), extractable, usages, raw, "raw");
+      if (name === "PBKDF2" || name === "HKDF") return new CryptoKey("secret", { name }, extractable, usages, raw, "raw");
+      throw webCryptoError("NotSupportedError", "Unsupported importKey algorithm: " + name);
+    }
+    if ((fmt === "spki" || fmt === "pkcs8") &&
+        (name === "ECDSA" || name === "ECDH" || name === "RSASSA-PKCS1-v1_5" ||
+         name === "RSA-PSS" || name === "RSA-OAEP")) {
+      const bytes = typeof keyData === "string" ? Buffer.from(keyData, "utf8") : Buffer.from(toBytes(keyData));
+      const type = fmt === "spki" ? "public" : "private";
+      return new CryptoKey(type, webAlgObject(name, alg), extractable, usages, bytes, fmt);
+    }
+    throw webCryptoError("NotSupportedError", "Unsupported key format: " + format);
   },
   async exportKey(format, key) {
+    const fmt = String(format || "").toLowerCase();
     const raw = webKeyBytes(key);
-    if (format === "raw") return toArrayBuffer(raw);
-    if (format === "jwk" && key.type === "secret") return { kty: "oct", k: raw.toString("base64url"), alg: key.algorithm && key.algorithm.name, ext: !!key.extractable, key_ops: Array.from(key.usages || []) };
+    if (fmt === "raw" && key.type === "secret") return toArrayBuffer(raw);
+    if (fmt === "jwk" && key.type === "secret") return { kty: "oct", k: raw.toString("base64url"), alg: key.algorithm && key.algorithm.name, ext: !!key.extractable, key_ops: Array.from(key.usages || []) };
+    if (fmt === "spki" && key.type === "public") return toArrayBuffer(raw);
+    if (fmt === "pkcs8" && key.type === "private") return toArrayBuffer(raw);
     throw webCryptoError("NotSupportedError", "Unsupported exportKey format: " + format);
   },
   async generateKey(algorithm, extractable, usages) {
     const alg = typeof algorithm === "string" ? { name: algorithm } : (algorithm || {});
     const name = webAlgName(alg);
     if (name === "HMAC") {
-      const hash = webHashName(alg.hash || "SHA-256");
+      const hash = webHash(alg);
       const bytes = alg.length ? Math.ceil(Number(alg.length) / 8) : (hash === "sha512" || hash === "sha384" ? 128 : 64);
-      return new CryptoKey("secret", { name: "HMAC", hash: { name: webHashDisplay(alg.hash || "SHA-256") } }, extractable, usages, randomBytes(bytes));
+      return new CryptoKey("secret", webAlgObject(name, alg), extractable, usages, randomBytes(bytes), "raw");
     }
     if (name === "AES-GCM" || name === "AES-CBC") {
       const bits = Number(alg.length || 256);
       if (![128, 192, 256].includes(bits)) throw webCryptoError("DataError", "Invalid AES key length");
-      return new CryptoKey("secret", { name, length: bits }, extractable, usages, randomBytes(bits / 8));
+      return new CryptoKey("secret", webAlgObject(name, alg), extractable, usages, randomBytes(bits / 8), "raw");
+    }
+    if (name === "ECDSA" || name === "ECDH" ||
+        name === "RSASSA-PKCS1-v1_5" || name === "RSA-PSS" || name === "RSA-OAEP") {
+      const isEc = name === "ECDSA" || name === "ECDH";
+      const params = {
+        type: isEc ? "ec" : "rsa",
+        namedCurve: isEc ? webCurveInfo(alg.namedCurve).openssl : undefined,
+        modulusLength: isEc ? undefined : Number(alg.modulusLength || 2048),
+        publicExponent: isEc ? undefined : webPublicExponent(alg.publicExponent),
+        publicKeyType: "spki", publicKeyFormat: "der",
+        privateKeyType: "pkcs8", privateKeyFormat: "der",
+      };
+      const result = piHost.call("ext.sync", "node.crypto.generateKeyPair", params) || {};
+      const algObj = webAlgObject(name, alg);
+      const pub = new CryptoKey("public", algObj, extractable,
+        (usages || []).filter((u) => u === "verify" || u === "encrypt"),
+        Buffer.from(result.publicKeyBase64 || "", "base64"), "spki");
+      const priv = new CryptoKey("private", algObj, extractable,
+        (usages || []).filter((u) => u === "sign" || u === "decrypt" || u === "deriveBits" || u === "deriveKey"),
+        Buffer.from(result.privateKeyBase64 || "", "base64"), "pkcs8");
+      return { publicKey: pub, privateKey: priv };
     }
     throw webCryptoError("NotSupportedError", "Unsupported generateKey algorithm: " + name);
   },
   async sign(algorithm, key, data) {
     const alg = typeof algorithm === "string" ? { name: algorithm } : (algorithm || {});
-    if (webAlgName(alg) !== "HMAC") throw webCryptoError("NotSupportedError", "Only HMAC sign is supported");
-    const hash = webHashName((key && key.algorithm && key.algorithm.hash) || alg.hash || "SHA-256");
-    const h = createHmac(hash, webKeyBytes(key));
-    h.update(Buffer.from(toBytes(data)));
-    return toArrayBuffer(h.digest());
+    const name = webAlgName(alg);
+    const payload = Buffer.from(toBytes(data));
+    if (name === "HMAC") {
+      const hash = webHash(alg, key);
+      const h = createHmac(hash, webKeyBytes(key));
+      h.update(payload);
+      return toArrayBuffer(h.digest());
+    }
+    if (name === "ECDSA") {
+      const hash = webHash(alg, key);
+      const result = piHost.call("ext.sync", "node.crypto.sign", {
+        algorithm: hash,
+        keyBase64: webKeyBytes(key).toString("base64"),
+        dataBase64: payload.toString("base64"),
+      }) || {};
+      const der = Buffer.from(result.dataBase64 || "", "base64");
+      const size = webCurveInfo(key.algorithm && key.algorithm.namedCurve).bytes;
+      return toArrayBuffer(derToRawEcdsa(der, size));
+    }
+    if (name === "RSASSA-PKCS1-v1_5" || name === "RSA-PSS") {
+      const hash = webHash(alg, key);
+      const result = piHost.call("ext.sync", "node.crypto.sign", {
+        algorithm: hash,
+        keyBase64: webKeyBytes(key).toString("base64"),
+        dataBase64: payload.toString("base64"),
+        padding: name === "RSA-PSS" ? "pss" : "",
+      }) || {};
+      return toArrayBuffer(Buffer.from(result.dataBase64 || "", "base64"));
+    }
+    throw webCryptoError("NotSupportedError", "Unsupported sign algorithm: " + name);
   },
   async verify(algorithm, key, signature, data) {
-    const expected = await subtle.sign(algorithm, key, data);
-    const a = new Uint8Array(expected);
-    const b = toBytes(signature);
-    if (a.length !== b.length) return false;
-    let diff = 0;
-    for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-    return diff === 0;
+    const alg = typeof algorithm === "string" ? { name: algorithm } : (algorithm || {});
+    const name = webAlgName(alg);
+    const payload = Buffer.from(toBytes(data));
+    if (name === "HMAC") {
+      const hash = webHash(alg, key);
+      const h = createHmac(hash, webKeyBytes(key));
+      h.update(payload);
+      const expected = h.digest();
+      const actual = Buffer.from(toBytes(signature));
+      if (expected.length !== actual.length) return false;
+      let diff = 0;
+      for (let i = 0; i < expected.length; i++) diff |= expected[i] ^ actual[i];
+      return diff === 0;
+    }
+    if (name === "ECDSA") {
+      const hash = webHash(alg, key);
+      const size = webCurveInfo(key.algorithm && key.algorithm.namedCurve).bytes;
+      let der;
+      try { der = rawToDerEcdsa(toBytes(signature), size); }
+      catch (_) { return false; }
+      return piHost.call("ext.sync", "node.crypto.verify", {
+        algorithm: hash,
+        keyBase64: webKeyBytes(key).toString("base64"),
+        dataBase64: payload.toString("base64"),
+        signatureBase64: der.toString("base64"),
+      }) === true;
+    }
+    if (name === "RSASSA-PKCS1-v1_5" || name === "RSA-PSS") {
+      const hash = webHash(alg, key);
+      return piHost.call("ext.sync", "node.crypto.verify", {
+        algorithm: hash,
+        keyBase64: webKeyBytes(key).toString("base64"),
+        dataBase64: payload.toString("base64"),
+        signatureBase64: Buffer.from(toBytes(signature)).toString("base64"),
+        padding: name === "RSA-PSS" ? "pss" : "",
+      }) === true;
+    }
+    throw webCryptoError("NotSupportedError", "Unsupported verify algorithm: " + name);
   },
   async encrypt(algorithm, key, data) {
     const alg = typeof algorithm === "string" ? { name: algorithm } : (algorithm || {});
@@ -18124,14 +18332,29 @@ const subtle = {
   async deriveBits(algorithm, baseKey, length) {
     const alg = typeof algorithm === "string" ? { name: algorithm } : (algorithm || {});
     const name = webAlgName(alg);
-    const bytes = Math.ceil(Number(length) / 8);
     if (name === "PBKDF2") {
-      const out = pbkdf2Sync(webKeyBytes(baseKey), Buffer.from(toBytes(alg.salt)), Number(alg.iterations), bytes, webHashName(alg.hash || "SHA-256"));
+      const bytes = Math.ceil(Number(length) / 8);
+      const out = pbkdf2Sync(webKeyBytes(baseKey), Buffer.from(toBytes(alg.salt)), Number(alg.iterations), bytes, webHash(alg));
       return toArrayBuffer(out);
     }
     if (name === "HKDF") {
-      const out = hkdfSync(webHashName(alg.hash || "SHA-256"), webKeyBytes(baseKey), alg.salt ? Buffer.from(toBytes(alg.salt)) : Buffer.alloc(0), alg.info ? Buffer.from(toBytes(alg.info)) : Buffer.alloc(0), bytes);
+      const bytes = Math.ceil(Number(length) / 8);
+      const out = hkdfSync(webHash(alg), webKeyBytes(baseKey), alg.salt ? Buffer.from(toBytes(alg.salt)) : Buffer.alloc(0), alg.info ? Buffer.from(toBytes(alg.info)) : Buffer.alloc(0), bytes);
       return out;
+    }
+    if (name === "ECDH") {
+      if (!alg.public) throw webCryptoError("InvalidAccessError", "ECDH requires public key");
+      const result = piHost.call("ext.sync", "node.crypto.diffieHellman", {
+        privateKeyBase64: webKeyBytes(baseKey).toString("base64"),
+        publicKeyBase64: webKeyBytes(alg.public).toString("base64"),
+      }) || {};
+      const secret = Buffer.from(result.dataBase64 || "", "base64");
+      if (length === null || length === undefined) return toArrayBuffer(secret);
+      const bits = Number(length);
+      if (!Number.isInteger(bits) || bits <= 0 || bits % 8 !== 0 || bits / 8 > secret.length) {
+        throw webCryptoError("OperationError", "Invalid ECDH deriveBits length");
+      }
+      return toArrayBuffer(secret.subarray(0, bits / 8));
     }
     throw webCryptoError("NotSupportedError", "Unsupported deriveBits algorithm: " + name);
   },
@@ -18177,49 +18400,367 @@ export function randomFill(buf, offset, size, callback) {
     throw error;
   }
 }
-export class KeyObject { constructor(type, data) { this.type = type || "secret"; this._data = data; } export() { return this._data; } }
+function pemToDer(pem) {
+  const text = String(pem || "");
+  const match = text.match(/-----BEGIN [^-]+-----([\s\S]*?)-----END [^-]+-----/);
+  if (!match) return Buffer.from(text, "utf8");
+  return Buffer.from(match[1].replace(/\s+/g, ""), "base64");
+}
+function derToPem(der, label) {
+  const b64 = Buffer.from(der).toString("base64");
+  const lines = b64.match(/.{1,64}/g) || [];
+  return "-----BEGIN " + label + "-----\n" + lines.join("\n") + "\n-----END " + label + "-----\n";
+}
+export class KeyObject {
+  constructor(type, data, asymmetricKeyType, format) {
+    this.type = type || "secret";
+    this._data = data;
+    this._format = format || "pem";
+    this.asymmetricKeyType = asymmetricKeyType || "rsa";
+    this.symmetricKeySize = undefined;
+  }
+  export(options) {
+    if (!options) return this._data;
+    const format = String(options.format || this._format || "pem").toLowerCase();
+    if (this.type === "secret") return this._data;
+    const requestedType = options.type || (this.type === "public" ? "spki" : "pkcs8");
+    const data = this._data;
+    if (format === "der") {
+      if (Buffer.isBuffer(data)) return data;
+      return pemToDer(data);
+    }
+    if (format === "pem") {
+      if (typeof data === "string") return data;
+      const label = requestedType === "spki" ? "PUBLIC KEY" : (requestedType === "pkcs1" ? "RSA PRIVATE KEY" : "PRIVATE KEY");
+      return derToPem(data, label);
+    }
+    throw new Error("Unsupported KeyObject export format: " + format);
+  }
+  toJSON() { return { type: this.type, asymmetricKeyType: this.asymmetricKeyType }; }
+}
+export class PublicKeyObject extends KeyObject { constructor(data, keyType, format) { super("public", data, keyType, format); } }
+export class PrivateKeyObject extends KeyObject { constructor(data, keyType, format) { super("private", data, keyType, format); } }
 export class X509Certificate {
   constructor(pem) {
-    this.raw = toBuffer(pem);
-    this.subject = "";
-    this.issuer = "";
-    this.subjectAltName = "";
-    this.serialNumber = "";
-    this.fingerprint = "";
-    this.fingerprint256 = "";
-    this.keyUsage = [];
-    this.validFrom = "";
-    this.validTo = "";
-    this.ca = false;
+    const input = toBuffer(pem);
+    const text = input.toString("utf8");
+    const raw = text.includes("-----BEGIN") ? pemToDer(text) : Buffer.from(input);
+    this.raw = Buffer.from(raw);
+    const info = piHost.call("ext.sync", "node.crypto.x509", {
+      action: "info",
+      certBase64: this.raw.toString("base64"),
+    }) || {};
+    this.subject = String(info.subject || "");
+    this.issuer = String(info.issuer || "");
+    this.subjectAltName = String(info.subjectAltName || "");
+    this.serialNumber = String(info.serialNumber || "");
+    this.fingerprint = String(info.fingerprint || "");
+    this.fingerprint256 = String(info.fingerprint256 || "");
+    this.keyUsage = Array.isArray(info.keyUsage) ? info.keyUsage.map(String) : [];
+    this.validFrom = String(info.validFrom || "");
+    this.validTo = String(info.validTo || "");
+    this.ca = info.ca === true;
   }
-  checkHost() { return undefined; }
-  checkEmail() { return undefined; }
-  checkIP() { return undefined; }
-  checkIssued() { return false; }
-  checkPrivateKey() { return false; }
-  verify() { return false; }
+  _call(action, extra) {
+    return piHost.call("ext.sync", "node.crypto.x509",
+      Object.assign({ action, certBase64: this.raw.toString("base64") }, extra || {}));
+  }
+  checkHost(name) { return this._call("checkHost", { value: String(name) }) === true; }
+  checkEmail(email) { return this._call("checkEmail", { value: String(email) }) === true; }
+  checkIP(ip) { return this._call("checkIP", { value: String(ip) }) === true; }
+  checkIssued(otherCert) {
+    if (!otherCert) return false;
+    const raw = otherCert.raw ? toBuffer(otherCert.raw) : toBuffer(otherCert);
+    return this._call("checkIssued", { issuerBase64: raw.toString("base64") }) === true;
+  }
+  _keyBytes(key) {
+    if (key && typeof key.export === "function") {
+      const exported = key.export({ type: key.type === "public" ? "spki" : "pkcs8", format: "pem" });
+      return Buffer.from(exported);
+    }
+    return toBuffer(key);
+  }
+  checkPrivateKey(privateKey) {
+    return this._call("checkPrivateKey", { keyBase64: this._keyBytes(privateKey).toString("base64") }) === true;
+  }
+  verify(publicKey) {
+    return this._call("verify", { keyBase64: this._keyBytes(publicKey).toString("base64") }) === true;
+  }
   toLegacyObject() { return this; }
-  toString() { return String(this.raw); }
+  toString() { return derToPem(this.raw, "CERTIFICATE"); }
 }
-export function generateKeyPairSync() {
-  throw new Error("crypto.generateKeyPairSync is not supported in pi-cpp QuickJS extensions");
+function normalizeKeyPairOptions(options = {}) {
+  const publicEnc = options.publicKeyEncoding;
+  const privateEnc = options.privateKeyEncoding;
+  return {
+    type: options.type,
+    modulusLength: options.modulusLength === undefined ? undefined : Number(options.modulusLength),
+    publicExponent: options.publicExponent === undefined ? undefined : Number(options.publicExponent),
+    namedCurve: options.namedCurve,
+    publicKeyType: publicEnc ? publicEnc.type : "spki",
+    publicKeyFormat: publicEnc ? publicEnc.format : "pem",
+    privateKeyType: privateEnc ? privateEnc.type : "pkcs8",
+    privateKeyFormat: privateEnc ? privateEnc.format : "pem",
+    publicEncoded: !!publicEnc,
+    privateEncoded: !!privateEnc,
+  };
+}
+function materializeGeneratedKey(base64, format, keyType, kind) {
+  const bytes = Buffer.from(base64 || "", "base64");
+  if (format === "der") return bytes;
+  const pem = bytes.toString("utf8");
+  if (kind === "public") return new PublicKeyObject(pem, keyType, "pem");
+  return new PrivateKeyObject(pem, keyType, "pem");
+}
+export function generateKeyPairSync(type, options = {}) {
+  const opts = normalizeKeyPairOptions(Object.assign({}, options, { type }));
+  const result = piHost.call("ext.sync", "node.crypto.generateKeyPair", {
+    type: String(type).toLowerCase(),
+    modulusLength: opts.modulusLength,
+    publicExponent: opts.publicExponent,
+    namedCurve: opts.namedCurve,
+    publicKeyType: opts.publicKeyType,
+    publicKeyFormat: opts.publicKeyFormat,
+    privateKeyType: opts.privateKeyType,
+    privateKeyFormat: opts.privateKeyFormat,
+  }) || {};
+  const pubFormat = String(opts.publicKeyFormat || "pem").toLowerCase();
+  const privFormat = String(opts.privateKeyFormat || "pem").toLowerCase();
+  let publicKey = materializeGeneratedKey(result.publicKeyBase64, pubFormat, String(type).toLowerCase(), "public");
+  let privateKey = materializeGeneratedKey(result.privateKeyBase64, privFormat, String(type).toLowerCase(), "private");
+  if (opts.publicEncoded) {
+    publicKey = pubFormat === "pem" ? Buffer.from(result.publicKeyBase64 || "", "base64").toString("utf8") : Buffer.from(result.publicKeyBase64 || "", "base64");
+  }
+  if (opts.privateEncoded) {
+    privateKey = privFormat === "pem" ? Buffer.from(result.privateKeyBase64 || "", "base64").toString("utf8") : Buffer.from(result.privateKeyBase64 || "", "base64");
+  }
+  return { publicKey, privateKey };
 }
 export function generateKeyPair(type, options, callback) {
-  const fn = typeof options === "function" ? options : callback;
-  const err = new Error("crypto.generateKeyPair is not supported in pi-cpp QuickJS extensions");
-  if (typeof fn === "function") queueMicrotask(() => fn(err));
-  else throw err;
+  let opts = options;
+  let cb = callback;
+  if (typeof opts === "function") { cb = opts; opts = {}; }
+  opts = opts || {};
+  try {
+    const result = generateKeyPairSync(type, opts);
+    if (typeof cb === "function") { queueMicrotask(() => cb(null, result.publicKey, result.privateKey)); return; }
+    return result;
+  } catch (error) {
+    if (typeof cb === "function") { queueMicrotask(() => cb(error)); return; }
+    throw error;
+  }
 }
-export function createECDH() { throw new Error("crypto.createECDH is not supported in pi-cpp QuickJS extensions"); }
-export function createDiffieHellman() { throw new Error("crypto.createDiffieHellman is not supported in pi-cpp QuickJS extensions"); }
-export function diffieHellman() { throw new Error("crypto.diffieHellman is not supported in pi-cpp QuickJS extensions"); }
-
-export function scryptSync() { throw new Error("crypto.scryptSync is not supported in pi-cpp QuickJS extensions"); }
+class ECDH {
+  constructor(curve = "prime256v1") {
+    this.curve = String(curve);
+    this._privateKeyHex = "";
+    this._publicKeyHex = "";
+  }
+  generateKeys(encoding, format) {
+    const result = piHost.call("ext.sync", "node.crypto.ecdhGenerate", { curve: this.curve }) || {};
+    this._privateKeyHex = String(result.privateKeyHex || "");
+    this._publicKeyHex = String(result.publicKeyHex || "");
+    return this.getPublicKey(encoding, format);
+  }
+  _ensureKeys() { if (!this._privateKeyHex || !this._publicKeyHex) this.generateKeys(); }
+  getPublicKey(encoding, format) {
+    this._ensureKeys();
+    let bytes = Buffer.from(this._publicKeyHex, "hex");
+    if (String(format || "").toLowerCase() === "compressed" && bytes.length >= 3 && bytes[0] === 4) {
+      const half = (bytes.length - 1) / 2;
+      const compressed = Buffer.alloc(1 + half);
+      compressed[0] = (bytes[bytes.length - 1] & 1) ? 3 : 2;
+      bytes.copy(compressed, 1, 1, 1 + half);
+      bytes = compressed;
+    }
+    return typeof encoding === "string" ? bytes.toString(encoding) : bytes;
+  }
+  getPrivateKey(encoding) {
+    this._ensureKeys();
+    const bytes = Buffer.from(this._privateKeyHex, "hex");
+    return typeof encoding === "string" ? bytes.toString(encoding) : bytes;
+  }
+  setPrivateKey(key) {
+    const bytes = toBuffer(key);
+    this._privateKeyHex = bytes.toString("hex");
+    const result = piHost.call("ext.sync", "node.crypto.ecdhPublic", { curve: this.curve, privateKeyHex: this._privateKeyHex }) || {};
+    this._publicKeyHex = String(result.publicKeyHex || "");
+  }
+  setPublicKey(key) { this._publicKeyHex = toBuffer(key).toString("hex"); }
+  computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
+    this._ensureKeys();
+    const other = toBuffer(otherPublicKey, inputEncoding);
+    const result = piHost.call("ext.sync", "node.crypto.ecdhCompute", {
+      curve: this.curve,
+      privateKeyHex: this._privateKeyHex,
+      publicKeyHex: other.toString("hex"),
+    }) || {};
+    const secret = Buffer.from(result.dataBase64 || "", "base64");
+    return typeof outputEncoding === "string" ? secret.toString(outputEncoding) : secret;
+  }
+}
+export function createECDH(curve) { return new ECDH(curve || "prime256v1"); }
+function bytesToBigInt(bytes) {
+  const hex = Buffer.from(bytes).toString("hex") || "0";
+  return BigInt("0x" + hex);
+}
+function bigIntToBuffer(value, length) {
+  let hex = value.toString(16);
+  if (hex.length % 2) hex = "0" + hex;
+  let bytes = Buffer.from(hex, "hex");
+  if (length !== undefined && bytes.length < length) {
+    const padded = Buffer.alloc(length);
+    bytes.copy(padded, length - bytes.length);
+    bytes = padded;
+  }
+  return bytes;
+}
+function modPow(base, exp, mod) {
+  let result = 1n;
+  let b = base % mod;
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % mod;
+    b = (b * b) % mod;
+    e >>= 1n;
+  }
+  return result;
+}
+function isProbablePrime(n) {
+  if (n < 2n) return false;
+  for (const p of [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n]) {
+    if (n === p) return true;
+    if (n % p === 0n) return false;
+  }
+  let d = n - 1n, s = 0;
+  while ((d & 1n) === 0n) { d >>= 1n; s++; }
+  for (const a of [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n]) {
+    if (a >= n) continue;
+    let x = modPow(a, d, n);
+    if (x === 1n || x === n - 1n) continue;
+    let composite = true;
+    for (let r = 1; r < s; r++) {
+      x = (x * x) % n;
+      if (x === n - 1n) { composite = false; break; }
+    }
+    if (composite) return false;
+  }
+  return true;
+}
+function randomBigInt(bits) {
+  const bytes = randomBytes(Math.ceil(bits / 8));
+  let value = bytesToBigInt(bytes);
+  value |= (1n << BigInt(bits - 1)) | 1n;
+  return value & ((1n << BigInt(bits)) - 1n);
+}
+function parseDiffieInput(value, encoding) {
+  if (typeof value === "number") {
+    let candidate = randomBigInt(value);
+    while (!isProbablePrime(candidate)) candidate += 2n;
+    return candidate;
+  }
+  const buf = toBuffer(value, encoding);
+  return bytesToBigInt(buf);
+}
+class DiffieHellman {
+  constructor(prime, generator) {
+    this._prime = prime;
+    this._generator = generator;
+    this._privateKey = null;
+    this._publicKey = null;
+  }
+  getPrime(encoding) { const b = bigIntToBuffer(this._prime); return encoding ? b.toString(encoding) : b; }
+  getGenerator(encoding) { const b = bigIntToBuffer(this._generator); return encoding ? b.toString(encoding) : b; }
+  generateKeys(encoding) {
+    const bits = this._prime.toString(2).length;
+    this._privateKey = randomBigInt(Math.max(2, bits - 1));
+    this._publicKey = modPow(this._generator, this._privateKey, this._prime);
+    return this.getPublicKey(encoding);
+  }
+  _ensureKeys() { if (this._privateKey === null) this.generateKeys(); }
+  getPublicKey(encoding) {
+    this._ensureKeys();
+    const b = bigIntToBuffer(this._publicKey);
+    return encoding ? b.toString(encoding) : b;
+  }
+  getPrivateKey(encoding) {
+    this._ensureKeys();
+    const b = bigIntToBuffer(this._privateKey);
+    return encoding ? b.toString(encoding) : b;
+  }
+  setPrivateKey(key, encoding) {
+    this._privateKey = parseDiffieInput(key, encoding);
+    this._publicKey = modPow(this._generator, this._privateKey, this._prime);
+  }
+  setPublicKey(key, encoding) { this._publicKey = parseDiffieInput(key, encoding); }
+  computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
+    this._ensureKeys();
+    const other = parseDiffieInput(otherPublicKey, inputEncoding);
+    const secret = modPow(other, this._privateKey, this._prime);
+    const bytes = bigIntToBuffer(secret, Math.ceil(this._prime.toString(2).length / 8));
+    return outputEncoding ? bytes.toString(outputEncoding) : bytes;
+  }
+}
+export function createDiffieHellman(prime, primeEncoding, generator, generatorEncoding) {
+  let p;
+  let g = 2n;
+  if (typeof prime === "number") {
+    p = parseDiffieInput(prime);
+  } else {
+    p = parseDiffieInput(prime, typeof primeEncoding === "string" ? primeEncoding : undefined);
+  }
+  if (generator !== undefined) {
+    if (typeof generator === "number") g = BigInt(generator);
+    else g = parseDiffieInput(generator, typeof generatorEncoding === "string" ? generatorEncoding : undefined);
+  } else if (typeof primeEncoding !== "string" && primeEncoding !== undefined) {
+    g = typeof primeEncoding === "number" ? BigInt(primeEncoding) : parseDiffieInput(primeEncoding);
+  }
+  return new DiffieHellman(p, g);
+}
+export function diffieHellman(options) {
+  options = options || {};
+  function keyMaterial(key, isPrivate) {
+    let value = key;
+    if (value && typeof value === "object" && typeof value.export === "function") {
+      value = value.export({ format: "pem", type: isPrivate ? "pkcs8" : "spki" });
+    }
+    if (typeof value === "string") return Buffer.from(value, "utf8").toString("base64");
+    if (Buffer.isBuffer(value) || value instanceof Uint8Array) return Buffer.from(value).toString("base64");
+    throw new TypeError((isPrivate ? "privateKey" : "publicKey") + " must be a KeyObject, string, or Buffer");
+  }
+  if (options.privateKey === undefined || options.privateKey === null) throw new TypeError("privateKey is required");
+  if (options.publicKey === undefined || options.publicKey === null) throw new TypeError("publicKey is required");
+  const res = piHost.call("ext.sync", "node.crypto.diffieHellman", {
+    privateKeyBase64: keyMaterial(options.privateKey, true),
+    publicKeyBase64: keyMaterial(options.publicKey, false),
+  }) || {};
+  return Buffer.from(res.dataBase64 || "", "base64");
+}
+export function scryptSync(password, salt, keylen, options = {}) {
+  const opts = options || {};
+  const result = piHost.call("ext.sync", "node.crypto.scrypt", {
+    passwordBase64: toBuffer(password).toString("base64"),
+    saltBase64: toBuffer(salt).toString("base64"),
+    keylen: Number(keylen) || 32,
+    N: Number(opts.N !== undefined ? opts.N : (opts.cost !== undefined ? opts.cost : 16384)),
+    r: Number(opts.r !== undefined ? opts.r : (opts.blockSize !== undefined ? opts.blockSize : 8)),
+    p: Number(opts.p !== undefined ? opts.p : (opts.parallelization !== undefined ? opts.parallelization : 1)),
+    maxmem: Number(opts.maxmem !== undefined ? opts.maxmem : 32 * 1024 * 1024),
+  }) || {};
+  return Buffer.from(result.dataBase64 || "", "base64");
+}
 export function scrypt(password, salt, keylen, options, callback) {
-  const fn = typeof options === "function" ? options : callback;
-  const err = new Error("crypto.scrypt is not supported in pi-cpp QuickJS extensions");
-  if (typeof fn === "function") queueMicrotask(() => fn(err));
-  else throw err;
+  let opts = options;
+  let cb = callback;
+  if (typeof opts === "function") { cb = opts; opts = {}; }
+  try {
+    const out = scryptSync(password, salt, keylen, opts || {});
+    if (typeof cb === "function") { queueMicrotask(() => cb(null, out)); return; }
+    return out;
+  } catch (error) {
+    if (typeof cb === "function") { queueMicrotask(() => cb(error)); return; }
+    throw error;
+  }
 }
 export function getCurves() { return ["prime256v1", "secp384r1", "secp521r1"]; }
 export function getFips() { return 0; }
@@ -18230,7 +18771,8 @@ export { CryptoKey };
 export default { randomBytes, randomFillSync, randomFill, randomUUID, randomInt, createHash, createHmac, pbkdf2Sync, pbkdf2,
   hkdfSync, hkdf, timingSafeEqual, webcrypto, CryptoKey, Sign, Verify, createSign, createVerify, sign, verify,
   createDecipheriv, createCipheriv, createPrivateKey, createPublicKey, createSecretKey,
-  KeyObject, X509Certificate, generateKeyPairSync, generateKeyPair,
+  KeyObject, PublicKeyObject, PrivateKeyObject, X509Certificate, generateKeyPairSync, generateKeyPair,
+  createECDH, createDiffieHellman, diffieHellman, scryptSync, scrypt,
   getHashes, getCiphers, getCurves, getFips, setEngine, constants };
 )PIJS";
 
@@ -19822,8 +20364,51 @@ const char* kNodeTls = R"PIJS(import { EventEmitter } from "node:events";
 import * as net from "node:net";
 export const DEFAULT_MIN_VERSION = "TLSv1.2";
 export const DEFAULT_MAX_VERSION = "TLSv1.3";
+function normalizeAlpn(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.map((item) => String(item));
+  if (ArrayBuffer.isView(value)) return Array.from(value);
+  return undefined;
+}
 export class TLSSocket extends net.Socket {
-  constructor(options) { super(options || {}); this.encrypted = true; }
+  constructor(options) {
+    const opts = Object.assign({}, options || {});
+    opts._tls = true;
+    super(opts);
+    this.encrypted = true;
+    this.authorized = false;
+    this.authorizationError = null;
+    this.servername = opts.servername || opts.host || null;
+    this.alpnProtocol = false;
+    this._tlsHandshakeDone = !!opts._id;
+  }
+  connect(options, callback) {
+    options = options || {};
+    const host = options.host || options.servername || "127.0.0.1";
+    const port = Number(options.port) || 0;
+    const tls = {
+      rejectUnauthorized: options.rejectUnauthorized !== false,
+      servername: options.servername || host,
+      ca: options.ca === undefined || options.ca === null ? "" : String(options.ca),
+      cert: options.cert === undefined || options.cert === null ? "" : String(options.cert),
+      key: options.key === undefined || options.key === null ? "" : String(options.key),
+    };
+    const alpn = normalizeAlpn(options.alpnProtocols !== undefined ? options.alpnProtocols : options.ALPNProtocols);
+    if (alpn) tls.alpnProtocols = alpn;
+    const res = piHost.call("ext.sync", "node.net.connect", { host, port, timeoutMs: Number(options.timeout) || 5000, tls }) || {};
+    if (res.error) {
+      queueMicrotask(() => this.emit("error", new Error(String(res.error))));
+      return this;
+    }
+    this._id = res.id;
+    this.connecting = true;
+    this._tlsHandshakeDone = false;
+    if (typeof callback === "function") this.once("secureConnect", callback);
+    this._start();
+    queueMicrotask(() => { this.connecting = false; this.emit("connect"); });
+    return this;
+  }
 }
 export class Server extends EventEmitter {
   constructor(options, listener) {
@@ -19831,10 +20416,20 @@ export class Server extends EventEmitter {
     if (typeof options === "function") { listener = options; options = {}; }
     this._options = options || {};
     if (typeof listener === "function") this.on("secureConnection", listener);
-    const tls = this._options.key && this._options.cert ? { key: String(this._options.key), cert: String(this._options.cert) } : null;
+    let tls = this._options.key && this._options.cert ? { key: String(this._options.key), cert: String(this._options.cert) } : null;
+    const alpn = normalizeAlpn(this._options.alpnProtocols !== undefined ? this._options.alpnProtocols : this._options.ALPNProtocols);
+    if (tls && alpn) tls.alpnProtocols = alpn;
     this._net = net.createServer({ __tls: tls }, (socket) => {
-      const tlsSocket = new TLSSocket({ _id: socket._id, remoteAddress: socket.remoteAddress, remotePort: socket.remotePort });
-      this.emit("secureConnection", tlsSocket);
+      const tlsSocket = socket;
+      Object.setPrototypeOf(tlsSocket, TLSSocket.prototype);
+      tlsSocket.encrypted = true;
+      tlsSocket.authorized = false;
+      tlsSocket.authorizationError = null;
+      tlsSocket.servername = null;
+      tlsSocket.once("secureConnect", () => {
+        tlsSocket.authorized = true;
+        this.emit("secureConnection", tlsSocket);
+      });
     });
     this._net.on("error", (error) => this.emit("error", error));
     this._net.on("listening", () => this.emit("listening"));
@@ -19846,10 +20441,17 @@ export class Server extends EventEmitter {
   unref() { this._net.unref(); return this; }
 }
 export function createServer(options, listener) { return new Server(options, listener); }
-export function connect() {
-  const err = new Error("tls.connect is not supported in pi-cpp QuickJS extensions; use fetch/https.request");
-  err.code = "ERR_PI_UNSUPPORTED";
-  throw err;
+export function connect(options, callback) {
+  if (typeof options === "number" || typeof options === "string") {
+    const args = Array.prototype.slice.call(arguments);
+    let opts = {};
+    if (typeof args[0] === "number") { opts.port = args[0]; opts.host = typeof args[1] === "string" ? args[1] : undefined; if (typeof args[1] === "function") { callback = args[1]; opts.host = undefined; } }
+    else if (typeof args[0] === "string") { opts.path = args[0]; if (typeof args[1] === "function") callback = args[1]; }
+    options = opts;
+  }
+  const socket = new TLSSocket(options || {});
+  if (typeof callback === "function") socket.once("secureConnect", callback);
+  return socket.connect(options || {});
 }
 export function createSecureContext(options) { return Object.assign({}, options || {}); }
 export default { TLSSocket, Server, createServer, connect, createSecureContext, DEFAULT_MIN_VERSION, DEFAULT_MAX_VERSION };
@@ -19976,40 +20578,125 @@ import { fileURLToPath } from "node:url";
 const ctx = globalThis.__pi_worker_context || null;
 export const isMainThread = !ctx || ctx.isMainThread !== false;
 export const threadId = ctx ? (Number(ctx.threadId) || 0) : 0;
-export const workerData = ctx ? ctx.workerData : null;
+export let workerData = null;
 function host(op, params) { return piHost.call("ext.sync", op, params || {}) || {}; }
+function encodeValue(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof MessagePort) return { __piPortId: value._portId };
+  if (Array.isArray(value)) return value.map(encodeValue);
+  if (ArrayBuffer.isView(value)) return value;
+  const out = {};
+  for (const key of Object.keys(value)) out[key] = encodeValue(value[key]);
+  return out;
+}
+function decodeValue(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (typeof value.__piPortId === "number") return new MessagePort(value.__piPortId);
+  if (Array.isArray(value)) return value.map(decodeValue);
+  if (ArrayBuffer.isView(value)) return value;
+  const out = {};
+  for (const key of Object.keys(value)) out[key] = decodeValue(value[key]);
+  return out;
+}
+function detachTransferred(transferList) {
+  if (!Array.isArray(transferList)) return;
+  for (const item of transferList) {
+    if (item instanceof MessagePort) item._detach();
+  }
+}
 export class MessagePort extends EventEmitter {
-  constructor() {
+  constructor(portId) {
     super();
     this._other = null;
+    this._portId = Number(portId) || 0;
     this._queue = [];
     this._started = false;
     this._closed = false;
+    this._timer = null;
+    if (this._portId) this._startTimer();
   }
   _connect(other) { this._other = other; }
-  postMessage(value) {
-    if (this._closed || !this._other || this._other._closed) return;
+  _startTimer() {
+    if (!this._portId || this._timer) return;
+    this._timer = setInterval(() => this._poll(), 5);
+  }
+  _stopTimer() { if (this._timer) { clearInterval(this._timer); this._timer = null; } }
+  _poll() {
+    if (!this._portId || this._closed) return;
+    const res = host("node.worker.port.poll", { id: this._portId });
+    if (res.missing) {
+      this._closed = true;
+      this._stopTimer();
+      if (this.listenerCount("close") > 0) this.emit("close");
+      return;
+    }
+    for (const msg of res.messages || []) this._deliver(decodeValue(msg));
+    if (res.closed) {
+      this._closed = true;
+      this._stopTimer();
+      if (this.listenerCount("close") > 0) this.emit("close");
+    }
+  }
+  _deliver(value) {
+    if (this._started || this.listenerCount("message") > 0) this.emit("message", value);
+    else this._queue.push(value);
+  }
+  _detach() {
+    this._closed = true;
+    this._stopTimer();
+    this._portId = 0;
+    this._other = null;
+  }
+  postMessage(value, transferList) {
+    if (this._closed) return;
+    const encoded = encodeValue(value);
+    const portId = this._portId;
+    if (portId) {
+      const res = host("node.worker.port.post", { id: portId, value: encoded });
+      detachTransferred(transferList);
+      if (res.error) throw new Error(String(res.error));
+      return;
+    }
+    if (!this._other || this._other._closed) { detachTransferred(transferList); return; }
     const target = this._other;
-    queueMicrotask(() => {
-      if (target._started || target.listenerCount("message") > 0) target.emit("message", value);
-      else target._queue.push(value);
-    });
+    detachTransferred(transferList);
+    queueMicrotask(() => target._deliver(decodeValue(encoded)));
   }
   start() { this._started = true; while (this._queue.length) { const v = this._queue.shift(); this.emit("message", v); } return this; }
-  close() { this._closed = true; this.emit("close"); return this; }
+  close() {
+    if (this._closed) return this;
+    this._closed = true;
+    this._stopTimer();
+    if (this._portId) host("node.worker.port.close", { id: this._portId });
+    this._portId = 0;
+    this.emit("close");
+    return this;
+  }
   ref() { return this; }
   unref() { return this; }
 }
+if (ctx) workerData = decodeValue(ctx.workerData);
 export class MessageChannel {
   constructor() {
-    this.port1 = new MessagePort();
-    this.port2 = new MessagePort();
-    this.port1._connect(this.port2);
-    this.port2._connect(this.port1);
+    const res = host("node.worker.port.createPair", {});
+    if (res.a && res.b) {
+      this.port1 = new MessagePort(res.a);
+      this.port2 = new MessagePort(res.b);
+    } else {
+      this.port1 = new MessagePort();
+      this.port2 = new MessagePort();
+      this.port1._connect(this.port2);
+      this.port2._connect(this.port1);
+    }
   }
 }
 export function receiveMessageOnPort(port) {
   if (port && port._queue && port._queue.length) return { message: port._queue.shift() };
+  if (port && port._portId) {
+    const res = host("node.worker.port.poll", { id: port._portId });
+    for (const msg of res.messages || []) port._deliver(decodeValue(msg));
+    if (port._queue && port._queue.length) return { message: port._queue.shift() };
+  }
   return undefined;
 }
 function resolveWorkerFilename(filename) {
@@ -20027,14 +20714,16 @@ export class Worker extends EventEmitter {
     this._exited = false;
     this._exitCode = 0;
     this.threadId = 0;
+    const encodedWorkerData = encodeValue(options.workerData === undefined ? null : options.workerData);
     const res = host("node.worker.create", {
       filename: resolveWorkerFilename(filename),
-      workerData: options.workerData === undefined ? null : options.workerData,
+      workerData: encodedWorkerData,
     });
     if (res.error || !res.id) {
       queueMicrotask(() => this.emit("error", new Error(res.error || "worker create failed")));
       return;
     }
+    detachTransferred(options.transferList);
     this._id = res.id;
     this.threadId = res.threadId;
     this._timer = setInterval(() => this._poll(), 5);
@@ -20044,7 +20733,7 @@ export class Worker extends EventEmitter {
     if (!this._id) return;
     const res = host("node.worker.poll", { id: this._id });
     if (res.missing) { this._finish(0); return; }
-    for (const msg of res.messages || []) this.emit("message", msg);
+    for (const msg of res.messages || []) this.emit("message", decodeValue(msg));
     if (res.error) this.emit("error", new Error(String(res.error)));
     if (res.exited && !this._exited) this._finish(Number(res.exitCode) || 0);
   }
@@ -20056,9 +20745,11 @@ export class Worker extends EventEmitter {
     this._id = 0;
     queueMicrotask(() => this.emit("exit", code));
   }
-  postMessage(value) {
+  postMessage(value, transferList) {
     if (!this._id) return;
-    host("node.worker.postToWorker", { id: this._id, value: value === undefined ? null : value });
+    const encoded = encodeValue(value === undefined ? null : value);
+    host("node.worker.postToWorker", { id: this._id, value: encoded });
+    detachTransferred(transferList);
   }
   terminate() {
     if (!this._id) return Promise.resolve(0);
@@ -20077,20 +20768,24 @@ export class Worker extends EventEmitter {
 let parentTimer = null;
 export const parentPort = isMainThread ? null : (() => {
   const port = new MessagePort();
-  port.postMessage = (value) => { host("node.worker.postToParent", { value: value === undefined ? null : value }); };
+  port.postMessage = (value, transferList) => {
+    const encoded = encodeValue(value === undefined ? null : value);
+    host("node.worker.postToParent", { value: encoded });
+    detachTransferred(transferList);
+  };
   port.start();
   parentTimer = setInterval(() => {
     const res = host("node.worker.pollParent", {});
     if (res.missing) return;
-    if (res.has) port.emit("message", res.value);
+    if (res.has) port.emit("message", decodeValue(res.value));
   }, 5);
   return port;
 })();
 export function getEnvironmentData() { return undefined; }
 export function setEnvironmentData() {}
 export function markAsUntransferable() {}
-export function moveMessagePortToContext() { throw new Error("moveMessagePortToContext is not supported"); }
-export default { isMainThread, threadId, workerData, parentPort, Worker, MessageChannel, MessagePort, receiveMessageOnPort, getEnvironmentData, setEnvironmentData, markAsUntransferable };
+export function moveMessagePortToContext(port, _contextifiedSandbox) { return port; }
+export default { isMainThread, threadId, workerData, parentPort, Worker, MessageChannel, MessagePort, receiveMessageOnPort, moveMessagePortToContext, getEnvironmentData, setEnvironmentData, markAsUntransferable };
 )PIJS";
 
 const char* kNodeNet = R"PIJS(import { EventEmitter } from "node:events";
@@ -20126,6 +20821,9 @@ export class Socket extends EventEmitter {
     this.bytesRead = 0;
     this.bytesWritten = 0;
     this.connecting = false;
+    this.alpnProtocol = false;
+    this._tls = !!options._tls;
+    this._tlsHandshakeDone = options._tlsHandshakeDone === undefined ? !this._tls : !!options._tlsHandshakeDone;
     if (this._id) this._start();
   }
   _start() {
@@ -20135,6 +20833,12 @@ export class Socket extends EventEmitter {
   _poll() {
     if (this._destroyed || !this._id) return;
     const res = host("node.net.poll", { id: this._id });
+    if (this._tls && res.handshakeDone && !this._tlsHandshakeDone) {
+      this._tlsHandshakeDone = true;
+      this.alpnProtocol = res.alpnProtocol ? String(res.alpnProtocol) : false;
+      this.authorized = true;
+      this.emit("secureConnect");
+    }
     if (res.dataBase64) {
       const data = Buffer.from(res.dataBase64, "base64");
       this.bytesRead += data.length;
@@ -20262,7 +20966,7 @@ export class Server extends EventEmitter {
       return;
     }
     for (const conn of res.connections || []) {
-      const socket = new Socket({ _id: conn.id, remoteAddress: conn.remoteAddress, remotePort: conn.remotePort });
+      const socket = new Socket({ _id: conn.id, remoteAddress: conn.remoteAddress, remotePort: conn.remotePort, _tls: !!conn.tls });
       this._sockets.add(socket);
       socket.once("close", () => this._sockets.delete(socket));
       this.emit("connection", socket);
@@ -20298,7 +21002,7 @@ export function connect(...args) {
     if (typeof args[1] === "string") options.host = args[1];
     else if (typeof args[1] === "function") options.listener = args[1];
   }
-  const res = host("node.net.connect", { host: options.host || "127.0.0.1", port: Number(options.port) || 0, timeoutMs: Number(options.timeout) || 5000 });
+  const res = host("node.net.connect", { host: options.host || "127.0.0.1", port: Number(options.port) || 0, timeoutMs: Number(options.timeout) || 5000, tls: options.tls || null });
   const socket = new Socket({ _id: res.id });
   socket.connecting = true;
   if (res.error) {
@@ -20390,6 +21094,7 @@ export class ServerResponse extends EventEmitter {
     this.writableEnded = false;
     this._headers = {};
     this._chunks = [];
+    this._onSent = null;
   }
   setHeader(name, value) {
     if (this.headersSent) throw new Error("Cannot set headers after they are sent");
@@ -20434,8 +21139,12 @@ export class ServerResponse extends EventEmitter {
     this.headersSent = true;
     const reason = this.statusMessage || STATUS_CODES[this.statusCode] || "";
     const headers = Object.assign({}, this._headers);
+    const reqHeaders = (this.req && this.req.headers) || {};
+    const connection = String(reqHeaders.connection || "").toLowerCase();
+    const isHttp10 = String((this.req && this.req.httpVersion) || "1.1") === "1.0";
+    const keepAlive = connection === "keep-alive" || (!isHttp10 && connection !== "close");
     if (!headers["date"]) headers["date"] = { name: "Date", value: new Date().toUTCString() };
-    if (!headers["connection"]) headers["connection"] = { name: "Connection", value: "close" };
+    if (!headers["connection"]) headers["connection"] = { name: "Connection", value: keepAlive ? "keep-alive" : "close" };
     if (!headers["content-length"]) headers["content-length"] = { name: "Content-Length", value: String(body.length) };
     let head = "HTTP/1.1 " + this.statusCode + " " + reason + "\r\n";
     for (const key of Object.keys(headers)) {
@@ -20447,7 +21156,12 @@ export class ServerResponse extends EventEmitter {
     head += "\r\n";
     const headBuf = Buffer.from(head, "utf8");
     const full = Buffer.concat([headBuf, body]);
-    if (this.socket && typeof this.socket.end === "function") this.socket.end(full);
+    if (this.socket && keepAlive && typeof this.socket.write === "function") {
+      const onSent = this._onSent;
+      this.socket.write(full, () => { if (typeof onSent === "function") onSent(); });
+    } else if (this.socket && typeof this.socket.end === "function") {
+      this.socket.end(full);
+    }
   }
   flushHeaders() { this.headersSent = true; }
 }
@@ -20479,6 +21193,32 @@ export class Server extends EventEmitter {
     let buffer = Buffer.alloc(0);
     let current = null;
     let processing = false;
+    const parseChunked = (data) => {
+      let pos = 0;
+      const chunks = [];
+      while (true) {
+        const lineEnd = data.indexOf("\r\n", pos);
+        if (lineEnd < 0) return { done: false };
+        const sizeText = data.subarray(pos, lineEnd).toString("ascii").split(";")[0].trim();
+        const size = parseInt(sizeText, 16);
+        if (!Number.isFinite(size) || size < 0) return { error: true };
+        pos = lineEnd + 2;
+        if (size === 0) {
+          if (data.length < pos + 2) return { done: false };
+          if (data[pos] === 13 && data[pos + 1] === 10) {
+            return { done: true, body: Buffer.concat(chunks), rest: data.subarray(pos + 2) };
+          }
+          const end = data.indexOf("\r\n\r\n", pos);
+          if (end < 0) return { done: false };
+          return { done: true, body: Buffer.concat(chunks), rest: data.subarray(end + 4) };
+        }
+        if (data.length < pos + size + 2) return { done: false };
+        chunks.push(Buffer.from(data.subarray(pos, pos + size)));
+        pos += size;
+        if (data[pos] !== 13 || data[pos + 1] !== 10) return { error: true };
+        pos += 2;
+      }
+    };
     const processBuffer = () => {
       if (processing) return;
       processing = true;
@@ -20514,15 +21254,24 @@ export class Server extends EventEmitter {
             }
             current = { method: match[1], url: match[2], httpVersion: match[3], headers, rawHeaders, contentLength, chunked };
           }
+          let body = Buffer.alloc(0);
           if (current.chunked) {
-            socket.end(Buffer.from("HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", "utf8"));
-            return;
+            const decoded = parseChunked(buffer);
+            if (decoded.error) {
+              socket.end(Buffer.from("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", "utf8"));
+              return;
+            }
+            if (!decoded.done) break;
+            body = decoded.body;
+            buffer = decoded.rest;
+          } else {
+            if (buffer.length < current.contentLength) break;
+            body = Buffer.from(buffer.subarray(0, current.contentLength));
+            buffer = buffer.subarray(current.contentLength);
           }
-          if (buffer.length < current.contentLength) break;
-          const body = Buffer.from(buffer.subarray(0, current.contentLength));
-          buffer = buffer.subarray(current.contentLength);
           const req = new IncomingMessage({ method: current.method, url: current.url, httpVersion: current.httpVersion, headers: current.headers, rawHeaders: current.rawHeaders, socket }, body);
           const res = new ServerResponse(req, socket);
+          res._onSent = () => processBuffer();
           const requestInfo = current;
           current = null;
           this.emit("request", req, res);
@@ -22323,12 +23072,139 @@ async function infoOf(resolvedPath) {
   if (!kind) throw new FileError("invalid", "Unsupported file type", resolvedPath);
   return { name: path.basename(resolvedPath), path: resolvedPath, kind, size: Number(stats.size) || 0, mtimeMs: Number(stats.mtimeMs) || 0 };
 }
+class NodeFileWatcher {
+  constructor(targets, onChange, options) {
+    this._targets = targets;
+    this._onChange = onChange;
+    this._pollIntervalMs = Number(options && options.pollIntervalMs) || 100;
+    this._snapshot = new Map();
+    this._timer = undefined;
+    this._running = undefined;
+    this._stopped = false;
+    this._dirty = false;
+  }
+  static async open(rawTargets, resolve, onChange, options) {
+    const targets = [];
+    for (const raw of Array.isArray(rawTargets) ? rawTargets : []) {
+      const spec = typeof raw === "string" ? { path: raw } : (raw || {});
+      targets.push({
+        path: resolve(String(spec.path === undefined ? "." : spec.path)),
+        recursive: spec.recursive === true,
+        hidden: !!(spec.exclude && spec.exclude.hidden),
+        names: new Set((spec.exclude && spec.exclude.names) || []),
+      });
+    }
+    const watcher = new NodeFileWatcher(targets, onChange, options);
+    await watcher._sync(false);
+    watcher._schedule();
+    return watcher;
+  }
+  get mode() { return "polling"; }
+  async stop() {
+    this._stopped = true;
+    if (this._timer !== undefined) { clearTimeout(this._timer); this._timer = undefined; }
+    if (this._running) { try { await this._running; } catch (_) {} }
+  }
+  _schedule() {
+    if (this._stopped) return;
+    this._timer = setTimeout(() => {
+      this._timer = undefined;
+      const run = () => { this._schedule(); };
+      Promise.resolve(this._flush()).then(run, run);
+    }, this._pollIntervalMs);
+  }
+  _deliver(change) {
+    if (this._stopped) return;
+    try {
+      const result = this._onChange(change);
+      if (result && typeof result.catch === "function") result.catch(() => {});
+    } catch (_) {}
+  }
+  _flush() {
+    if (this._running) { this._dirty = true; return this._running; }
+    this._running = (async () => {
+      try {
+        do {
+          this._dirty = false;
+          const changed = await this._sync(true);
+          if (changed.length > 0) this._deliver({ kind: "paths", paths: changed.sort() });
+        } while (this._dirty && !this._stopped);
+      } catch (error) {
+        this._deliver({ kind: "failed", error: toFileError(error) });
+        await this.stop();
+      } finally {
+        this._running = undefined;
+      }
+    })();
+    return this._running;
+  }
+  async _scanTarget(target, out, counted) {
+    const excluded = (name) => (target.hidden && name.startsWith(".")) || target.names.has(name);
+    const record = async (entryPath, stats, follow) => {
+      if (!out.has(entryPath)) {
+        const kind = stats.isFile() ? "file" : stats.isDirectory() ? "directory" : stats.isSymbolicLink() ? "symlink" : "other";
+        out.set(entryPath, { kind, size: kind === "directory" ? 0 : Number(stats.size) || 0, mtimeMs: kind === "directory" ? 0 : Number(stats.mtimeMs) || 0 });
+      }
+    };
+    let stats;
+    try {
+      stats = await fsp.lstat(target.path);
+      if (stats.isSymbolicLink()) { try { stats = await fsp.stat(target.path); } catch (_) { stats = undefined; } }
+    } catch (_) { stats = undefined; }
+    if (stats) await record(target.path, stats, true);
+    if (!stats || !stats.isDirectory()) return;
+    const walk = async (dir) => {
+      if (this._stopped) return;
+      if (!counted.has(dir)) {
+        counted.add(dir);
+        if (counted.size > 10000) throw new FileError("invalid", "Watched paths exceed 10000 directories");
+      }
+      let names;
+      try { names = await fsp.readdir(dir); } catch (_) { return; }
+      for (const name of names) {
+        if (excluded(String(name))) continue;
+        const child = path.join(dir, String(name));
+        let childStats;
+        try { childStats = await fsp.lstat(child); } catch (_) { continue; }
+        await record(child, childStats, false);
+        if (target.recursive && childStats.isDirectory()) await walk(child);
+      }
+    };
+    await walk(target.path);
+  }
+  async _scan() {
+    const out = new Map();
+    const counted = new Set();
+    for (const target of this._targets) {
+      if (this._stopped) break;
+      await this._scanTarget(target, out, counted);
+    }
+    return out;
+  }
+  _diff(previous, next) {
+    const changed = new Set();
+    for (const [entryPath, entry] of next) {
+      const before = previous.get(entryPath);
+      if (!before || before.kind !== entry.kind || before.size !== entry.size || before.mtimeMs !== entry.mtimeMs) changed.add(entryPath);
+    }
+    for (const entryPath of previous.keys()) if (!next.has(entryPath)) changed.add(entryPath);
+    return Array.from(changed);
+  }
+  async _sync(report) {
+    const next = await this._scan();
+    if (this._stopped) return [];
+    const changed = report ? this._diff(this._snapshot, next) : [];
+    this._snapshot = next;
+    return changed;
+  }
+}
 export class NodeExecutionEnv {
   constructor(options) {
     const opts = typeof options === "string" ? { cwd: options } : (options || {});
     this.id = "node:local";
     this.cwd = opts.cwd || (typeof process !== "undefined" && process.cwd ? process.cwd() : ".");
     this.shellPath = opts.shellPath;
+    this.watchOptions = opts.watch || {};
   }
   _resolve(target) { return resolvePath(this.cwd, target); }
   async absolutePath(target, context) { const out = aborted(context); if (out) return out; return ok(this._resolve(target)); }
@@ -22415,7 +23291,17 @@ export class NodeExecutionEnv {
       return ok({ async next(maxEntries) { const count = Math.max(0, Number(maxEntries) || 0); const page = entries.slice(index, index + count); index += page.length; return ok({ entries: page, done: index >= entries.length }); }, async close() {} });
     } catch (error) { return err(toFileError(error, resolved)); }
   }
-  async watch(targets, onChange, context) { return err(new FileError("not_supported", "watch is not supported in this NodeExecutionEnv implementation")); }
+  async watch(targets, onChange, context) {
+    const check = aborted(context); if (check) return check;
+    try {
+      const watcher = await NodeFileWatcher.open(targets, (p) => this._resolve(p), onChange, this.watchOptions);
+      const after = aborted(context);
+      if (after) { await watcher.stop(context); return after; }
+      return ok(watcher);
+    } catch (error) {
+      return err(toFileError(error));
+    }
+  }
   async canonicalPath(target, context) {
     const resolved = this._resolve(target); const out = aborted(context, resolved); if (out) return out;
     try { return ok(await fsp.realpath(resolved)); } catch (error) { return err(toFileError(error, resolved)); }

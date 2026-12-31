@@ -2645,7 +2645,46 @@ void testPiMessages(const std::string& baseUrl) {
   CHECK(!noTerminal.ok);
   CHECK(noTerminal.error.find("stream ended without a terminal event") != std::string::npos);
 
-  // Request shape: baseUrl resolution and provider headers.
+  // debug=1 appends the query parameter and the mock validates its receipt.
+  {
+    ProviderConfig debugProvider = provider;
+    debugProvider.baseUrl = baseUrl + "/pi-messages-debug";
+    StreamRequest debugRequest = request;
+    debugRequest.debug = true;
+    auto debugResult = client.stream(debugProvider, model, debugRequest);
+    CHECK(debugResult.ok);
+    if (!debugResult.ok) std::cerr << "pi-messages debug error: " << debugResult.error << "\n";
+  }
+
+  // Request-level onPayload receives the assembled payload/model and replaces it.
+  {
+    ProviderConfig payloadProvider = provider;
+    payloadProvider.baseUrl = baseUrl + "/pi-messages-payload";
+    StreamRequest payloadRequest = simpleRequest;
+    bool hookCalled = false;
+    payloadRequest.onPayload = [&](const Json& payload, const Model& hookModel)
+        -> std::optional<Json> {
+      hookCalled = true;
+      CHECK_EQ(hookModel.id, std::string("clef-chat"));
+      CHECK_EQ(payload.stringOr("model"), std::string("clef-chat"));
+      const Json* context = payload.find("context");
+      CHECK(context && context->isObject());
+      Json rewritten = payload;
+      rewritten.set("rewritten", true);
+      if (const Json* options = payload.find("options"); options && options->isObject()) {
+        Json newOptions = *options;
+        newOptions.set("payloadRewrite", "yes");
+        rewritten.set("options", std::move(newOptions));
+      }
+      return rewritten;
+    };
+    auto payloadResult = client.stream(payloadProvider, model, payloadRequest);
+    CHECK(hookCalled);
+    CHECK(payloadResult.ok);
+    if (!payloadResult.ok) std::cerr << "pi-messages payload error: " << payloadResult.error << "\n";
+  }
+
+  // Request shape: baseUrl resolution, debug query, and provider headers.
   auto adapter = createProtocolAdapter("pi-messages");
   CHECK(adapter != nullptr);
   if (adapter) {
@@ -2656,6 +2695,10 @@ void testPiMessages(const std::string& baseUrl) {
     plainProvider.headers.emplace_back("X-Custom", "value");
     PreparedRequest prepared = adapter->buildRequest(plainProvider, plainModel, simpleRequest);
     CHECK_EQ(prepared.url, std::string("https://radius.example.dev/v1/messages"));
+    StreamRequest debugRequest = simpleRequest;
+    debugRequest.debug = true;
+    PreparedRequest debugPrepared = adapter->buildRequest(plainProvider, plainModel, debugRequest);
+    CHECK_EQ(debugPrepared.url, std::string("https://radius.example.dev/v1/messages?debug=1"));
     Json body = Json::parse(prepared.body);
     const Json* context = body.find("context");
     CHECK(context && context->isObject());

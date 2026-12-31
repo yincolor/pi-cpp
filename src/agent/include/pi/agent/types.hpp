@@ -189,6 +189,10 @@ struct AfterToolCallContext {
 struct AfterToolCallResult {
   std::optional<std::vector<pi::ai::ContentBlock>> content;
   std::optional<pi::ai::Json> details;
+  // Overrides the structured value returned to callers. When content is
+  // overridden without a replacement structured value, pi clears the old
+  // structured value because it may no longer match the new content.
+  std::optional<pi::ai::Json> structuredContent;
   std::optional<bool> isError;
   std::optional<pi::ai::Usage> usage;
   std::optional<bool> terminate;

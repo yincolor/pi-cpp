@@ -10,11 +10,12 @@
 - `image/bmp` 解码后转成 PNG，并附加 `[Image converted from image/bmp to image/png.]`
   或实际输出格式的提示
 - 内置 BMP（24/32-bit 未压缩）与 GIF（首帧 LZW、隔行、透明色）解码器
-- 可选系统库：
-  - libpng（`PNG_FOUND`）→ `PI_CPP_HAS_LIBPNG`
-  - libjpeg（`JPEG_FOUND`）→ `PI_CPP_HAS_LIBJPEG`
-  - libwebp（`webp/decode.h` + `libwebp`）→ `PI_CPP_HAS_LIBWEBP`
-  - 缺失对应库时，足以判断尺寸/体积且无需缩放的图片仍可原样发送；需要缩放/转换时返回
+- 系统库：
+  - libpng（`PNG_FOUND`，必须）→ `PI_CPP_HAS_LIBPNG`
+  - libjpeg（`JPEG_FOUND`，必须）→ `PI_CPP_HAS_LIBJPEG`
+  - libwebp（`webp/decode.h` + `libwebp`，可选）→ `PI_CPP_HAS_LIBWEBP`
+  - 缺少 libpng/libjpeg 时 CMake 配置直接报错；仅缺少 libwebp 时 WebP 缩放/转换降级，足以判断
+    尺寸/体积且无需缩放的图片仍可原样发送；需要缩放/转换时返回
     `[Image omitted: could not be resized below the inline image size limit.]`
 - JPEG 读取 APP1 段中的 EXIF Orientation（支持 XMP APP1 位于 EXIF 之前），在解码后应用
   1–8 方向变换；重新编码会剥离 EXIF。
@@ -65,7 +66,7 @@
 - 无 ICC 色彩管理；透明像素导出 JPEG 时与白色合成
 - 不解析/保留 EXIF/ICC/XMP 元数据（输出重编码会剥离）
 - `file_args` CLI `@path` 目前仍原样发送图片，不经过 `processImage` 缩放
-- 缺失系统 libpng/libjpeg/libwebp 时无法缩放/编码对应格式
+- 缺少系统 libwebp 时无法缩放/编码 WebP；libpng/libjpeg 为构建必需依赖
 
 ## 公共光栅 API（TUI 预览用）
 

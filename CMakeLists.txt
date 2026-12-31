@@ -19,6 +19,23 @@ include(GNUInstallDirs)
 find_package(Threads REQUIRED)
 find_package(CURL REQUIRED)
 
+# Required system dependencies. The full build (and therefore the full test
+# suite) requires OpenSSL, zlib, zstd, libpng, and libjpeg development files.
+# Fail at configure time with a clear error instead of silently building a
+# degraded runtime that cannot pass the tests.
+find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(PNG REQUIRED)
+find_package(JPEG REQUIRED)
+find_path(PI_ZSTD_INCLUDE_DIR NAMES zstd.h)
+find_library(PI_ZSTD_LIBRARY NAMES zstd)
+if(NOT PI_ZSTD_INCLUDE_DIR OR NOT PI_ZSTD_LIBRARY)
+  message(FATAL_ERROR
+    "Required dependency zstd not found (zstd.h / libzstd). "
+    "Install libzstd-dev (Debian/Ubuntu), zstd (vcpkg/Homebrew), or set "
+    "PI_ZSTD_INCLUDE_DIR and PI_ZSTD_LIBRARY explicitly.")
+endif()
+
 if(MSVC)
   # Keep Windows SDK min/max macros from breaking std::min/std::max and avoid
   # noisy CRT deprecation warnings while preserving standard C++17 behavior.
@@ -28,7 +45,7 @@ endif()
 # ---------------------------------------------------------------------------
 # Third-party dependencies
 #   - simdjson / Asio / FTXUI / SQLite: fetched via CMake FetchContent (see cmake/)
-#   - reproc / ts-strip / node-js / ...: vendored under third_party/
+#   - reproc / ts-strip / node-js / fd / ripgrep / ...: vendored under third_party/
 # ---------------------------------------------------------------------------
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/simdjson.cmake)
@@ -54,107 +71,77 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sqlite.cmake)
 # ts-strip: C++17 TypeScript type stripper (pi-cpp-js type translation)
 add_subdirectory(third_party/ts-strip)
 
-# ---------------------------------------------------------------------------
-# Native search backends vendored from mtgrep / fnd (Linux only, AGPL-3.0)
-# ---------------------------------------------------------------------------
-set(PI_CPP_HAVE_NATIVE_SEARCH OFF)
+# fd and ripgrep: prebuilt per-platform search tools shipped with pi-cpp so
+# grep/find do not depend on tools installed in the user's environment.
+set(PI_CPP_BUNDLED_FD "")
+set(PI_CPP_BUNDLED_RG "")
+set(PI_CPP_TOOL_PLATFORM "")
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _pi_cpp_processor_lower)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_package(PkgConfig QUIET)
-  find_package(ZLIB QUIET)
-  if(PkgConfig_FOUND)
-    pkg_check_modules(PI_MTGREP_PCRE2 QUIET IMPORTED_TARGET libpcre2-8)
-    pkg_check_modules(PI_MTGREP_LZMA QUIET IMPORTED_TARGET liblzma)
-    pkg_check_modules(PI_FND_URING QUIET IMPORTED_TARGET liburing)
-    find_library(PI_JEMALLOC_LIB NAMES jemalloc)
-    if(PI_MTGREP_PCRE2_FOUND AND PI_MTGREP_LZMA_FOUND AND ZLIB_FOUND AND
-       PI_FND_URING_FOUND AND PI_JEMALLOC_LIB)
-      set(PI_CPP_HAVE_NATIVE_SEARCH ON)
-      add_library(pi_mtgrep_core STATIC
-        third_party/mtgrep/src/util.c
-        third_party/mtgrep/src/simd.c
-        third_party/mtgrep/src/glob.c
-        third_party/mtgrep/src/regex.c
-        third_party/mtgrep/src/engine.c
-        third_party/mtgrep/src/unicode_tables.c
-        third_party/mtgrep/src/ignore.c
-        third_party/mtgrep/src/output.c
-        third_party/mtgrep/src/search.c
-        third_party/mtgrep/src/cli.c
-        third_party/mtgrep/src/traverse.c
-      )
-      set_target_properties(pi_mtgrep_core PROPERTIES
-        C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
-      target_include_directories(pi_mtgrep_core PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mtgrep/src)
-      target_compile_definitions(pi_mtgrep_core PUBLIC
-        _GNU_SOURCE MTGREP_ENABLE_SIMD=1)
-      target_compile_options(pi_mtgrep_core PRIVATE
-        $<$<C_COMPILER_ID:GNU,Clang>:-w>)
-      target_link_libraries(pi_mtgrep_core PUBLIC
-        PkgConfig::PI_MTGREP_PCRE2 PkgConfig::PI_MTGREP_LZMA ZLIB::ZLIB
-        Threads::Threads m ${CMAKE_DL_LIBS})
-
-      set(MTGREP_EMBED_HEADER "${CMAKE_CURRENT_BINARY_DIR}/mtgrep_embedded.h")
-      add_custom_command(
-        OUTPUT "${MTGREP_EMBED_HEADER}"
-        COMMAND ${CMAKE_COMMAND}
-                -DROOT=${CMAKE_CURRENT_SOURCE_DIR}/third_party/mtgrep
-                -DOUTPUT=${MTGREP_EMBED_HEADER}
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mtgrep/cmake/EmbedFiles.cmake
-        DEPENDS
-          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mtgrep/cmake/EmbedFiles.cmake
-          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mtgrep/docs/mtgrep.1
-          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mtgrep/completions/mtgrep.bash
-          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mtgrep/completions/_mtgrep
-          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mtgrep/completions/mtgrep.fish
-        VERBATIM)
-      add_custom_target(pi_mtgrep_embed DEPENDS "${MTGREP_EMBED_HEADER}")
-      add_executable(mtgrep third_party/mtgrep/src/main.c)
-      add_dependencies(mtgrep pi_mtgrep_embed)
-      set_target_properties(mtgrep PROPERTIES
-        C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
-      target_include_directories(mtgrep PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-      target_compile_options(mtgrep PRIVATE
-        $<$<C_COMPILER_ID:GNU,Clang>:-w>)
-      target_link_libraries(mtgrep PRIVATE pi_mtgrep_core)
-
-      add_library(pi_fnd_core STATIC
-        third_party/fnd/src/util.c
-        third_party/fnd/src/fastscan.c
-        third_party/fnd/src/glob.c
-        third_party/fnd/src/regex.c
-        third_party/fnd/src/expr.c
-        third_party/fnd/src/cli.c
-        third_party/fnd/src/ignore.c
-        third_party/fnd/src/queue.c
-        third_party/fnd/src/output.c
-        third_party/fnd/src/uring.c
-        third_party/fnd/src/traverse.c
-      )
-      set_target_properties(pi_fnd_core PROPERTIES
-        C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
-      target_include_directories(pi_fnd_core PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fnd/src)
-      target_compile_definitions(pi_fnd_core PUBLIC _GNU_SOURCE FND_ENABLE_SIMD=1)
-      target_compile_options(pi_fnd_core PRIVATE
-        $<$<C_COMPILER_ID:GNU,Clang>:-w>)
-      target_link_libraries(pi_fnd_core PUBLIC
-        PkgConfig::PI_FND_URING PkgConfig::PI_MTGREP_PCRE2 Threads::Threads
-        ${PI_JEMALLOC_LIB})
-
-      add_executable(fnd third_party/fnd/src/main.c)
-      set_target_properties(fnd PROPERTIES
-        C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
-      target_compile_options(fnd PRIVATE
-        $<$<C_COMPILER_ID:GNU,Clang>:-w>)
-      target_link_libraries(fnd PRIVATE pi_fnd_core)
-      install(TARGETS mtgrep fnd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    else()
-      message(STATUS "Native search backends disabled: missing pcre2/lzma/zlib/liburing/jemalloc")
-    endif()
+  if(_pi_cpp_processor_lower MATCHES "^(x86_64|amd64)$")
+    set(PI_CPP_TOOL_PLATFORM "linux-x86_64")
+  elseif(_pi_cpp_processor_lower MATCHES "^(aarch64|arm64)$")
+    set(PI_CPP_TOOL_PLATFORM "linux-aarch64")
   endif()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+  if(_pi_cpp_processor_lower MATCHES "^(x86_64|amd64)$")
+    set(PI_CPP_TOOL_PLATFORM "windows-x86_64")
+  elseif(_pi_cpp_processor_lower MATCHES "^(aarch64|arm64)$")
+    set(PI_CPP_TOOL_PLATFORM "windows-aarch64")
+  endif()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  if(_pi_cpp_processor_lower MATCHES "^(aarch64|arm64)$")
+    set(PI_CPP_TOOL_PLATFORM "macos-aarch64")
+  endif()
+endif()
+if(PI_CPP_TOOL_PLATFORM)
+  if(WIN32)
+    set(_pi_cpp_tool_ext ".exe")
+  else()
+    set(_pi_cpp_tool_ext "")
+  endif()
+  set(_pi_cpp_fd "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fd/bin/${PI_CPP_TOOL_PLATFORM}/fd${_pi_cpp_tool_ext}")
+  set(_pi_cpp_rg "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ripgrep/bin/${PI_CPP_TOOL_PLATFORM}/rg${_pi_cpp_tool_ext}")
+  if(EXISTS "${_pi_cpp_fd}")
+    set(PI_CPP_BUNDLED_FD "${_pi_cpp_fd}")
+  else()
+    message(WARNING "Bundled fd binary not found for ${PI_CPP_TOOL_PLATFORM}: ${_pi_cpp_fd}")
+  endif()
+  if(EXISTS "${_pi_cpp_rg}")
+    set(PI_CPP_BUNDLED_RG "${_pi_cpp_rg}")
+  else()
+    message(WARNING "Bundled ripgrep binary not found for ${PI_CPP_TOOL_PLATFORM}: ${_pi_cpp_rg}")
+  endif()
+else()
+  message(STATUS "No bundled fd/ripgrep binaries for ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}; runtime will fall back to agentDir/bin and PATH")
+endif()
+
+set(PI_CPP_BUNDLED_TOOL_BIN_DIR "${CMAKE_BINARY_DIR}/libexec/pi-cpp/bin")
+set(PI_CPP_BUNDLED_TOOL_OUTPUTS "")
+if(PI_CPP_BUNDLED_FD)
+  get_filename_component(_pi_cpp_fd_name "${PI_CPP_BUNDLED_FD}" NAME)
+  add_custom_command(
+    OUTPUT "${PI_CPP_BUNDLED_TOOL_BIN_DIR}/${_pi_cpp_fd_name}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PI_CPP_BUNDLED_TOOL_BIN_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PI_CPP_BUNDLED_FD}" "${PI_CPP_BUNDLED_TOOL_BIN_DIR}/${_pi_cpp_fd_name}"
+    DEPENDS "${PI_CPP_BUNDLED_FD}"
+    COMMENT "Copying bundled fd to build tree"
+  )
+  list(APPEND PI_CPP_BUNDLED_TOOL_OUTPUTS "${PI_CPP_BUNDLED_TOOL_BIN_DIR}/${_pi_cpp_fd_name}")
+endif()
+if(PI_CPP_BUNDLED_RG)
+  get_filename_component(_pi_cpp_rg_name "${PI_CPP_BUNDLED_RG}" NAME)
+  add_custom_command(
+    OUTPUT "${PI_CPP_BUNDLED_TOOL_BIN_DIR}/${_pi_cpp_rg_name}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PI_CPP_BUNDLED_TOOL_BIN_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PI_CPP_BUNDLED_RG}" "${PI_CPP_BUNDLED_TOOL_BIN_DIR}/${_pi_cpp_rg_name}"
+    DEPENDS "${PI_CPP_BUNDLED_RG}"
+    COMMENT "Copying bundled ripgrep to build tree"
+  )
+  list(APPEND PI_CPP_BUNDLED_TOOL_OUTPUTS "${PI_CPP_BUNDLED_TOOL_BIN_DIR}/${_pi_cpp_rg_name}")
+endif()
+if(PI_CPP_BUNDLED_TOOL_OUTPUTS)
+  add_custom_target(pi-cpp-bundled-tools ALL DEPENDS ${PI_CPP_BUNDLED_TOOL_OUTPUTS})
 endif()
 
 # ---------------------------------------------------------------------------
@@ -162,13 +149,6 @@ endif()
 #   runtime -> session -> agent -> ai
 #   tools -> agent
 # ---------------------------------------------------------------------------
-
-# Optional zstd support (Codex SSE request compression; falls back to raw JSON)
-find_path(PI_ZSTD_INCLUDE_DIR NAMES zstd.h)
-find_library(PI_ZSTD_LIBRARY NAMES zstd)
-if(PI_ZSTD_INCLUDE_DIR AND PI_ZSTD_LIBRARY)
-  set(PI_CPP_HAS_ZSTD ON)
-endif()
 
 add_library(pi-cpp-ai STATIC
   src/ai/src/json.cpp
@@ -208,29 +188,18 @@ add_library(pi-cpp-ai STATIC
   src/ai/src/identity.cpp
 )
 target_include_directories(pi-cpp-ai PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/ai/include)
-find_package(OpenSSL QUIET)
+target_compile_definitions(pi-cpp-ai PRIVATE
+  PI_CPP_HAS_OPENSSL=1
+  PI_CPP_HAS_ZSTD=1
+  PI_CPP_HAS_LIBPNG=1
+  PI_CPP_HAS_LIBJPEG=1
+)
+target_include_directories(pi-cpp-ai PRIVATE ${PI_ZSTD_INCLUDE_DIR})
 target_link_libraries(pi-cpp-ai
   PUBLIC pi_simdjson pi_asio reproc reproc++ CURL::libcurl Threads::Threads
+  ${PI_ZSTD_LIBRARY} PNG::PNG JPEG::JPEG
 )
-if(OpenSSL_FOUND)
-  target_compile_definitions(pi-cpp-ai PRIVATE PI_CPP_HAS_OPENSSL=1)
-  target_link_libraries(pi-cpp-ai PRIVATE OpenSSL::Crypto)
-endif()
-if(PI_CPP_HAS_ZSTD)
-  target_compile_definitions(pi-cpp-ai PRIVATE PI_CPP_HAS_ZSTD=1)
-  target_include_directories(pi-cpp-ai PRIVATE ${PI_ZSTD_INCLUDE_DIR})
-  target_link_libraries(pi-cpp-ai PUBLIC ${PI_ZSTD_LIBRARY})
-endif()
-find_package(PNG QUIET)
-if(PNG_FOUND)
-  target_compile_definitions(pi-cpp-ai PRIVATE PI_CPP_HAS_LIBPNG=1)
-  target_link_libraries(pi-cpp-ai PUBLIC PNG::PNG)
-endif()
-find_package(JPEG QUIET)
-if(JPEG_FOUND)
-  target_compile_definitions(pi-cpp-ai PRIVATE PI_CPP_HAS_LIBJPEG=1)
-  target_link_libraries(pi-cpp-ai PUBLIC JPEG::JPEG)
-endif()
+target_link_libraries(pi-cpp-ai PRIVATE OpenSSL::Crypto)
 find_path(PI_WEBP_INCLUDE_DIR webp/decode.h)
 find_library(PI_WEBP_LIBRARY NAMES webp)
 if(PI_WEBP_INCLUDE_DIR AND PI_WEBP_LIBRARY)
@@ -238,6 +207,20 @@ if(PI_WEBP_INCLUDE_DIR AND PI_WEBP_LIBRARY)
   target_include_directories(pi-cpp-ai PRIVATE ${PI_WEBP_INCLUDE_DIR})
   target_link_libraries(pi-cpp-ai PUBLIC ${PI_WEBP_LIBRARY})
 endif()
+
+# Generate the embedded changelog/version header from the packaged CHANGELOG.md.
+set(PI_CPP_CHANGELOG_HEADER "${CMAKE_BINARY_DIR}/pi_changelog.hpp")
+add_custom_command(OUTPUT "${PI_CPP_CHANGELOG_HEADER}"
+  COMMAND ${CMAKE_COMMAND}
+    -DCHANGELOG_FILE=${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md
+    -DOUTPUT_FILE=${PI_CPP_CHANGELOG_HEADER}
+    -DPI_VERSION=${PROJECT_VERSION}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_changelog_header.cmake
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md
+          ${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_changelog_header.cmake
+  COMMENT "Generating embedded changelog header"
+)
+add_custom_target(pi-cpp-changelog-header DEPENDS "${PI_CPP_CHANGELOG_HEADER}")
 
 # Generate the embedded Node compatibility table header from resources.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/resources/pi_ext_js/unsupported.js" PI_UNSUPPORTED_JS)
@@ -358,37 +341,50 @@ add_library(pi-cpp-runtime STATIC
   src/runtime/src/stdio_json.cpp
   src/runtime/src/rpc.cpp
   src/runtime/src/tui.cpp
+  third_party/md4c/src/md4c.c
+  third_party/md4c/src/entity.c
 )
-target_include_directories(pi-cpp-runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src ${CMAKE_BINARY_DIR})
+target_include_directories(pi-cpp-runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src ${CMAKE_BINARY_DIR})
+add_dependencies(pi-cpp-runtime pi-cpp-changelog-header)
 target_link_libraries(pi-cpp-runtime PUBLIC pi-cpp-session pi-cpp-tools pi-cpp-js pi-cpp-ai)
 target_link_libraries(pi-cpp-runtime PRIVATE pi_sqlite3)
 if(PI_CPP_HAVE_FTXUI)
   target_compile_definitions(pi-cpp-runtime PRIVATE PI_CPP_HAVE_FTXUI=1)
   target_link_libraries(pi-cpp-runtime PRIVATE ftxui::component ftxui::dom ftxui::screen)
 endif()
-if(ZLIB_FOUND)
-  target_link_libraries(pi-cpp-runtime PRIVATE ZLIB::ZLIB)
-  target_compile_definitions(pi-cpp-runtime PRIVATE PI_CPP_HAS_ZLIB=1)
-endif()
-if(OpenSSL_FOUND)
-  target_link_libraries(pi-cpp-runtime PRIVATE OpenSSL::Crypto OpenSSL::SSL)
-  target_compile_definitions(pi-cpp-runtime PRIVATE PI_CPP_HAS_OPENSSL=1 PI_CPP_HAS_OPENSSL_SSL=1)
-endif()
+target_link_libraries(pi-cpp-runtime PRIVATE ZLIB::ZLIB OpenSSL::Crypto OpenSSL::SSL)
+target_compile_definitions(pi-cpp-runtime PRIVATE
+  PI_CPP_HAS_ZLIB=1
+  PI_CPP_HAS_OPENSSL=1
+  PI_CPP_HAS_OPENSSL_SSL=1
+)
 
 add_executable(pi-cpp src/runtime/src/main.cpp)
 target_link_libraries(pi-cpp PRIVATE pi-cpp-runtime)
-if(PI_CPP_HAVE_NATIVE_SEARCH)
-  add_dependencies(pi-cpp mtgrep fnd)
+if(PI_CPP_BUNDLED_TOOL_OUTPUTS)
+  add_dependencies(pi-cpp pi-cpp-bundled-tools)
 endif()
 add_custom_command(TARGET pi-cpp POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:pi-cpp> ${CMAKE_BINARY_DIR}/pi-cpp-runtime
   COMMENT "Copying pi-cpp binary to pi-cpp-runtime alias"
 )
 install(TARGETS pi-cpp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(PI_CPP_BUNDLED_FD)
+  install(PROGRAMS "${PI_CPP_BUNDLED_FD}" DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/pi-cpp/bin")
+endif()
+if(PI_CPP_BUNDLED_RG)
+  install(PROGRAMS "${PI_CPP_BUNDLED_RG}" DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/pi-cpp/bin")
+endif()
 install(PROGRAMS scripts/install.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/pi-cpp)
+install(FILES CHANGELOG.md DESTINATION ${CMAKE_INSTALL_DATADIR}/pi-cpp)
 set(PI_CPP_LICENSE_DIR ${CMAKE_INSTALL_DATADIR}/doc/pi-cpp/licenses)
-install(FILES third_party/mtgrep/LICENSE DESTINATION ${PI_CPP_LICENSE_DIR} RENAME mtgrep-LICENSE)
-install(FILES third_party/fnd/LICENSE DESTINATION ${PI_CPP_LICENSE_DIR} RENAME fnd-LICENSE)
+install(FILES third_party/fd/LICENSE-APACHE DESTINATION ${PI_CPP_LICENSE_DIR} RENAME fd-LICENSE-APACHE)
+install(FILES third_party/fd/LICENSE-MIT DESTINATION ${PI_CPP_LICENSE_DIR} RENAME fd-LICENSE-MIT)
+install(FILES third_party/fd/VERSION DESTINATION ${PI_CPP_LICENSE_DIR} RENAME fd-VERSION)
+install(FILES third_party/ripgrep/COPYING DESTINATION ${PI_CPP_LICENSE_DIR} RENAME ripgrep-COPYING)
+install(FILES third_party/ripgrep/LICENSE-MIT DESTINATION ${PI_CPP_LICENSE_DIR} RENAME ripgrep-LICENSE-MIT)
+install(FILES third_party/ripgrep/UNLICENSE DESTINATION ${PI_CPP_LICENSE_DIR} RENAME ripgrep-UNLICENSE)
+install(FILES third_party/ripgrep/VERSION DESTINATION ${PI_CPP_LICENSE_DIR} RENAME ripgrep-VERSION)
 install(FILES third_party/reproc/LICENSE DESTINATION ${PI_CPP_LICENSE_DIR} RENAME reproc-LICENSE)
 install(FILES third_party/node-js/punycode/LICENSE-MIT.txt DESTINATION ${PI_CPP_LICENSE_DIR} RENAME node-punycode-LICENSE-MIT.txt)
 install(FILES third_party/node-js/minimatch/LICENSE.md DESTINATION ${PI_CPP_LICENSE_DIR} RENAME node-minimatch-LICENSE.md)
@@ -401,6 +397,8 @@ install(FILES "${pi_asio_external_SOURCE_DIR}/COPYING" DESTINATION ${PI_CPP_LICE
 install(FILES "${pi_asio_external_SOURCE_DIR}/LICENSE_1_0.txt" DESTINATION ${PI_CPP_LICENSE_DIR} RENAME asio-LICENSE_1_0.txt)
 install(FILES "${pi_ftxui_external_SOURCE_DIR}/LICENSE" DESTINATION ${PI_CPP_LICENSE_DIR} RENAME ftxui-LICENSE)
 install(FILES "${pi_quickjs_external_SOURCE_DIR}/LICENSE" DESTINATION ${PI_CPP_LICENSE_DIR} RENAME quickjs-ng-LICENSE)
+install(FILES third_party/md4c/LICENSE.md DESTINATION ${PI_CPP_LICENSE_DIR} RENAME md4c-LICENSE.md)
+install(FILES third_party/md4c/VERSION DESTINATION ${PI_CPP_LICENSE_DIR} RENAME md4c-VERSION)
 install(FILES resources/pi_ext_js/LICENSES.md DESTINATION ${PI_CPP_LICENSE_DIR})
 install(FILES resources/sqlite3-NOTICE.txt DESTINATION ${PI_CPP_LICENSE_DIR} RENAME sqlite3-NOTICE.txt)
 
@@ -456,6 +454,9 @@ if(PI_CPP_BUILD_TESTS)
 
   add_executable(pi-cpp-test-core tests/test_core.cpp)
   target_link_libraries(pi-cpp-test-core PRIVATE pi-cpp-ai pi-cpp-agent pi-cpp-tools pi-cpp-session pi-cpp-runtime pi_asio)
+  if(PI_CPP_BUNDLED_TOOL_OUTPUTS)
+    add_dependencies(pi-cpp-test-core pi-cpp-bundled-tools)
+  endif()
   add_test(NAME core COMMAND pi-cpp-test-core)
 
   add_executable(pi-cpp-test-ai-client tests/test_ai_client.cpp)
@@ -470,8 +471,8 @@ if(PI_CPP_BUILD_TESTS)
 
   add_executable(pi-cpp-test-tools tests/test_tools.cpp)
   target_link_libraries(pi-cpp-test-tools PRIVATE pi-cpp-tools)
-  if(PI_CPP_HAVE_NATIVE_SEARCH)
-    add_dependencies(pi-cpp-test-tools mtgrep fnd)
+  if(PI_CPP_BUNDLED_TOOL_OUTPUTS)
+    add_dependencies(pi-cpp-test-tools pi-cpp-bundled-tools)
   endif()
   add_test(NAME tools COMMAND pi-cpp-test-tools)
 
@@ -519,7 +520,7 @@ set(CPACK_PACKAGE_CONTACT "yincolor <yincolor@users.noreply.github.com>")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_EXECUTABLES "pi-cpp;pi-cpp")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  set(CPACK_GENERATOR "DEB;RPM")
+  set(CPACK_GENERATOR "DEB;RPM;TGZ")
   set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
   set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
   set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
@@ -528,11 +529,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
   set(CPACK_RPM_PACKAGE_SUMMARY "${CPACK_PACKAGE_DESCRIPTION_SUMMARY}")
   set(CPACK_RPM_PACKAGE_DESCRIPTION "${CPACK_PACKAGE_DESCRIPTION}")
-  set(CPACK_RPM_PACKAGE_LICENSE "AGPL-3.0-or-later AND MIT")
+  set(CPACK_RPM_PACKAGE_LICENSE "AGPL-3.0-or-later AND MIT AND Apache-2.0 AND Unlicense")
   set(CPACK_RPM_PACKAGE_GROUP "Applications/System")
   set(CPACK_RPM_PACKAGE_URL "${CPACK_PACKAGE_HOMEPAGE_URL}")
   set(CPACK_RPM_PACKAGE_AUTOREQ ON)
   set(CPACK_RPM_PACKAGE_AUTOPROV ON)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+  set(CPACK_GENERATOR "ZIP")
 else()
   set(CPACK_GENERATOR "TGZ")
 endif()

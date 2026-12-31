@@ -814,9 +814,21 @@ StreamClient::Result StreamClient::stream(const ProviderConfig& provider, const 
 
   StreamRequest currentRequest = request;
   PreparedRequest prepared;
-  try {
+  auto buildRequest = [&]() {
     prepared = adapter->buildRequest(provider, model, currentRequest);
+    if (currentRequest.onPayload) {
+      std::string parseError;
+      Json payload = Json::parse(prepared.body, &parseError);
+      if (!parseError.empty()) {
+        throw std::runtime_error("Provider request body is not valid JSON: " + parseError);
+      }
+      std::optional<Json> rewritten = currentRequest.onPayload(payload, model);
+      if (rewritten.has_value()) prepared.body = rewritten->dump();
+    }
     if (hooks.beforeSend) hooks.beforeSend(prepared);
+  };
+  try {
+    buildRequest();
   } catch (const std::exception& error) {
     result.error = error.what();
     result.message.stopReason = StopReason::Error;
@@ -983,8 +995,7 @@ StreamClient::Result StreamClient::stream(const ProviderConfig& provider, const 
         markStrictToolsRejected(currentRequest.sessionId);
         currentRequest.disablePreferredStrictTools = true;
         try {
-          prepared = adapter->buildRequest(provider, model, currentRequest);
-          if (hooks.beforeSend) hooks.beforeSend(prepared);
+          buildRequest();
         } catch (const std::exception& error) {
           for (const auto& diagnostic : pendingDiagnostics) {
             decoder->appendDiagnostic(diagnostic);

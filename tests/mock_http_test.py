@@ -29,6 +29,12 @@ def _load_zstd():
     name = ctypes.util.find_library("zstd")
     if name:
         candidates.append(name)
+    for name in ("zstd.dll", "libzstd.dll"):
+        candidates.append(name)
+    for vcpkg_root in (os.environ.get("VCPKG_INSTALLATION_ROOT"), os.environ.get("VCPKG_ROOT")):
+        if vcpkg_root:
+            candidates.append(os.path.join(
+                vcpkg_root, "installed", "x64-windows", "bin", "zstd.dll"))
     # Homebrew's zstd is keg-only on macOS, so find_library() often misses it.
     for prefix in ("/opt/homebrew/opt/zstd/lib", "/usr/local/opt/zstd/lib",
                    "/opt/homebrew/lib", "/usr/local/lib"):
@@ -721,6 +727,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._handle_mistral(data)
         elif path == "/pi-messages/messages":
             self._handle_pi_messages(data)
+        elif path == "/pi-messages-debug/messages":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if query.get("debug") != ["1"]:
+                fail(f"pi-messages debug: missing debug=1 query in {self.path!r}")
+            self._handle_pi_messages(data)
+        elif path == "/pi-messages-payload/messages":
+            if self.headers.get("Authorization") != "Bearer test-pi-messages-key":
+                fail(f"pi-messages payload: bad auth {self.headers.get('Authorization')!r}")
+            if data.get("rewritten") is not True:
+                fail(f"pi-messages payload: onPayload rewrite missing {data!r}")
+            if (data.get("options") or {}).get("payloadRewrite") != "yes":
+                fail(f"pi-messages payload: options rewrite missing {data!r}")
+            self._send_sse([
+                'data: {"type":"start"}\n\n',
+                'data: {"type":"text_start","contentIndex":0}\n\n',
+                'data: {"type":"text_delta","contentIndex":0,"delta":"rewritten"}\n\n',
+                'data: {"type":"text_end","contentIndex":0,"content":"rewritten"}\n\n',
+                'data: {"type":"done","reason":"stop","usage":{"input":2,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":3}}\n\n',
+                "data: [DONE]\n\n",
+            ])
         elif path == "/pi-messages-error/messages":
             if self.headers.get("Authorization") != "Bearer test-pi-messages-key":
                 fail(f"pi-messages error: bad auth {self.headers.get('Authorization')!r}")

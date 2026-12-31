@@ -27,6 +27,8 @@ done
 if [ "$UNINSTALL" -eq 1 ]; then
   rm -f "$PREFIX/bin/pi-cpp"
   rm -f "$PREFIX/share/pi-cpp/install.sh"
+  rm -rf "$PREFIX/libexec/pi-cpp"
+  rm -rf "$PREFIX/share/doc/pi-cpp"
   echo "Removed pi-cpp from $PREFIX"
   exit 0
 fi

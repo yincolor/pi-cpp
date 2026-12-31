@@ -496,11 +496,12 @@ class BashTool : public Tool {
       }
     }
     structured.set("exit_code", static_cast<int64_t>(exitStatus));
-    const double wallSeconds =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - startedAt)
-            .count() /
-        1000.0;
+    // Upstream rounds to 0.1s precision: Math.round(ms / 100) / 10.
+    const double elapsedMs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - startedAt)
+                                 .count() /
+                             1000.0;
+    const double wallSeconds = std::round(elapsedMs / 100.0) / 10.0;
     structured.set("wall_time_seconds", wallSeconds);
     result.structuredContent = std::move(structured);
     return result;

@@ -109,6 +109,12 @@ struct RuntimeConfig {
   NoticesConfig notices;
   // Global-only because each cache-warming refresh costs money.
   std::string cacheWarming = "idle";
+  // Changelog/onboarding state (upstream settings-manager fields).
+  bool collapseChangelog = false;
+  std::string lastChangelogVersion;
+  bool radiusIntroShown = false;
+  std::map<std::string, std::string> extensionChangelogVersions;
+  std::vector<PackageChangelogEntry> extensionChangelogs;
   struct CompactionModelOverride {
     std::optional<int64_t> reserveTokens;
     std::optional<int64_t> keepRecentTokens;

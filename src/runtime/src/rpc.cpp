@@ -384,6 +384,12 @@ class CoreCodemodeTool final : public pi::agent::Tool {
 };
 
 class RpcServer {
+  struct PendingPromptRun {
+    std::optional<Json> id;
+    pi::agent::AgentMessage message;
+    uint64_t sessionGeneration = 0;
+  };
+
  public:
   explicit RpcServer(detail::RuntimeConfig config, detail::CliOptions cliOptions = {})
       : config_(std::move(config)), cliOptions_(std::move(cliOptions)) {
@@ -675,6 +681,8 @@ class RpcServer {
       inputLines_.clear();
       deferredLines_.clear();
       postedTasks_.clear();
+      pendingPromptRuns_.clear();
+      sessionGeneration_ = 0;
       runReadyArmed_ = false;
       cacheWarmingLoopActive_.store(true);
     }
@@ -682,11 +690,12 @@ class RpcServer {
     // extension command workers even while stdin is idle. The command loop
     // remains the only thread that mutates runtime state.
     std::thread inputThread([this]() {
-      auto pushLine = [this](std::string line) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+      auto pushLines = [this](std::vector<std::string> lines, bool eof) {
+        if (lines.empty() && !eof) return;
         {
           std::lock_guard<std::mutex> lock(loopMutex_);
-          inputLines_.push_back(std::move(line));
+          for (auto& line : lines) inputLines_.push_back(std::move(line));
+          if (eof) inputEof_ = true;
         }
         loopCv_.notify_all();
       };
@@ -700,14 +709,18 @@ class RpcServer {
 #endif
         if (bytes > 0) {
           buffer.append(chunk, static_cast<size_t>(bytes));
+          std::vector<std::string> lines;
           size_t start = 0;
           for (;;) {
             size_t newline = buffer.find('\n', start);
             if (newline == std::string::npos) break;
-            pushLine(buffer.substr(start, newline - start));
+            std::string line = buffer.substr(start, newline - start);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(std::move(line));
             start = newline + 1;
           }
           buffer.erase(0, start);
+          pushLines(std::move(lines), false);
         } else if (bytes == 0) {
           break;
         } else {
@@ -715,19 +728,21 @@ class RpcServer {
           break;
         }
       }
-      if (!buffer.empty()) pushLine(std::move(buffer));
-      {
-        std::lock_guard<std::mutex> lock(loopMutex_);
-        inputEof_ = true;
+      std::vector<std::string> tailLines;
+      if (!buffer.empty()) {
+        if (buffer.back() == '\r') buffer.pop_back();
+        tailLines.push_back(std::move(buffer));
       }
-      loopCv_.notify_all();
+      pushLines(std::move(tailLines), true);
     });
 
     for (;;) {
       std::function<void()> task;
       std::string line;
+      PendingPromptRun pendingPrompt;
       bool haveTask = false;
       bool haveLine = false;
+      bool havePendingPrompt = false;
       bool eof = false;
       {
         std::unique_lock<std::mutex> lock(loopMutex_);
@@ -735,7 +750,10 @@ class RpcServer {
           return !postedTasks_.empty() ||
                  (!extensionBarrierActive_ && pendingPromptPrepCount_ == 0 &&
                   !deferredLines_.empty()) ||
-                 !inputLines_.empty() || inputEof_;
+                 !inputLines_.empty() ||
+                 (!extensionBarrierActive_ && pendingPromptPrepCount_ == 0 &&
+                  !pendingPromptRuns_.empty()) ||
+                 inputEof_;
         });
         if (!postedTasks_.empty()) {
           task = std::move(postedTasks_.front());
@@ -756,6 +774,11 @@ class RpcServer {
             line = std::move(candidate);
             haveLine = true;
           }
+        } else if (!extensionBarrierActive_ && pendingPromptPrepCount_ == 0 &&
+                   !pendingPromptRuns_.empty()) {
+          pendingPrompt = std::move(pendingPromptRuns_.front());
+          pendingPromptRuns_.pop_front();
+          havePendingPrompt = true;
         } else if (inputEof_) {
           eof = true;
         }
@@ -766,6 +789,10 @@ class RpcServer {
       }
       if (haveLine) {
         handleLine(line);
+        continue;
+      }
+      if (havePendingPrompt) {
+        executePendingPromptRun(std::move(pendingPrompt));
         continue;
       }
       if (eof) break;
@@ -2767,17 +2794,18 @@ class RpcServer {
     int millis = 0;
     const char* dot = std::strchr(iso.c_str(), '.');
     if (dot) {
-      int fraction = 0;
-      if (std::sscanf(dot + 1, "%3d", &fraction) == 1) {
-        int digits = 0;
-        for (const char* p = dot + 1; *p >= '0' && *p <= '9'; ++p) ++digits;
-        millis = fraction;
-        for (int i = digits; i < 3; ++i) millis *= 10;
-        if (digits > 3) {
-          int divisor = 1;
-          for (int i = 0; i < digits - 3; ++i) divisor *= 10;
-          millis = fraction / divisor;
+      const char* p = dot + 1;
+      int digits = 0;
+      while (*p >= '0' && *p <= '9') {
+        if (digits < 3) {
+          millis = millis * 10 + (*p - '0');
+          ++digits;
         }
+        ++p;
+      }
+      while (digits < 3) {
+        millis *= 10;
+        ++digits;
       }
     }
     // Days from civil date (Howard Hinnant's algorithm), UTC.
@@ -5625,6 +5653,9 @@ class RpcServer {
       if (const Json* value = options->find("identity"); value && value->isObject()) {
         out.request.identity = *value;
       }
+      if (const Json* value = options->find("debug"); value && value->isBool()) {
+        out.request.debug = value->asBool();
+      }
       if (const Json* value = options->find("thinkingBudgets"); value && value->isObject()) {
         for (const auto& kv : value->asObject()) {
           if (kv.second.isNumber()) {
@@ -6374,8 +6405,31 @@ class RpcServer {
     emitSuccess(id, "get_state", &data);
   }
 
+  void appendChangelogSettings(Json& data) const {
+    data.set("collapseChangelog", config_.collapseChangelog);
+    data.set("lastChangelogVersion", config_.lastChangelogVersion);
+    data.set("radiusIntroShown", config_.radiusIntroShown);
+    Json versions = Json::object();
+    for (const auto& kv : config_.extensionChangelogVersions) {
+      versions.set(kv.first, kv.second);
+    }
+    data.set("extensionChangelogVersions", std::move(versions));
+    Json changelogs = Json::array();
+    for (const auto& entry : config_.extensionChangelogs) {
+      Json item = Json::object();
+      item.set("key", entry.key);
+      item.set("name", entry.name);
+      item.set("version", entry.version);
+      item.set("changelogPath", entry.changelogPath);
+      changelogs.push(std::move(item));
+    }
+    data.set("extensionChangelogs", std::move(changelogs));
+  }
+
   void handleGetUiSettings(const std::optional<Json>& id) {
     Json data = Json::object();
+    appendChangelogSettings(data);
+    data.set("sessionDir", config_.sessionDir);
     data.set("cacheWarming", config_.cacheWarming);
     {
       Json notices = Json::object();
@@ -6613,6 +6667,7 @@ class RpcServer {
 
   Json settingsSummary() const {
     Json data = Json::object();
+    appendChangelogSettings(data);
     data.set("cwd", config_.cwd);
     data.set("agentDir", config_.agentDir);
     data.set("sessionDir", config_.sessionDir);
@@ -7211,8 +7266,9 @@ class RpcServer {
     // handed to the command loop. The prep barrier keeps queued RPC commands
     // out until that start is sealed, even while hooks run.
     struct PrepBarrierGuard {
-      RpcServer* self;
+      RpcServer* self = nullptr;
       ~PrepBarrierGuard() {
+        if (!self) return;
         {
           std::lock_guard<std::mutex> lock(self->loopMutex_);
           --self->pendingPromptPrepCount_;
@@ -7227,7 +7283,8 @@ class RpcServer {
         ++pendingPromptPrepCount_;
       }
       loopCv_.notify_all();
-      prepBarrier = std::make_unique<PrepBarrierGuard>(PrepBarrierGuard{this});
+      prepBarrier = std::make_unique<PrepBarrierGuard>();
+      prepBarrier->self = this;
     }
 
     std::string text;
@@ -7292,13 +7349,17 @@ class RpcServer {
       }
       text = expandInput(rawInput);
       auto images = parseImages(command);
-      const bool busy = [&]() {
+      bool busy = [&]() {
         std::lock_guard<std::mutex> lock(runMutex_);
         return running_ || agent_->isStreaming();
       }();
       std::string behavior;
       if (const Json* value = command.find("streamingBehavior"); value && value->isString()) {
         behavior = value->asString();
+      }
+      if (!busy) {
+        std::lock_guard<std::mutex> loopLock(loopMutex_);
+        busy = !pendingPromptRuns_.empty();
       }
       if (busy) {
         if (behavior == "steer") {
@@ -7362,33 +7423,45 @@ class RpcServer {
 
   void startPromptRun(const std::optional<Json>& id, AgentMessage message,
                       std::shared_ptr<std::promise<void>> startedSignal = nullptr) {
-    if (runThread_.joinable()) runThread_.join();
+    // Upstream starts session.prompt() without blocking command handling: the
+    // prompt yields while preflight runs, so commands from the same stdin batch
+    // (steer, abort, switch_session, ...) are handled before the run starts.
+    // Enqueue the run start behind already-readable input lines to reproduce
+    // that ordering on the command loop. `sessionGeneration_` invalidates the
+    // pending run if a session replacement happens first.
     {
-      std::lock_guard<std::mutex> lock(runMutex_);
-      running_ = true;
+      std::lock_guard<std::mutex> lock(loopMutex_);
+      pendingPromptRuns_.push_back(PendingPromptRun{id, std::move(message), sessionGeneration_});
     }
-    // Seal the initial steering poll here, on the command thread. Upstream
-    // runs the poll inside the prompt's microtask chain, so it is always
-    // ordered before the next queued input; sealing it here gives pi-cpp the
-    // same guarantee without depending on the run thread's scheduling.
-    const pi::agent::Agent::InitialQueued initialQueued = agent_->takeInitialSteering();
-    Json data = Json::object();
-    data.set("disposition", "started");
-    emitSuccess(id, "prompt", &data);
-    // Start the run before waiting. Once the run reaches its first model
-    // request it resolves the handshake, and the command loop resumes with
-    // the run's initial events and steering poll already ordered before the
-    // next queued command (upstream gets the same guarantee from its single
-    // microtask chain).
-    armRunReady();
-    startRunThread(message, initialQueued);
+    loopCv_.notify_all();
     if (startedSignal) {
       try {
         startedSignal->set_value();
       } catch (...) {
       }
     }
-    awaitRunReady();
+  }
+
+  void executePendingPromptRun(PendingPromptRun pending) {
+    if (pending.sessionGeneration != sessionGeneration_) {
+      Json data = Json::object();
+      data.set("disposition", "started");
+      emitSuccess(pending.id, "prompt", &data);
+      return;
+    }
+    if (runThread_.joinable()) runThread_.join();
+    {
+      std::lock_guard<std::mutex> lock(runMutex_);
+      running_ = true;
+    }
+    // Seal the initial steering poll on the command thread when the run starts.
+    // Input lines from the same batch have been handled first, matching
+    // upstream's preflight yield before the run's initial steering poll.
+    const pi::agent::Agent::InitialQueued initialQueued = agent_->takeInitialSteering();
+    Json data = Json::object();
+    data.set("disposition", "started");
+    emitSuccess(pending.id, "prompt", &data);
+    startRunThread(pending.message, initialQueued);
   }
 
   void handleExtensionCommandPrompt(const std::optional<Json>& id,
@@ -7543,10 +7616,9 @@ class RpcServer {
       std::lock_guard<std::mutex> lock(runMutex_);
       waitForRun = running_;
     }
-    // Upstream `session.abort()` lets a scheduled run start, cancels the run
-    // once agent_start arrives, and then waits for it to settle. pi-cpp keeps
-    // the same observable sequence: a run is never cancelled silently before
-    // it starts, so clients always get agent_start and agent_settled.
+    // Upstream `session.abort()` is a no-op when no run is active: a prompt
+    // still waiting in preflight can start afterwards and is not cancelled.
+    // Once a run is active, abort cancels it and waits for settlement.
     if (waitForRun) {
       fullAbortRequested_.store(true);
       retryCancelRequested_.store(true);
@@ -8246,6 +8318,22 @@ class RpcServer {
         }
       }
     }
+    if (const Json* value = patch->find("collapseChangelog"); value && !value->isBool()) {
+      return fail("Invalid collapseChangelog setting");
+    }
+    if (const Json* value = patch->find("lastChangelogVersion");
+        value && !value->isString()) {
+      return fail("Invalid lastChangelogVersion setting");
+    }
+    if (const Json* value = patch->find("radiusIntroShown"); value && !value->isBool()) {
+      return fail("Invalid radiusIntroShown setting");
+    }
+    if (const Json* value = patch->find("extensionChangelogVersions"); value) {
+      if (!value->isObject()) return fail("Invalid extensionChangelogVersions setting");
+      for (const auto& kv : value->asObject()) {
+        if (!kv.second.isString()) return fail("Invalid extensionChangelogVersions setting");
+      }
+    }
     if (const Json* value = patch->find("cacheWarming"); value) {
       if (!value->isString() || (value->asString() != "off" &&
                                  value->asString() != "streaming" &&
@@ -8390,6 +8478,24 @@ class RpcServer {
     if (const Json* warnings = section("warnings")) {
       for (const auto& kv : warnings->asObject()) {
         if (kv.second.isBool()) config_.warnings[kv.first] = kv.second.asBool();
+      }
+    }
+    if (const Json* value = patch->find("collapseChangelog"); value && value->isBool()) {
+      config_.collapseChangelog = value->asBool();
+    }
+    if (const Json* value = patch->find("lastChangelogVersion");
+        value && value->isString()) {
+      config_.lastChangelogVersion = value->asString();
+    }
+    if (const Json* value = patch->find("radiusIntroShown"); value && value->isBool()) {
+      config_.radiusIntroShown = value->asBool();
+    }
+    if (const Json* versions = patch->find("extensionChangelogVersions");
+        versions && versions->isObject()) {
+      for (const auto& kv : versions->asObject()) {
+        if (kv.second.isString()) {
+          config_.extensionChangelogVersions[kv.first] = kv.second.asString();
+        }
       }
     }
     if (const Json* value = effectivePatch.find("cacheWarming"); value && value->isString()) {
@@ -8617,6 +8723,13 @@ class RpcServer {
 
   void applySessionReplacement(pi::session::SessionStore&& loaded, const std::string& file,
                                const std::string& reason = "switch") {
+    // Pending prompts belong to the old session; replacing the session makes
+    // their deferred starts stale, mirroring upstream teardown of the old
+    // session runtime. They still emit their accepted prompt response.
+    {
+      std::lock_guard<std::mutex> lock(loopMutex_);
+      ++sessionGeneration_;
+    }
     emitSessionLifecycle("session_shutdown", reason);
     session_ = std::make_unique<pi::session::SessionStore>(std::move(loaded));
     sessionFile_ = file;
@@ -10663,6 +10776,8 @@ class RpcServer {
   std::deque<std::string> inputLines_;
   std::deque<std::string> deferredLines_;
   std::deque<std::function<void()>> postedTasks_;
+  std::deque<PendingPromptRun> pendingPromptRuns_;
+  uint64_t sessionGeneration_ = 0;
   bool inputEof_ = false;
   std::atomic<bool> loopStopping_{false};
   bool runReadyArmed_ = false;

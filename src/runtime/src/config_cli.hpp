@@ -12,6 +12,8 @@ struct ConfigResource {
   std::string type;    // "extensions" | "skills" | "prompts" | "themes"
   std::string path;    // absolute path of the resource
   std::string display; // human readable label
+  std::string source;  // non-empty when the resource belongs to a configured package
+  std::string relativePath;  // package-relative path for package resources
   bool enabled = true;
   bool fromSettings = false;  // listed because it is configured in settings.json
 };

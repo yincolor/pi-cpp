@@ -838,7 +838,18 @@ struct McpHost::Connection {
         *outError = streamFailure;
         return false;
       }
-      if (expectResponse) {
+      const McpOAuthChallenge parsedChallenge =
+          config.oauthEnabled
+              ? parseMcpWwwAuthenticate(headerValue(httpResult.headers, "www-authenticate"))
+              : McpOAuthChallenge{};
+      const bool scopeChallenge =
+          config.oauthEnabled && parsedChallenge.error == "insufficient_scope" &&
+          httpResult.status == 403;
+      // OAuth challenges (including 403 insufficient_scope responses that also carry a
+      // JSON-RPC error object) must be handled before surfacing the JSON-RPC error.
+      const bool oauthChallengeDue =
+          config.oauthEnabled && (httpResult.status == 401 || scopeChallenge) && !refreshedAfter401;
+      if (expectResponse && !oauthChallengeDue) {
         if (found) {
           if (rpcError) {
             *outError = rpcErrorMessage;
@@ -888,16 +899,12 @@ struct McpHost::Connection {
             }
           }
         }
-      } else {
+      } else if (!expectResponse && !oauthChallengeDue) {
         if (httpResult.status >= 200 && httpResult.status < 300) return true;
       }
 
       if (config.oauthEnabled) {
-        const McpOAuthChallenge parsedChallenge =
-            parseMcpWwwAuthenticate(headerValue(httpResult.headers, "www-authenticate"));
-        const bool scopeChallenge =
-            parsedChallenge.error == "insufficient_scope" && httpResult.status == 403;
-        if ((httpResult.status == 401 || scopeChallenge) && !refreshedAfter401) {
+        if (oauthChallengeDue) {
           refreshedAfter401 = true;
           oauthChallenge = parsedChallenge;
           std::string refreshedToken;

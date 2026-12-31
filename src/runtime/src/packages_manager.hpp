@@ -41,11 +41,19 @@ struct PackageListEntry {
   bool filtered = false;
 };
 
+struct PackageChangelogEntry {
+  std::string key;
+  std::string name;
+  std::string version;
+  std::string changelogPath;
+};
+
 struct PackageManagerResolution {
   std::vector<PackageListEntry> packages;
   std::vector<std::string> extensionPaths;
   std::vector<std::string> skillPaths;
   std::vector<std::string> promptPaths;
+  std::vector<PackageChangelogEntry> changelogs;
   std::vector<std::string> diagnostics;
 };
 
@@ -86,6 +94,27 @@ PackageManagerResolution resolveConfiguredPackages(
 
 std::vector<PackageListEntry> listConfiguredPackages(
     const std::vector<PackageSourceConfig>& configured, const PackageManagerOptions& options);
+
+// One configurable resource inside an installed package (for `pi config`).
+struct PackageResourceStatus {
+  std::string type;
+  std::string path;
+  std::string relativePath;
+  std::string display;
+  bool enabled = true;
+};
+
+// Lists resources of an installed package with their effective filter state.
+// Missing/uninstalled packages yield an empty list.
+std::vector<PackageResourceStatus> listPackageResources(
+    const PackageSourceConfig& cfg, const PackageManagerOptions& options);
+
+// Adds an explicit enable/disable pattern for a package resource to the
+// matching `packages` entry in settings.json, preserving other fields.
+bool setPackageResourceEnabled(const std::filesystem::path& settingsPath,
+                               const std::string& source, const std::string& type,
+                               const std::string& resourceRelativePath, bool enabled,
+                               std::string* error = nullptr);
 
 bool installPackageSource(const std::string& source, bool localScope,
                           const PackageManagerOptions& options, std::string* error);

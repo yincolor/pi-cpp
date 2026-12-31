@@ -63,6 +63,13 @@ struct StreamRequest {
   std::string azureResourceName;
   std::string azureApiVersion;
   std::string azureDeploymentName;
+  // Enables provider-side request rewrite diagnostics for pi-messages
+  // (`?debug=1` query parameter, upstream StreamOptions.debug).
+  bool debug = false;
+  // Request-level payload hook (upstream StreamOptions.onPayload). Receives
+  // the assembled provider payload and model; returning a value replaces the
+  // serialized request body, returning nullopt leaves it unchanged.
+  std::function<std::optional<Json>(const Json&, const Model&)> onPayload;
 };
 
 struct StreamEvent {

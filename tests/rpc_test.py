@@ -492,7 +492,17 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 send_text("paste ok")
                 return
             if "TUI_MARKDOWN" in last_user:
-                send_text("# Markdown Heading\n\n- bullet item\n\n```\ncode sample\n```\n\n**bold** and `inline`")
+                send_text(
+                    "# Markdown Heading\n\n"
+                    "- bullet item\n"
+                    "  - nested bullet\n"
+                    "1. ordered one\n\n"
+                    "> quoted text\n\n"
+                    "```\ncode sample\n```\n\n"
+                    "*italic* and **bold** and `inline`\n\n"
+                    "[OpenAI](https://example.com/docs)\n\n"
+                    "| Name | Value |\n| --- | --- |\n| Alpha | Beta |"
+                )
                 return
             if "CFG_TOOL_PROBE" in last_user:
                 send_text("cfg probe done")
@@ -1093,24 +1103,26 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 # Delay the first chunk so the queued commands of the
                 # async-queue fixture are handled before the stream starts.
                 time.sleep(2.0)
-                self.wfile.write(
-                    sse_chunk(
-                        {
-                            "id": "slow-1",
-                            "choices": [
-                                {"index": 0, "delta": {"content": "slow "}, "finish_reason": None}
-                            ],
-                        }
+                try:
+                    self.wfile.write(
+                        sse_chunk(
+                            {
+                                "id": "slow-1",
+                                "choices": [
+                                    {"index": 0, "delta": {"content": "slow "}, "finish_reason": None}
+                                ],
+                            }
+                        )
                     )
-                )
-                self.wfile.flush()
-                for _ in range(80):
-                    time.sleep(0.05)
-                    try:
+                    self.wfile.flush()
+                    # Keep the stream open long enough that abort always wins;
+                    # the client closes the socket on abort, ending the loop quickly.
+                    for _ in range(400):
+                        time.sleep(0.05)
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        return
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
                 return
 
             if "TOOLBADARGS" in last_user:
@@ -2846,12 +2858,19 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 return
             if method == "tools/call":
                 if auth == "Bearer step-access-1":
-                    self.send_response(401)
+                    # Real servers return HTTP 403 with a JSON-RPC error body plus an
+                    # OAuth insufficient_scope challenge. The challenge must be handled
+                    # before the JSON-RPC error is surfaced.
+                    payload = json.dumps({"jsonrpc": "2.0", "id": rid, "error": {
+                        "code": -32003, "message": "Insufficient scope"}}).encode()
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
                     self.send_header("WWW-Authenticate",
                                      f'Bearer error="insufficient_scope", scope="write", resource_metadata="{origin}/.well-known/oauth-protected-resource{path}"')
-                    self.send_header("Content-Length", "0")
+                    self.send_header("Content-Length", str(len(payload)))
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    self.wfile.write(payload)
                     self.close_connection = True
                     return
                 send_json({"jsonrpc": "2.0", "id": rid, "result": {
@@ -3866,13 +3885,20 @@ def test_basic_rpc(binary: str, server: MockServer) -> None:
         ).encode("utf-8"))
         response, records = rpc.wait_response("14")
         check(response.get("success") is True, "pipelined abort success")
+        deadline = time.time() + 5.0
+        settled = [r for r in records if r.get("type") == "agent_settled"]
+        while not settled and time.time() < deadline:
+            record = rpc.next_record(max(0.05, deadline - time.time()))
+            records.append(record)
+            if record.get("type") == "agent_settled":
+                settled = [record]
         check(
             any(r.get("type") == "agent_start" for r in records),
             "pipelined abort did not stop the run from starting",
         )
         check(
-            any(r.get("type") == "agent_settled" for r in records),
-            "pipelined abort run emitted agent_settled",
+            len(settled) == 1 and settled[0].get("aborted") is False,
+            f"pipelined abort run settled normally: {settled!r}",
         )
         rpc.send({"id": "15", "type": "get_messages"})
         response, _ = rpc.wait_response("15")
@@ -3946,10 +3972,10 @@ def test_prompt_initial_steering_order(binary: str, server: MockServer) -> None:
             and "ORDER_STEER" in (r.get("steering") or []))
         check(prompt_response_at >= 0 and agent_start_index > prompt_response_at,
               f"prompt response must precede agent_start: {records!r}")
-        check(agent_start_index >= 0 and steer_response_at > agent_start_index,
-              f"steer command handled before run start: {records!r}")
-        check(queue_update_at > agent_start_index,
-              f"steer queue_update preceded run start: {records!r}")
+        check(agent_start_index >= 0 and steer_response_at < agent_start_index,
+              f"steer response must precede run start: {records!r}")
+        check(agent_start_index >= 0 and queue_update_at < agent_start_index,
+              f"steer queue_update must precede run start: {records!r}")
 
         bodies = server.request_bodies[before:]
         user_texts = [
@@ -3957,18 +3983,16 @@ def test_prompt_initial_steering_order(binary: str, server: MockServer) -> None:
              if isinstance(m, dict) and m.get("role") == "user"]
             for body in bodies
         ]
-        check(len(user_texts) >= 2, f"expected two model requests, got {user_texts!r}")
+        check(len(user_texts) == 1, f"expected one model request, got {user_texts!r}")
         if user_texts:
-            check(user_texts[0] == ["ORDER_BASE"],
-                  f"first request must exclude pipelined steer: {user_texts[0]!r}")
-        if len(user_texts) >= 2:
-            check(user_texts[1] == ["ORDER_BASE", "ORDER_STEER"],
-                  f"second request must carry queued steer: {user_texts[1]!r}")
+            check(user_texts[0] == ["ORDER_BASE", "ORDER_STEER"],
+                  f"first request must include pipelined steer: {user_texts[0]!r}")
     finally:
         rpc.close()
 
-    # 2) Pipelined prompt + abort in one write: the run starts, announces itself
-    #    and settles (aborted), and the abort response follows the settlement.
+    # 2) Pipelined prompt + abort in one write: the abort is handled while the
+    #    run is still idle, so it is a no-op. The run starts normally and needs
+    #    a later abort to stop it.
     rpc = RpcProc(
         binary, agent_dir, work_dir, no_session=True,
         extra_args=["--approve", "--no-extensions", "--no-mcp"],
@@ -3983,7 +4007,8 @@ def test_prompt_initial_steering_order(binary: str, server: MockServer) -> None:
         deadline = time.time() + 5.0
         while time.time() < deadline and not (
             any(r.get("type") == "response" and r.get("id") == "abort-a" for r in records)
-            and any(r.get("type") == "agent_settled" for r in records)
+            and any(r.get("type") == "response" and r.get("id") == "abort-p" for r in records)
+            and any(r.get("type") == "agent_start" for r in records)
         ):
             records.append(rpc.next_record(max(0.05, deadline - time.time())))
         check(time.time() - started < 4.0,
@@ -3995,14 +4020,34 @@ def test_prompt_initial_steering_order(binary: str, server: MockServer) -> None:
         ), f"prompt response missing: {records!r}")
         check(any(r.get("type") == "agent_start" for r in records),
               f"pipelined abort run did not emit agent_start: {records!r}")
-        settled = [r for r in records if r.get("type") == "agent_settled"]
-        check(len(settled) == 1 and settled[0].get("aborted") is True,
-              f"pipelined abort run did not settle as aborted: {settled!r}")
+        check(not any(r.get("type") == "agent_settled" for r in records),
+              f"pipelined abort should be a no-op: {records!r}")
         check(any(
             r.get("type") == "response" and r.get("id") == "abort-a"
             and r.get("success") is True
             for r in records
         ), f"abort response missing: {records!r}")
+
+        rpc.send({"id": "abort-b", "type": "abort"})
+        deadline = time.time() + 5.0
+        settled = []
+        while time.time() < deadline and not (
+            settled and any(
+                r.get("type") == "response" and r.get("id") == "abort-b"
+                for r in records
+            )
+        ):
+            record = rpc.next_record(max(0.05, deadline - time.time()))
+            records.append(record)
+            if record.get("type") == "agent_settled":
+                settled.append(record)
+        check(len(settled) == 1 and settled[0].get("aborted") is True,
+              f"follow-up abort did not settle run as aborted: {settled!r}")
+        check(any(
+            r.get("type") == "response" and r.get("id") == "abort-b"
+            and r.get("success") is True
+            for r in records
+        ), f"follow-up abort response missing: {records!r}")
 
         rpc.send({"id": "abort-m", "type": "get_messages"})
         response, _ = rpc.wait_response("abort-m")
@@ -6871,6 +6916,7 @@ import { streamSimple as aiStreamSimple } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { X509Certificate } from "node:crypto";
 
 export default function piExtension(pi: ExtensionAPI) {
   pi.registerTool({
@@ -7014,6 +7060,85 @@ export default function piExtension(pi: ExtensionAPI) {
       return "ABORT_DONE";
     },
   });
+  pi.registerCommand("pecrypto", {
+    description: "webcrypto asymmetric test",
+    async handler(args, ctx) {
+      try {
+      const subtle = globalThis.crypto.subtle;
+      const enc = new TextEncoder();
+      const data = enc.encode("webcrypto-test");
+      const badData = enc.encode("webcrypto-bad");
+      const ecdsa = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+      const esig = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, ecdsa.privateKey, data);
+      const ever = await subtle.verify({ name: "ECDSA", hash: "SHA-256" }, ecdsa.publicKey, esig, data);
+      const ebad = await subtle.verify({ name: "ECDSA", hash: "SHA-256" }, ecdsa.publicKey, esig, badData);
+      const spki = await subtle.exportKey("spki", ecdsa.publicKey);
+      const imported = await subtle.importKey("spki", spki, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]);
+      const eimp = await subtle.verify({ name: "ECDSA", hash: "SHA-256" }, imported, esig, data);
+      const ecdh1 = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+      const ecdh2 = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+      const b1 = Buffer.from(await subtle.deriveBits({ name: "ECDH", public: ecdh2.publicKey }, ecdh1.privateKey, 256));
+      const b2 = Buffer.from(await subtle.deriveBits({ name: "ECDH", public: ecdh1.publicKey }, ecdh2.privateKey, 256));
+      const rsa = await subtle.generateKey({ name: "RSA-PSS", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+      const rsig = await subtle.sign({ name: "RSA-PSS", saltLength: 32 }, rsa.privateKey, data);
+      const rver = await subtle.verify({ name: "RSA-PSS", saltLength: 32 }, rsa.publicKey, rsig, data);
+      const rbad = await subtle.verify({ name: "RSA-PSS", saltLength: 32 }, rsa.publicKey, rsig, badData);
+      const pk1 = await subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+      const psig = await subtle.sign({ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, pk1.privateKey, data);
+      const pver = await subtle.verify({ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, pk1.publicKey, psig, data);
+      const pbad = await subtle.verify({ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, pk1.publicKey, psig, badData);
+      const certPath = path.join(ctx.cwd, "x509_cert.pem");
+      const keyPath = path.join(ctx.cwd, "x509_key.pem");
+      const pubPath = path.join(ctx.cwd, "x509_pub.pem");
+      let x509 = "false:false:false:false:false:false:false";
+      if (fs.existsSync(certPath)) {
+        const cert = new X509Certificate(fs.readFileSync(certPath));
+        const key = fs.readFileSync(keyPath);
+        const pub = fs.readFileSync(pubPath);
+        const rawOk = Buffer.isBuffer(cert.raw) && cert.raw.length > 0;
+        const fieldsOk = cert.subject.includes("CN=pi-cpp-test.example") &&
+          cert.issuer.includes("CN=pi-cpp-test.example") &&
+          cert.serialNumber.length > 0 &&
+          cert.fingerprint.length === 59 && cert.fingerprint256.length === 95 &&
+          cert.subjectAltName.includes("DNS:pi-cpp-test.example") &&
+          cert.subjectAltName.includes("IP Address:127.0.0.1") &&
+          cert.subjectAltName.includes("email:test@example.com") &&
+          cert.toString().includes("BEGIN CERTIFICATE");
+        const checksOk = cert.checkHost("pi-cpp-test.example") === true &&
+          cert.checkHost("wrong.example") === false &&
+          cert.checkEmail("test@example.com") === true &&
+          cert.checkIP("127.0.0.1") === true &&
+          cert.checkIP("127.0.0.2") === false;
+        const keysOk = cert.checkPrivateKey(key) === true &&
+          cert.verify(pub) === true &&
+          cert.checkIssued(cert) === true;
+        x509 = [rawOk, fieldsOk, checksOk, keysOk].join(":");
+      }
+      fs.writeFileSync(path.join(ctx.cwd, "crypto_result.txt"),
+        "CRYPTO:" + [ever, ebad, eimp, b1.equals(b2), rver, rbad, pver, pbad].join(":") + "|X509:" + x509);
+      return "CRYPTO_DONE";
+      } catch (err) {
+        fs.writeFileSync(path.join(ctx.cwd, "crypto_result.txt"), "CRYPTO_ERR:" + (err && err.stack || err));
+        throw err;
+      }
+    },
+  });
+  pi.registerCommand("piworker", {
+    description: "QuickJS worker test",
+    async handler(args, ctx) {
+      const mod = await import("node:worker_threads");
+      const worker = new mod.Worker(path.join(ctx.cwd, ".pi", "extensions", "pi-ext", "worker.mjs"), { workerData: { base: 5 } });
+      const result = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("worker timeout")), 5000);
+        worker.on("message", (msg) => { clearTimeout(timer); resolve(msg); });
+        worker.on("error", (err) => { clearTimeout(timer); reject(err); });
+        worker.on("online", () => worker.postMessage({ value: 21 }));
+      });
+      await worker.terminate();
+      fs.writeFileSync(path.join(ctx.cwd, "worker_result.txt"), "WORKER:" + JSON.stringify(result));
+      return "WORKER_DONE";
+    },
+  });
   pi.on("session_start", (event, ctx) => {
     fs.writeFileSync(path.join(ctx.cwd, "pi_ext_session.txt"), event.type + ":" + event.reason);
   });
@@ -7025,6 +7150,9 @@ export default function piExtension(pi: ExtensionAPI) {
     extension_source = extension_source.replace("__MOCK_URL__", f"http://127.0.0.1:{server.port}")
     with open(os.path.join(ext_dir, "index.ts"), "w", encoding="utf-8") as handle:
         handle.write(extension_source)
+    with open(os.path.join(ext_dir, "worker.mjs"), "w", encoding="utf-8") as handle:
+        handle.write('import { parentPort, workerData } from "node:worker_threads";\n'
+                     'parentPort.on("message", (msg) => { parentPort.postMessage({ echo: msg.value * 2, base: workerData && workerData.base }); });\n')
 
     rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
                   extra_args=["--approve"])
@@ -7249,6 +7377,47 @@ export default function piExtension(pi: ExtensionAPI) {
                 pass
         check(hook_result == "HOOK:1:0.42:200:no-cache:hooked",
               f"pi ext SDK onPayload/onResponse hooks {hook_result!r}")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", os.path.join(work_dir, "x509_key.pem"),
+                        "-out", os.path.join(work_dir, "x509_cert.pem"),
+                        "-days", "1", "-subj", "/CN=pi-cpp-test.example",
+                        "-addext", "subjectAltName=DNS:pi-cpp-test.example,IP:127.0.0.1,email:test@example.com"],
+                       check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", os.path.join(work_dir, "x509_key.pem"),
+                        "-pubout", "-out", os.path.join(work_dir, "x509_pub.pem")],
+                       check=True, capture_output=True)
+        rpc.send({"id": "px14", "type": "prompt", "message": "/pecrypto"})
+        crypto_result_path = os.path.join(work_dir, "crypto_result.txt")
+        crypto_result = ""
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if os.path.isfile(crypto_result_path):
+                with open(crypto_result_path, encoding="utf-8") as handle:
+                    crypto_result = handle.read()
+                if crypto_result:
+                    break
+            try:
+                rpc.next_record(0.5)
+            except TimeoutError:
+                pass
+        check(crypto_result == "CRYPTO:true:false:true:true:true:false:true:false|X509:true:true:true:true",
+              f"pi ext webcrypto asymmetric/ECDH/X509 result {crypto_result!r}")
+        rpc.send({"id": "px15", "type": "prompt", "message": "/piworker"})
+        worker_result_path = os.path.join(work_dir, "worker_result.txt")
+        worker_result = ""
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            if os.path.isfile(worker_result_path):
+                with open(worker_result_path, encoding="utf-8") as handle:
+                    worker_result = handle.read()
+                if worker_result:
+                    break
+            try:
+                rpc.next_record(0.5)
+            except TimeoutError:
+                pass
+        check(worker_result == 'WORKER:{"echo":42,"base":5}',
+              f"pi ext QuickJS worker result {worker_result!r}")
     finally:
         rpc.close()
         shutil.rmtree(temp, ignore_errors=True)
@@ -11555,12 +11724,12 @@ def test_tui_external_editor_and_commands(binary: str, server: MockServer) -> No
                   f"external editor launch {bytes(output)[-800:]!r}")
             check(wait_for("helloEDITED"), f"edited prompt loaded {bytes(output)[-800:]!r}")
 
-            # /changelog without a CHANGELOG.md matches upstream's empty result.
+            # /changelog reads the embedded CHANGELOG.md (T6/S10).
             os.write(master, b"\x03")
             drain(0.3)
             os.write(master, b"/changelog\r")
-            check(wait_for("No changelog entries found."),
-                  f"/changelog {bytes(output)[-800:]!r}")
+            check(wait_for("What's New") and wait_for("0.1.0"),
+                  f"/changelog {bytes(output)[-1200:]!r}")
             os.write(master, b"/hotkeys\r")
             check(wait_for("Keyboard Shortcuts") and wait_for("ctrl+g"),
                   f"/hotkeys {bytes(output)[-1200:]!r}")
@@ -11610,6 +11779,241 @@ def test_tui_external_editor_and_commands(binary: str, server: MockServer) -> No
             check(wait_for("envEDITED"), f"$VISUAL fallback {bytes(output)[-800:]!r}")
         finally:
             quit_tui(master, proc, drain)
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_changelog_and_settings(binary: str, server: MockServer) -> None:
+    """T6/S10: changelog settings, embedded /changelog, startup notices."""
+    import pty
+
+    temp = tempfile.mkdtemp(prefix="pi-cpp-changelog-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    with open(settings_path, encoding="utf-8") as handle:
+        base_settings = json.load(handle)
+
+    try:
+        # RPC validation and persistence.
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--no-extensions", "--no-mcp"])
+        try:
+            rpc.send({"id": "cl-ui", "type": "get_ui_settings"})
+            response, _ = rpc.wait_response("cl-ui")
+            data = response.get("data", {})
+            check(response.get("success") is True and
+                  data.get("collapseChangelog") is False and
+                  data.get("lastChangelogVersion") == "" and
+                  data.get("radiusIntroShown") is False and
+                  data.get("extensionChangelogVersions") == {} and
+                  isinstance(data.get("extensionChangelogs"), list),
+                  f"changelog ui defaults {response!r}")
+            for rid, patch in (
+                ("cl-bad1", {"collapseChangelog": "yes"}),
+                ("cl-bad2", {"lastChangelogVersion": 1}),
+                ("cl-bad3", {"radiusIntroShown": "yes"}),
+                ("cl-bad4", {"extensionChangelogVersions": []}),
+                ("cl-bad5", {"extensionChangelogVersions": {"x": 1}}),
+            ):
+                rpc.send({"id": rid, "type": "update_settings", "patch": patch})
+                response, _ = rpc.wait_response(rid)
+                check(response.get("success") is False,
+                      f"changelog invalid setting {patch!r}: {response!r}")
+            rpc.send({"id": "cl-good", "type": "update_settings", "patch": {
+                "collapseChangelog": True,
+                "lastChangelogVersion": "0.0.9",
+                "radiusIntroShown": True,
+                "extensionChangelogVersions": {"extpkg": "1.0.0"},
+            }})
+            response, _ = rpc.wait_response("cl-good")
+            data = response.get("data", {})
+            check(response.get("success") is True and
+                  data.get("collapseChangelog") is True and
+                  data.get("lastChangelogVersion") == "0.0.9" and
+                  data.get("radiusIntroShown") is True and
+                  data.get("extensionChangelogVersions") == {"extpkg": "1.0.0"},
+                  f"changelog update summary {response!r}")
+        finally:
+            rpc.close()
+        with open(settings_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        check(saved.get("collapseChangelog") is True and
+              saved.get("lastChangelogVersion") == "0.0.9" and
+              saved.get("radiusIntroShown") is True and
+              saved.get("extensionChangelogVersions") == {"extpkg": "1.0.0"},
+              f"changelog settings persisted {saved!r}")
+
+        def spawn_tui(settings: dict[str, Any], extra_args: list[str]):
+            if settings:
+                with open(settings_path, "w", encoding="utf-8") as handle:
+                    json.dump({**base_settings, **settings}, handle)
+            master, slave = pty.openpty()
+            env = dict(os.environ, TERM="xterm-256color")
+            proc = subprocess.Popen(
+                [binary, "--agent-dir", agent_dir, "--no-session", "--no-mcp"] +
+                extra_args,
+                cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave,
+                close_fds=True)
+            os.close(slave)
+            output = bytearray()
+
+            def drain(seconds: float = 0.15) -> None:
+                deadline = time.time() + seconds
+                while time.time() < deadline:
+                    ready, _, _ = select.select([master], [], [], 0.05)
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    output.extend(chunk)
+
+            def wait_for(text: str, timeout: float = 10.0) -> bool:
+                deadline = time.time() + timeout
+                while time.time() < deadline:
+                    drain(0.1)
+                    if text in output.decode("utf-8", "replace"):
+                        return True
+                return False
+
+            return master, proc, output, drain, wait_for
+
+        def quit_tui(master, proc, drain) -> None:
+            try:
+                os.write(master, b"\x1b")
+                drain(0.2)
+                os.write(master, b"\x03")
+                drain(0.2)
+                os.write(master, b"\x03")
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            check(proc.returncode == 0, f"TUI changelog exit {proc.returncode}")
+
+        # Expanded startup What's New.
+        master, proc, output, drain, wait_for = spawn_tui({
+            "lastChangelogVersion": "0.0.9",
+            "collapseChangelog": False,
+        }, ["--no-extensions"])
+        try:
+            check(wait_for("What's New") and wait_for("0.1.0"),
+                  f"startup changelog {bytes(output)[-1600:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+        with open(settings_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        check(saved.get("lastChangelogVersion") == "0.1.0",
+              f"startup changelog persisted version {saved!r}")
+
+        # Up-to-date version does not show startup What's New.
+        master, proc, output, drain, wait_for = spawn_tui({
+            "lastChangelogVersion": "0.1.0",
+            "collapseChangelog": False,
+        }, ["--no-extensions"])
+        try:
+            check(wait_for("pi-cpp", 5.0), f"TUI start {bytes(output)[-800:]!r}")
+            drain(0.5)
+            check("What's New" not in output.decode("utf-8", "replace"),
+                  f"up-to-date startup notice {bytes(output)[-1200:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+
+        # Collapsed startup notice + /changelog still shows full content.
+        master, proc, output, drain, wait_for = spawn_tui({
+            "lastChangelogVersion": "0.0.9",
+            "collapseChangelog": True,
+        }, ["--no-extensions"])
+        try:
+            check(wait_for("Updated to v0.1.0"),
+                  f"collapsed startup changelog {bytes(output)[-1200:]!r}")
+            check("What's New" not in output.decode("utf-8", "replace"),
+                  f"collapsed startup unexpectedly expanded {bytes(output)[-1200:]!r}")
+            os.write(master, b"/changelog\r")
+            check(wait_for("What's New") and wait_for("0.1.0"),
+                  f"/changelog embedded {bytes(output)[-1400:]!r}")
+            os.write(master, b"/settings\r")
+            check(wait_for("Effective Settings") and wait_for("Collapse changelog:"),
+                  f"/settings changelog row {bytes(output)[-1400:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+
+        # Extension update notices: record on first install, notify on version bump.
+        pkg_root = os.path.join(temp, "extpkg")
+        os.makedirs(os.path.join(pkg_root, "extensions"))
+        with open(os.path.join(pkg_root, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump({
+                "name": "extpkg",
+                "version": "1.0.0",
+                "pi": {"extensions": ["extensions/hello.js"]},
+            }, handle)
+        with open(os.path.join(pkg_root, "extensions", "hello.js"), "w", encoding="utf-8") as handle:
+            handle.write("export default function (pi) {}\n")
+        with open(os.path.join(pkg_root, "CHANGELOG.md"), "w", encoding="utf-8") as handle:
+            handle.write("## [1.0.0] - 2026-12-30\n\n### Added\n\n- EXT_UPDATE_ONE\n")
+        install = subprocess.run(
+            [binary, "packages", "install", pkg_root, "--agent-dir", agent_dir,
+             "--cwd", work_dir, "--json"],
+            cwd=work_dir, capture_output=True, text=True, env=dict(os.environ), timeout=25)
+        check(install.returncode == 0,
+              f"extension changelog package install {install.returncode} / {install.stderr!r}")
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        settings["lastChangelogVersion"] = "0.1.0"
+        settings["collapseChangelog"] = False
+        settings["extensionChangelogVersions"] = {}
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            json.dump(settings, handle)
+
+        master, proc, output, drain, wait_for = spawn_tui({}, [])
+        try:
+            check(wait_for("pi-cpp", 5.0), f"extension TUI start {bytes(output)[-800:]!r}")
+            drain(0.6)
+            check("Extension Updates" not in output.decode("utf-8", "replace"),
+                  f"first extension install notice {bytes(output)[-1400:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        check(settings.get("extensionChangelogVersions", {}).get("extpkg") == "1.0.0",
+              f"extension changelog recorded version {settings!r}")
+        with open(os.path.join(pkg_root, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump({
+                "name": "extpkg",
+                "version": "1.1.0",
+                "pi": {"extensions": ["extensions/hello.js"]},
+            }, handle)
+        with open(os.path.join(pkg_root, "CHANGELOG.md"), "w", encoding="utf-8") as handle:
+            handle.write("## [1.1.0] - 2026-12-31\n\n### Added\n\n- EXT_UPDATE_TWO\n\n"
+                         "## [1.0.0] - 2026-12-30\n\n### Added\n\n- EXT_UPDATE_ONE\n")
+
+        master, proc, output, drain, wait_for = spawn_tui({}, [])
+        try:
+            check(wait_for("Extension Updates") and wait_for("EXT_UPDATE_TWO") and
+                  wait_for("1.1.0"),
+                  f"extension update notice {bytes(output)[-1800:]!r}")
+            check("EXT_UPDATE_ONE" not in output.decode("utf-8", "replace"),
+                  f"extension update included already-seen entry {bytes(output)[-1800:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        check(settings.get("extensionChangelogVersions", {}).get("extpkg") == "1.1.0",
+              f"extension changelog updated version {settings!r}")
     finally:
         shutil.rmtree(temp, ignore_errors=True)
 
@@ -11864,7 +12268,8 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
     handler: async (args, ctx) => {
       const options = [];
       for (let i = 1; i <= 10; i++) options.push("Option " + i);
-      const selected = await ctx.ui.select("Pick One", options);
+      const title = "Pick One" + (args ? " " + args : "");
+      const selected = await ctx.ui.select(title, options);
       if (!selected) throw new Error("cancelled");
       return { prompt: "SELECTED:" + selected };
     },
@@ -11886,6 +12291,9 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
     env = dict(os.environ)
     env["TERM"] = "xterm-256color"
     env["COLORTERM"] = "truecolor"
+    for var in ("PI_TUI_IMAGE_PROTOCOL", "KITTY_WINDOW_ID", "WEZTERM_EXECUTABLE",
+                "TERM_PROGRAM", "LC_TERMINAL"):
+        env.pop(var, None)
     base_url = f"http://127.0.0.1:{server.port}"
     env.update({
         "PI_CPP_OAUTH_OPENAI_CODEX_AUTHORIZE_URL": base_url + "/oauth/openai/codex/authorize",
@@ -12032,6 +12440,7 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
 
     try:
         check(wait_for("pi-cpp", 10.0), f"TUI startup banner: {bytes(output)[:300]!r}")
+        check(wait_for("\x1b[>4;1m", 10.0), "TUI enables xterm modifyOtherKeys for Shift+Enter")
         os.write(master, b"TUIHELLO\r")
         check(wait_for_response("pong", 10.0, "TUIHELLO pong"),
               f"TUI prompt streamed response: {bytes(output)[-800:]!r}")
@@ -12044,8 +12453,8 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
         check(wait_for("Auto-compact:", 10.0), f"TUI /settings editable rows: {bytes(output)[-800:]!r}")
         check(wait_for("Hide thinking block:", 10.0),
               f"TUI /settings hideThinkingBlock row: {bytes(output)[-800:]!r}")
-        check(wait_for("Skill commands:", 10.0),
-              f"TUI /settings enableSkillCommands row: {bytes(output)[-800:]!r}")
+        check(wait_for("Collapse changelog:", 10.0),
+              f"TUI /settings collapseChangelog row: {bytes(output)[-800:]!r}")
         # Edit Auto-compact (third editable row): toggle false, then true (persisted).
         settings_path = os.path.join(agent_dir, "settings.json")
         os.write(master, b"\x1b[B\x1b[B\r")
@@ -12176,10 +12585,11 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
         check(wait_for("TARGET_OLD_MESSAGE", 10.0), f"TUI resumed session transcript: {bytes(output)[-800:]!r}")
         check(wait_for("Session resumed.", 10.0), f"TUI resumed notice: {bytes(output)[-800:]!r}")
 
-        # Multiline input via Ctrl+J and Shift+Enter (CSI-u).
-        os.write(master, b"TUI_MULTILINE\nSECOND\r")
-        check(wait_for_response("multiline ok", 10.0, "TUI Ctrl+J multiline"),
-              f"TUI Ctrl+J multiline: {bytes(output)[-800:]!r}")
+        # Multiline input via Ctrl+J and Shift+Enter (CSI-u, as sent when the
+        # TUI enables Kitty keyboard protocol / xterm modifyOtherKeys).
+        os.write(master, b"TUI_MULTILINE\x1b[106;5uSECOND\r")
+        check(wait_for_response("multiline ok", 10.0, "TUI Ctrl+J CSI-u multiline"),
+              f"TUI Ctrl+J CSI-u multiline: {bytes(output)[-800:]!r}")
         os.write(master, b"TUI_SHIFT_A\x1b[13;2uTUI_SHIFT_B\r")
         check(wait_for_response("shift newline ok", 10.0, "TUI Shift+Enter multiline"),
               f"TUI Shift+Enter multiline: {bytes(output)[-800:]!r}")
@@ -12197,7 +12607,20 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
               f"TUI markdown heading: {bytes(output)[-800:]!r}")
         check(wait_for("bullet item", 10.0), f"TUI markdown bullet: {bytes(output)[-800:]!r}")
         check(wait_for("code sample", 10.0), f"TUI markdown code: {bytes(output)[-800:]!r}")
-        check(b"```" not in bytes(output), "TUI markdown fences should be hidden")
+        check(wait_for("nested bullet", 10.0), f"TUI markdown nested list: {bytes(output)[-800:]!r}")
+        check(wait_for("ordered one", 10.0), f"TUI markdown ordered list: {bytes(output)[-800:]!r}")
+        check(wait_for("quoted text", 10.0), f"TUI markdown quote: {bytes(output)[-800:]!r}")
+        check(wait_for("italic", 10.0), f"TUI markdown italic: {bytes(output)[-800:]!r}")
+        check(wait_for("OpenAI", 10.0), f"TUI markdown link label: {bytes(output)[-800:]!r}")
+        check(wait_for("https://example.com/docs", 10.0),
+              f"TUI markdown link url: {bytes(output)[-800:]!r}")
+        check(wait_for("Alpha", 10.0), f"TUI markdown table header: {bytes(output)[-800:]!r}")
+        check(wait_for("Beta", 10.0), f"TUI markdown table cell: {bytes(output)[-800:]!r}")
+        markdown_bytes = bytes(output)
+        check(b"```" not in markdown_bytes, "TUI markdown fences should be hidden")
+        check(b"*italic*" not in markdown_bytes, "TUI markdown emphasis markers should be hidden")
+        check(b"**bold**" not in markdown_bytes, "TUI markdown bold markers should be hidden")
+        check(b"[OpenAI]" not in markdown_bytes, "TUI markdown link syntax should be hidden")
         drain(0.8)
 
         os.write(master, b"/confirmcmd\r")
@@ -12211,8 +12634,19 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
         check(wait_for("Select: Pick One", 10.0), f"TUI extension select modal: {bytes(output)[-800:]!r}")
         check(wait_for("2 more", 10.0), f"TUI select scroll indicator: {bytes(output)[-800:]!r}")
         os.write(master, b"\x1b[B" * 9 + b"\r")
-        check(wait_for("SELECTED:Option 10", 10.0), f"TUI select scrolled choice: {bytes(output)[-800:]!r}")
-        drain(0.5)
+        check(wait_for_response("SELECTED:Option 10", 10.0, "select scrolled"),
+              f"TUI select scrolled choice: {bytes(output)[-800:]!r}")
+        drain(0.3)
+
+        # Extension select modal search filter: filter to Option 7 and confirm it.
+        os.write(master, b"/selectcmd search\r")
+        check(wait_for("Select: Pick One search", 10.0), f"TUI extension select search modal: {bytes(output)[-800:]!r}")
+        os.write(master, b"Option 7")
+        check(wait_for("Filter: Option 7", 10.0), f"TUI select search filter: {bytes(output)[-800:]!r}")
+        os.write(master, b"\r")
+        check(wait_for_response("SELECTED:Option 7", 10.0, "select filtered"),
+              f"TUI select filtered choice: {bytes(output)[-800:]!r}")
+        drain(0.3)
 
         os.write(master, b"/clone\r")
         check(wait_for("Session cloned.", 10.0), f"TUI /clone notice: {bytes(output)[-800:]!r}")
@@ -12234,12 +12668,25 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
               f"TUI classifier bool answer: {bytes(output)[-1200:]!r}")
         drain(0.3)
 
-        # Native image protocols (Kitty graphics / iTerm2 inline images).
-        for protocol_name, marker in (("kitty", b"\x1b_G"), ("iterm2", b"]1337;File=inline=1")):
+        # Native image protocols (Kitty graphics / iTerm2 inline images) plus
+        # environment-based auto detection and the Unicode half-block fallback.
+        halfblock_marker = "\u2580".encode("utf-8")
+        native_cases = (
+            ("kitty-forced", b"\x1b_G", {"PI_TUI_IMAGE_PROTOCOL": "kitty"}),
+            ("iterm2-forced", b"]1337;File=inline=1", {"PI_TUI_IMAGE_PROTOCOL": "iterm2"}),
+            ("halfblock-forced", halfblock_marker, {"PI_TUI_IMAGE_PROTOCOL": "halfblock"}),
+            ("kitty-auto-window", b"\x1b_G", {"PI_TUI_IMAGE_PROTOCOL": "auto", "KITTY_WINDOW_ID": "1"}),
+            ("kitty-auto-ghostty", b"\x1b_G", {"PI_TUI_IMAGE_PROTOCOL": "auto", "TERM": "xterm-ghostty"}),
+            ("kitty-auto-wezterm", b"\x1b_G", {"PI_TUI_IMAGE_PROTOCOL": "auto", "WEZTERM_EXECUTABLE": "/usr/bin/wezterm"}),
+            ("iterm2-auto-iterem", b"]1337;File=inline=1", {"PI_TUI_IMAGE_PROTOCOL": "auto", "TERM_PROGRAM": "iTerm.app"}),
+            ("iterm2-auto-wezterm-term", b"]1337;File=inline=1", {"PI_TUI_IMAGE_PROTOCOL": "auto", "TERM_PROGRAM": "WezTerm"}),
+            ("iterm2-auto-lc-terminal", b"]1337;File=inline=1", {"PI_TUI_IMAGE_PROTOCOL": "auto", "LC_TERMINAL": "iTerm2"}),
+        )
+        for protocol_name, marker, protocol_env in native_cases:
             master_native, slave_native = pty.openpty()
             fcntl.ioctl(slave_native, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
             native_env = dict(env)
-            native_env["PI_TUI_IMAGE_PROTOCOL"] = protocol_name
+            native_env.update(protocol_env)
             native_proc = subprocess.Popen(
                 [binary_abs, "--agent-dir", agent_dir, "--session-dir", session_dir, "--approve"],
                 cwd=work_dir, stdin=slave_native, stdout=slave_native, stderr=slave_native,
@@ -12266,7 +12713,12 @@ def test_tui_bridge(binary: str, server: MockServer) -> None:
                             break
                         native_output.extend(data_native)
                 check(marker in bytes(native_output),
-                      f"TUI {protocol_name} native image escaping: {bytes(native_output)[-1200:]!r}")
+                      f"TUI {protocol_name} image escaping: {bytes(native_output)[-1200:]!r}")
+                if protocol_name == "halfblock-forced":
+                    check(b"\x1b_G" not in bytes(native_output)
+                          and b"]1337;File=inline=1" not in bytes(native_output),
+                          f"TUI {protocol_name} should not emit native image escapes: "
+                          f"{bytes(native_output)[-1200:]!r}")
                 os.write(master_native, b"\x03")
                 try:
                     native_proc.wait(timeout=6)
@@ -15916,6 +16368,11 @@ def test_pi_ext_net_worker(binary: str, server: MockServer | None = None) -> Non
 import { parentPort, workerData, isMainThread, threadId } from "node:worker_threads";
 parentPort.postMessage("ready:" + (workerData && workerData.x) + ":" + isMainThread + ":" + (threadId > 0));
 parentPort.on("message", (msg) => { if (msg && msg.type === "ping") parentPort.postMessage("pong:" + msg.n); });
+if (workerData && workerData.port) {
+  const port = workerData.port;
+  port.on("message", (msg) => { if (msg && msg.type === "port-ping") port.postMessage({ type: "port-pong", n: msg.n }); });
+  port.start();
+}
 ''')
     with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as f:
         f.write(r'''
@@ -15923,7 +16380,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import fs from "node:fs";
-import { Worker } from "node:worker_threads";
+import { Worker, MessageChannel } from "node:worker_threads";
 let httpServer = null, httpsServer = null, tcpServer = null, requests = [];
 export default function (pi) {
   pi.registerCommand("http-start", { async handler(args, ctx) {
@@ -15992,12 +16449,28 @@ export default function (pi) {
     ctx.ui.notify("SELF:" + result, "info");
   } });
   pi.registerCommand("worker-test", { async handler(args, ctx) {
-    const w = new Worker(process.cwd() + "/.pi/extensions/netsrv/worker.js", { workerData: { x: 7 } });
+    const channel = new MessageChannel();
+    const w = new Worker(process.cwd() + "/.pi/extensions/netsrv/worker.js", {
+      workerData: { x: 7, port: channel.port1 },
+      transferList: [channel.port1],
+    });
     const msgs = [];
+    let gotPong = false, gotPortPong = false;
+    const finish = () => {
+      if (gotPong && gotPortPong) { ctx.ui.notify(JSON.stringify(msgs), "info"); w.terminate(); }
+    };
+    channel.port2.on("message", (m) => {
+      if (m && m.type === "port-pong") { msgs.push("port:" + m.n); gotPortPong = true; finish(); }
+    });
+    channel.port2.start();
     w.on("message", (m) => {
       msgs.push(m);
       if (m === "ready:7:false:true") w.postMessage({ type: "ping", n: 5 });
-      if (m === "pong:5") { ctx.ui.notify(JSON.stringify(msgs), "info"); w.terminate(); }
+      if (m === "pong:5") {
+        gotPong = true;
+        channel.port2.postMessage({ type: "port-ping", n: 9 });
+        finish();
+      }
     });
     w.on("error", (e) => ctx.ui.notify("ERR:" + e.message, "info"));
   } });
@@ -16041,6 +16514,37 @@ export default function (pi) {
             check(records and records[0]["method"] == "POST" and records[0]["url"] == "/hello?x=1" and
                   records[0]["body"] == "world" and records[0]["header"] == "v",
                   f"http server request body/headers {got!r}")
+        if n:
+            port = json.loads(n)["port"]
+            import http.client as _http_client
+            ka = _http_client.HTTPConnection("127.0.0.1", port, timeout=10)
+            ka.request("POST", "/ka1", body="one", headers={"X-Test": "ka"})
+            kr1 = ka.getresponse()
+            kb1 = kr1.read().decode()
+            ka.request("POST", "/ka2", body="two", headers={"X-Test": "ka2"})
+            kr2 = ka.getresponse()
+            kb2 = kr2.read().decode()
+            ka.close()
+            check(kr1.status == 201 and kb1 == "echo:one" and kr1.getheader("Connection") == "keep-alive",
+                  f"http keep-alive first {kr1.status} {kb1!r} {kr1.getheader('Connection')!r}")
+            check(kr2.status == 201 and kb2 == "echo:two",
+                  f"http keep-alive second {kr2.status} {kb2!r}")
+
+            raw = _socket.create_connection(("127.0.0.1", port), timeout=10)
+            raw.sendall(
+                b"POST /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+            chunks = []
+            while True:
+                data = raw.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            raw.close()
+            raw_resp = b"".join(chunks)
+            check(b"201" in raw_resp.split(b"\r\n", 1)[0] and raw_resp.endswith(b"echo:hello world"),
+                  f"http chunked request {raw_resp!r}")
         check(prompt_notify("http-stop") == "stopped", "http-stop")
 
         if have_https:
@@ -16067,8 +16571,8 @@ export default function (pi) {
 
         net_got = prompt_notify("net-self")
         check(net_got == "SELF:SELF:abc", f"net connect self echo got {net_got!r}")
-        check(prompt_notify("worker-test") == '["ready:7:false:true","pong:5"]',
-              "worker_threads message roundtrip")
+        check(prompt_notify("worker-test") == '["ready:7:false:true","pong:5","port:9"]',
+              "worker_threads message roundtrip + transferred MessagePort")
     finally:
         rpc.close()
     print(f"net/worker extensions ok (https={have_https})")
@@ -17366,6 +17870,43 @@ def test_pi_config_cli(binary: str, server: MockServer) -> None:
         check(payload.get("settingsPath", "").endswith(os.path.join(".pi-cpp", "settings.json")),
               f"config local settings path {payload!r}")
 
+        # Package resources are listed with their source and toggled via the
+        # package filter object in settings.json.
+        pkg_dir = os.path.join(work_dir, ".pi", "packages", "demo-pkg")
+        os.makedirs(os.path.join(pkg_dir, "extensions"))
+        with open(os.path.join(pkg_dir, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump({"name": "demo-pkg", "version": "1.0.0"}, handle)
+        with open(os.path.join(pkg_dir, "extensions", "pkg.ts"), "w", encoding="utf-8") as handle:
+            handle.write("export const pkg = 1;\n")
+        project_settings = os.path.join(work_dir, ".pi-cpp", "settings.json")
+        os.makedirs(os.path.dirname(project_settings), exist_ok=True)
+        with open(project_settings, "w", encoding="utf-8") as handle:
+            json.dump({"packages": ["packages/demo-pkg"]}, handle)
+
+        result = run_config(["-l", "--approve", "--json"])
+        check(result.returncode == 0, f"config package json rc={result.returncode} / {result.stderr!r}")
+        payload = json.loads(result.stdout)
+        pkg_items = [item for item in payload.get("resources", [])
+                     if item.get("name") == "pkg.ts" and item.get("source") == "packages/demo-pkg"]
+        check(len(pkg_items) == 1 and pkg_items[0].get("enabled") is True,
+              f"config lists package resource {payload!r}")
+
+        result = run_config(["-l", "--approve"], "1\nq\n")
+        check(result.returncode == 0, f"config package toggle rc={result.returncode} / {result.stderr!r}")
+        with open(project_settings, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        packages = saved.get("packages", [])
+        check(len(packages) == 1 and isinstance(packages[0], dict) and
+              packages[0].get("source") == "packages/demo-pkg" and
+              packages[0].get("extensions") == ["-extensions/pkg.ts"],
+              f"config package filter {saved!r}")
+        result = run_config(["-l", "--approve", "--json"])
+        payload = json.loads(result.stdout)
+        pkg_items = [item for item in payload.get("resources", [])
+                     if item.get("name") == "pkg.ts" and item.get("source") == "packages/demo-pkg"]
+        check(len(pkg_items) == 1 and pkg_items[0].get("enabled") is False,
+              f"config reports disabled package resource {payload!r}")
+
         # Unknown options are rejected.
         result = run_config(["--bogus"])
         check(result.returncode == 1 and "unknown option" in result.stderr.lower(),
@@ -17770,6 +18311,7 @@ def main() -> int:
         test_hide_thinking_and_skill_commands(binary, server)
         test_batch_b_settings(binary, server)
         test_tui_settings_batch_b(binary, server)
+        test_changelog_and_settings(binary, server)
         test_import_session_rpc_and_scoped_models(binary, server)
         test_tui_external_editor_and_commands(binary, server)
         test_tui_scoped_models_actions(binary, server)
@@ -17840,6 +18382,7 @@ def main() -> int:
         test_settings_themes_keybindings_builtins_and_session_cwd(binary, server)
         test_rpc_client_compat(binary, server)
         test_extension_ui_details(binary, server)
+        test_script_dry_runs(binary)
     finally:
         server.close()
     for failure in server.failures:
@@ -17990,6 +18533,98 @@ def test_extension_ui_details(binary: str, server: MockServer) -> None:
               f"ui result payload {payload!r}")
     finally:
         rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_script_dry_runs(binary: str) -> None:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    real_script = os.path.join(repo_root, "scripts", "real_provider_e2e.py")
+    smoke_script = os.path.join(repo_root, "scripts", "smoke_pi_mcp_runtime.py")
+    temp = tempfile.mkdtemp(prefix="pi-cpp-dry-runs-")
+    try:
+        import_path = os.path.join(temp, "real-provider.json")
+        env = dict(os.environ)
+        env.pop("DEEPSEEK_API_KEY", None)
+        env.pop("PI_E2E_PROVIDERS", None)
+        proc = subprocess.run(
+            [sys.executable, real_script, "--binary", binary, "--providers",
+             "deepseek,openai-codex", "--dry-run", "--json-out", import_path],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        check(proc.returncode == 0,
+              f"real_provider_e2e --dry-run exit {proc.returncode}: {proc.stderr[-800:]}")
+        if os.path.exists(import_path):
+            report = json.load(open(import_path, encoding="utf-8"))
+        else:
+            report = {}
+        check(report.get("dryRun") is True, f"real provider dryRun flag: {report!r}")
+        check(report.get("wouldRun") == 2, f"real provider wouldRun: {report!r}")
+        check(report.get("skipped") == 0, f"real provider skipped: {report!r}")
+        by_provider = {r.get("provider"): r for r in report.get("results", [])}
+        for name in ("deepseek", "openai-codex"):
+            item = by_provider.get(name, {})
+            check(item.get("status") == "would-run", f"{name} dry-run status: {item!r}")
+        deepseek = by_provider.get("deepseek", {})
+        check(deepseek.get("authMode") == "api-key" and
+              deepseek.get("credentialConfigured") is False,
+              f"deepseek dry-run credential info: {deepseek!r}")
+        codex = by_provider.get("openai-codex", {})
+        check(codex.get("authMode") == "oauth" and
+              codex.get("credentialConfigured") is None and
+              codex.get("authStoreAvailable") is False,
+              f"openai-codex dry-run auth info: {codex!r}")
+
+        oauth_agent = os.path.join(temp, "oauth-agent")
+        os.makedirs(oauth_agent)
+        with open(os.path.join(oauth_agent, "auth.json"), "w", encoding="utf-8") as handle:
+            handle.write('{"openai-codex": {"type": "oauth", "access": "mock"}}\n')
+        oauth_report_path = os.path.join(temp, "real-provider-oauth.json")
+        proc = subprocess.run(
+            [sys.executable, real_script, "--binary", binary, "--providers", "openai-codex",
+             "--agent-dir", oauth_agent, "--dry-run", "--json-out", oauth_report_path],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        check(proc.returncode == 0,
+              f"real_provider_e2e --agent-dir dry-run exit {proc.returncode}: {proc.stderr[-800:]}")
+        try:
+            oauth_report = json.load(open(oauth_report_path, encoding="utf-8"))
+        except Exception as exc:
+            oauth_report = {"error": str(exc)}
+        oauth_item = next((r for r in oauth_report.get("results", [])
+                           if r.get("provider") == "openai-codex"), {})
+        check(oauth_item.get("status") == "would-run" and
+              oauth_item.get("authStoreAvailable") is True and
+              oauth_item.get("credentialConfigured") is None,
+              f"openai-codex --agent-dir dry-run plan: {oauth_item!r}")
+
+        proc = subprocess.run(
+            [sys.executable, real_script, "--binary", binary, "--providers", "openai-codex",
+             "--agent-dir", os.path.join(temp, "missing-agent"), "--dry-run"],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        check(proc.returncode == 2 and "agent dir not found" in proc.stderr,
+              f"real_provider_e2e invalid --agent-dir: {proc.returncode} {proc.stderr[-400:]}")
+
+        proc = subprocess.run(
+            [sys.executable, smoke_script, "--pi-cpp", binary, "--dry-run"],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        check(proc.returncode == 0,
+              f"smoke_pi_mcp_runtime --dry-run exit {proc.returncode}: {proc.stderr[-800:]}")
+        try:
+            plan = json.loads(proc.stdout)
+        except Exception as exc:
+            plan = {"error": str(exc), "stdout": proc.stdout[-800:]}
+        check(plan.get("ok") is True and plan.get("dryRun") is True,
+              f"smoke dry-run plan: {plan!r}")
+
+        proc = subprocess.run(
+            [sys.executable, smoke_script, "--pi-cpp", binary],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        check(proc.returncode == 2,
+              f"smoke missing package-dir should exit 2: {proc.returncode} {proc.stderr[-400:]}")
+    finally:
         shutil.rmtree(temp, ignore_errors=True)
 
 

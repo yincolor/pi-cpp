@@ -1,55 +1,74 @@
-# grep / find 原生搜索后端（mtgrep / fnd）
+# grep / find 搜索后端（ripgrep / fd）
 
-pi-cpp 的 `grep` 与 `find` 工具在 Linux 上直接使用两个开源项目作为搜索后端：
+pi-cpp 的 `grep` 与 `find` 工具与上游 pi 保持一致，直接调用 `ripgrep`（`rg`）与 `fd`，不再构建 mtgrep/fnd 原生后端，也不保留内置 C++ 搜索回退。
 
-- `mtgrep`（`third_party/mtgrep`，AGPL-3.0）：`grep` 工具以 `--mode ripgrep --json` 调用，
-  使用其多线程遍历、PCRE2/自研正则引擎、`.gitignore`/`.ignore` 规则与 ripgrep 兼容模式。
-- `fnd`（`third_party/fnd`，AGPL-3.0）：`find` 工具以 `--mode=fd --hidden --no-require-git`
-  调用，使用其 Linux `getdents64`/io_uring/工作窃取遍历引擎与 ignore 规则。
+与上游依赖下载不同，pi-cpp 在源码树 `third_party/fd` 与 `third_party/ripgrep` 中随项目分发预编译的 Linux/Windows x86_64、aarch64 以及 macOS arm64 可执行文件：构建时复制到 `build/libexec/pi-cpp/bin/` 供测试使用，安装时随 deb/rpm 或 `cmake --install` 安装到 `<prefix>/libexec/pi-cpp/bin/`。因此正常运行不依赖系统已安装的 `rg`/`fd`，也无需联网下载。
 
-## 构建与查找
+## 可执行文件查找
 
-- `CMakeLists.txt` 在 Linux 且找到 `libpcre2-8`、`liblzma`、zlib、`liburing`、jemalloc 时构建
-  `mtgrep` 与 `fnd` 可执行文件到构建目录（`build/mtgrep`、`build/fnd`），并作为 `pi-cpp`
-  及工具测试的构建依赖。
-- 运行时查找顺序：
-  1. 环境变量 `PI_CPP_MTGREP` / `PI_CPP_FND`（必须指向可执行文件）
-  2. `pi-cpp` 可执行文件同目录下的 `mtgrep` / `fnd`
-  3. `PATH` 中的 `mtgrep` / `fnd`
-- 若未找到二进制（例如非 Linux 平台或依赖缺失），自动回退到原有内置 C++ 搜索实现，
-  保持跨平台可构建性。
+`grep` 查找 `rg`，`find` 查找 `fd`（同时兼容 Debian/Ubuntu 的 `fdfind` 命令名）。查找顺序：
 
-## 工具语义映射
+1. `PI_CPP_TOOLS_DIR`（显式覆盖目录，主要用于测试/便携部署）
+2. 随 pi-cpp 安装的内置目录：`<exeDir>/libexec/pi-cpp/bin`（构建树）与 `<exeDir>/../libexec/pi-cpp/bin`（安装后的 `<prefix>/bin/pi-cpp`）
+3. `<agentDir>/bin/` 下的二进制（`agentDir` 由 `PI_CODING_AGENT_DIR` 指定，默认 `~/.pi/agent`）
+4. `PATH`
 
-### grep
+内置可执行文件覆盖 Linux/Windows 的 x86_64 与 aarch64 以及 macOS arm64；其他平台（例如 macOS Intel）或内置文件缺失时会继续回退到 `<agentDir>/bin` 与 `PATH`。
 
-- 参数映射：`--mode ripgrep --color=never --no-config --hidden --json --sort path`，
-  `ignoreCase` → `--ignore-case`，`literal` → `--fixed-strings`，pattern 通过 `-e` 传递。
-- 目录搜索：以目标目录为进程 cwd、隐式根搜索；单文件搜索：以文件父目录为 cwd 并显式传文件名。
-- 工具层解析 JSON `match` 事件，过滤任何 `.git` 路径组件；`glob` 过滤在工具层使用自身 glob
-  语义执行（避免 `mtgrep -g` 覆盖 `.gitignore` 规则）。
-- 结果仍由工具层统一执行 100 条匹配上限、每行 500 字符截断、context 上下文拼装、50KB 输出
-  截断与 `details`/通知生成，保持与原有工具协议一致。
-- `mtgrep` 退出码 2 时转为工具错误并附带 stderr 诊断。
+若找不到二进制，工具返回与上游一致的错误：
 
-### find
+- `ripgrep (rg) is not available and could not be downloaded`
+- `fd is not available and could not be downloaded`
 
-- 以搜索目录为 cwd 调用 `fnd --mode=fd --hidden --no-require-git --color=never`。
-- 工具层剥离目录输出尾部 `/` 与 `./` 前缀，过滤 `.git` 路径组件，使用自身 glob 语义
-  （大小写规则与原实现一致）过滤相对路径。
-- 结果排序、1000 条上限、50KB 截断、通知与 `details` 与原工具保持一致。
+当前 pi-cpp 不会自动下载缺失的工具；如需在未内置的平台使用，请通过系统包管理器安装 `rg`/`fd` 并保证在 `PATH` 中，或将其放到 `<agentDir>/bin/`。
+
+## grep
+
+调用参数与上游 `grep.js` 对齐：
+
+```text
+rg --no-config --json --line-number --color=never --hidden
+   [--ignore-case] [--fixed-strings]
+   [--glob <glob>] [--context <n>]
+   -- <pattern> <searchPath|.>
+```
+
+- 目录搜索时以目标目录为 cwd 并传 `.`；单文件搜索时传文件绝对路径。
+- `glob` 会去掉开头的 `./`（保留 `!` 否定前缀），直接传给 `rg --glob`；因此上游的 glob 优先级语义（正 glob 覆盖 `.gitignore` 规则）与 ripgrep 原生一致。
+- 流式解析 ripgrep JSON 事件中的 `match` / `context`；支持 `text` 与 base64 `bytes` 路径/行内容解码。
+- 达到 `limit`（默认 100）后仅保留该匹配及紧随的 context 窗口，遇到下一处匹配立即终止子进程并附加 limit 通知。
+- 每行截断 500 字符，输出最多 50KB；超限时生成与上游一致的 `details.truncation`、`details.matchLimitReached`、`details.linesTruncated` 及通知文本。
+- ripgrep 退出码非 0/1 时转换为工具错误并附带 stderr。
+
+## find
+
+调用参数与上游 `find.js` 对齐：
+
+```text
+fd --color=never --hidden
+   [--no-require-git]
+   --glob --max-results <limit+1>
+   [--full-path]
+   [--ignore-case]          # 相对路径 pattern 且 pattern 全小写时
+   -- <pattern> <searchPath>
+```
+
+- 若搜索目录及其祖先没有 `.git`，追加 `--no-require-git`。
+- pattern 去掉开头的 `./`；包含 `/` 时视为路径模式并启用 `--full-path`；相对路径模式会把转义后的搜索根目录拼到 pattern 前（与上游一致），全小写 pattern 启用大小写不敏感。
+- Windows 上路径模式使用 `fd` 全量列举并由工具层 glob 匹配（与上游 Windows 路径分支近似）。
+- 结果路径相对化并保留尾部 `/`；不做额外排序，由 `fd` 顺序决定。
+- 默认上限 1000 条、输出最多 50KB；达到上限或截断时附带与上游一致的 `details.resultLimitReached` / `details.truncation` 及通知文本。
+- `fd` 退出码非 0 且无结果时转换为工具错误并附带 stderr。
 
 ## 测试
 
-- `tests/test_tools.cpp::testGrepFindLs`：默认工具行为（忽略规则、hidden、glob、context、limit）。
-- `tests/test_tools.cpp::testNativeSearchBackends`：通过 `PI_CPP_MTGREP`/`PI_CPP_FND` 注入
-  伪后端脚本，验证原生路径的调用、JSON 解析、路径过滤与 limit 逻辑。
+- `tests/test_tools.cpp::testGrepFindLs`：清空 `PATH` 并隔离 `<agentDir>`，验证实际使用构建树 `libexec/pi-cpp/bin` 中的内置 `rg`/`fd`，并覆盖隐藏文件、`.gitignore`、glob、context、limit、路径模式、截断与错误。
+- `tests/test_tools.cpp::testNativeSearchBackends`：通过 `PI_CPP_TOOLS_DIR` 注入伪 `rg`/`fd`，验证查找优先级、ripgrep JSON 解析、`fd` 相对路径输出与 limit 逻辑。
 - `tests/test_tools.cpp::testDefaultTools`：工具列表不变。
 
 ## 已知限制
 
-- `mtgrep`/`fnd` 为 Linux 专用实现；Windows/macOS 使用内置回退实现。
-- 需要系统提供 PCRE2、lzma、zlib、liburing、jemalloc；缺失时 CMake 自动禁用原生后端。
-- 当前每次工具调用启动子进程；进程内嵌入/流式提前终止尚未实现（`grep` 使用
-  `--max-count=limit+1` 限制单文件输出，但仍会等待搜索结束）。
-- `mtgrep`/`fnd` 采用 AGPL-3.0 许可证，分发时需遵守其许可证要求（原始 LICENSE/NOTICE 已随源码保留）。
+- 运行时优先使用随包分发的内置 `rg`/`fd`；不在内置支持列表内的平台需自备二进制或回退到 `<agentDir>/bin`/`PATH`。当前不自动下载。
+- 构建与运行不再需要 pcre2/lzma/liburing/jemalloc。
+- 每次工具调用启动子进程；`grep`/`find` 使用流式解析，达到 limit 后可提前终止搜索。
+- 仓库中 `third_party/mtgrep` 与 `third_party/fnd` 目录保留作历史源码，不再参与构建或安装；内置 `fd`/`ripgrep` 的许可证与版本文件随安装包安装在 `share/doc/pi-cpp/licenses/`。

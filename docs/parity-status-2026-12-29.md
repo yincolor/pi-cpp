@@ -10,6 +10,29 @@
 > 同时按用户决定收窄两处范围并记入本文档：`T4` **不做上传服务**，只做本地导出（§4.3/§5）；
 > `X11` **只补 `enum` + 运行时 `namespace`**，decorator/JSX 保持显式诊断（§4.4）。
 > 详见 §2 的 `A1`/`A2`/`E5` 行、§4.11 与 §6 批次 C/E/F。
+>
+> **实施记录（2026-12-31 阶段 3B+）**：完成 flaky `rpc_conformance` 夹具加固、`pi config` package 资源开关、
+> `emitResourcesDiscover` themePaths、QuickJS `webcrypto.subtle` 非对称/`X509Certificate` 实际解析/
+> `node:http` chunked+keep-alive、TUI md4c Markdown 与搜索/树折叠/`sessionDir`/参数引号解析；
+> E6 本地 `pi-mcp-adapter` Node 后端冒烟已记录。Windows 扩展后端边界已写入文档，Windows CI 待提交后验证；
+> 真实账号验收与远程自更新/分发按用户当前条件延后。
+>
+> **实施记录（2026-12-31 阶段 3B）**：完成 `T6`+`S10`（构建时嵌入 `CHANGELOG.md`、`/changelog` 数据源、
+> 升级后首次启动「What's New」提示与 `lastChangelogVersion`/`collapseChangelog` 持久化、扩展更新提示）；
+> 完成 `X8` 剩余三项（TLS ALPN 协商、`diffieHellman(serialized KeyObject)`、`worker_threads`
+> `MessagePort` 转移与 host-backed `MessageChannel`）；真实 Kitty 0.26.5 与 xterm 379 各 31/31 验收
+> 并修复真实终端键盘协议/Shift+Enter，记录见 §4.18；macOS/Windows Terminal 按用户要求暂缓。
+>
+> **实施记录（2026-12-31 阶段 3A）**：完成批次 F 验收执行收尾：新增 [acceptance-runbook.md](acceptance-runbook.md)
+> （E2 凭据矩阵/命令、E6 MCP 冒烟步骤、E3 终端验收、E4 发布物验证与记录模板）；`real_provider_e2e.py`
+> 增加 `--agent-dir`（OAuth `auth.json` 源目录）与 dry-run `authStoreAvailable`，补充 dry-run 断言；
+> 本地复验 13 provider dry-run、E6 dry-run、TGZ/DEB 解包可执行与 15/15 ctest；真实凭据/真实终端/Windows runner 待外部条件。
+>
+> **实施记录（2026-12-31 阶段 2）**：完成 `P1`（`pi-messages` `debug=1` 与请求级 `onPayload`）、
+> `P2`（工具 `details`/`structuredContent` 修复与机器化断言、扩展 `afterToolCall` 透传 `structuredContent`/`usage`）、
+> `X7`（`NodeExecutionEnv.watch()` 轮询实现；Cloudflare 沙箱保持不做）、
+> `X8` 可行子集（`crypto.scrypt`/密钥生成/ECDH/DH、`tls.connect`、`child_process.fork` 非 IPC、
+> `moveMessagePortToContext` 基础兼容；完整 IPC/worker 语义仍由 Node 后端兜底）。
 
 本文是「实施状态 + 剩余差距」的唯一现行来源，取代
 [`parity-audit-2026-12-28.md`](parity-audit-2026-12-28.md) 中的状态性结论（旧文档保留为历史审计记录）。
@@ -76,7 +99,7 @@
 | F4（旧） | 终端实机验收 | 剩余 → `E3` 备注 |
 | G1（旧） | 真实 provider 账号 | 剩余 → `E2` |
 | G2（旧） | macOS CI | 剩余 → `E3` |
-| G3（旧） | 预编译发布物 | 剩余 → `E4`（现仅 deb/rpm） |
+| G3（旧） | 预编译发布物 | 已完成（`E4`，阶段1：deb/rpm/tar/Windows ZIP + release CI） |
 | G4（旧） | C++ SDK 文档 | 已完成（`E5`，见 §2/§4.11） |
 | T1–T2（旧） | Node 版本守卫 / 测试基线漂移 | 已完成（① 的守卫 + 基线文档修正） |
 | T3（旧） | `compare_rpc.py` 不可复现 | 剩余 → `E1` |
@@ -172,7 +195,7 @@
 ### 4.1 `S` settings 键（`settings.json`）
 
 pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime/src/config.cpp)），因此下列键现状均为「不报错、不生效」。
-2026-12-29 复核：上游 `settings-schema.ts` 顶层 **62** 键，复核时命中 38 键；随后已补 `S4`/`S5`/`S7`/`S8`/`S12`（12 键）。下表保留原差距行并标记完成状态，仍未实现/静默忽略的键集中在 `S6`/`S9`/`S10`/`S11`。
+2026-12-29 复核：上游 `settings-schema.ts` 顶层 **62** 键，复核时命中 38 键；随后已补 `S4`/`S5`/`S7`/`S8`/`S12`（12 键）。下表保留原差距行并标记完成状态；阶段3B 后 `S6`/`S9`/`S10` 已完成，仍未实现/静默忽略的键仅 `S11`（明确不做遥测）。
 
 | 编号 | 具体差距 | 依据 | 优先级 | 规模 |
 | --- | --- | --- | --- | --- |
@@ -182,7 +205,7 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 | `S7` | **部分完成，保持现状**（见 §2/§4.10/§5）：`warnings` 对象解析、开关校验，控制 trust/settings/packages/extensions/themes/tui 启动诊断与 TUI 信任提示；`anthropicExtraUsage` 仅存储并暴露，pi-cpp 尚无 Anthropic extra-usage 告警可抑制（用户确认不再补齐） | — | — | — |
 | `S8` | 已完成（见 §2）：旧键 `queueMode` 接受并迁移到 `steeringMode`（`steeringMode` 优先，不再保留独立语义） | — | — | — |
 | `S9` | **已完成（见 §2/§4.14）**：新增 `sessionShareDestination` 设置（`auto`/`gist`/`radius`，默认 `auto`，非法值回退并诊断）；`/share` 按该设置分支：`auto` 先试 Radius 再退 gist（无 `gh` 时退本地导出）、`gist` 只走 gist、`radius` 只走 Radius（未登录时给出上游同款提示）；Radius 上传用 `POST <gateway>/v1/artifacts`（`application/x-ndjson`） | — | — | — |
-| `S10` | `lastChangelogVersion`/`collapseChangelog`/`radiusIntroShown`/`extensionChangelogVersions` 未实现：升级后首次启动的「What's New」自动提示/折叠与 Radius 引导未做（`T3` 的 `/changelog` 手动查询已实现） | 上游 `core/settings-manager.ts`（`getLastChangelogVersion`/`getCollapseChangelog`）；[changelog.ts](tmp/pi-1.11.0/packages/coding-agent/src/utils/changelog.ts) | P2 | S |
+| `S10` | **已完成（2026-12-31 阶段3B，见 §4.18）**：`lastChangelogVersion`/`collapseChangelog` 解析校验与读写、升级后首次启动「What's New」自动提示/折叠、`extensionChangelogVersions` 扩展更新提示已实现；`radiusIntroShown` 保留解析/暴露（pi-cpp 无 Radius 引导 UI） | 上游 `core/settings-manager.ts`；[changelog.ts](tmp/pi-1.11.0/packages/coding-agent/src/utils/changelog.ts) | — | — |
 | `S11` | `enableAnalytics`/`trackingId` 未实现（无遥测；pi-cpp 不做遥测） | 上游 `core/settings-schema.ts` | P3 | — |
 | `S12` | **已完成（诊断范围）**（见 §2/§4.10）：`fullscreenExitOutput`/`fullscreenScrollbar`/`fullscreenCopyOnSelect`/`fullscreenWheelScrollLines`/`editorPaddingX`/`outputPad`/`autocompleteMaxVisible`/`showHardwareCursor` 校验、回退、一次性 `not supported` 诊断与 `/settings` 只读行；视觉保持 no-op（明确提示，不再静默吞掉） | — | — | — |
 
@@ -207,7 +230,7 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 | `T2` | **已完成（见 §2/§4.13）**：`app.clipboard.pasteImage`（Ctrl+V）现按「文件路径 → 图片 → 文本」顺序读取系统剪贴板（Wayland `wl-paste` / X11 `xclip` / macOS `pngpaste`+`pbpaste` / Windows PowerShell），图片经 `images.fit` 同一条图像管线校验并落盘为临时文件；另支持终端内联图片粘贴（iTerm2 OSC 1337 `File=`，含 BEL 终止符补丁） | — | — | — |
 | `T4`（新） | **已完成（见 §2/§4.13）**：`/bug` 现为交互式流程（consent 提示 → 是否带会话 transcript → 可选 LLM 摘要 → **本地 zip 导出**）；**上传服务按范围决定不做**，交付方式只保留「导出为 zip」并给出明确离线提示；`--json` 仍保留旧的单文件报告路径 | — | — | — |
 | `T5`（新） | **已完成（见 §2/§4.13）**：`/scoped-models` 选择器补齐搜索过滤、`app.models.enableAll`/`clearAll`/`toggleProvider`/`reorderUp`/`reorderDown` 与 `app.models.save`；导出集合改为「全选（null 态）/ 有序列表」双态，顺序语义与上游一致 | — | — | — |
-| `T6`（新） | `/changelog` 数据源与版本更新提示缺位：pi-cpp 只在可执行文件目录或 cwd 找 `CHANGELOG.md`（仓库/安装包无此文件，默认恒为空结果）；上游从打包的 `packages/coding-agent/CHANGELOG.md` 读取并在版本变化时自动显示「What's New」（依赖 `S10`） | [tui.cpp](src/runtime/src/tui.cpp#L2816-L2860)；上游 `config.ts#getChangelogPath`；仓库 `ls CHANGELOG*` 无文件 | P3 | S |
+| `T6`（新） | **已完成（2026-12-31 阶段3B，见 §4.18）**：根 `CHANGELOG.md` 经生成器嵌入二进制（`pi_changelog.hpp`），`/changelog` 与启动「What's New」统一使用内置数据；仓库/安装包不再依赖外部 `CHANGELOG.md` | [tui.cpp](src/runtime/src/tui.cpp)、[generate_changelog_header.cmake](cmake/generate_changelog_header.cmake) | — | — |
 
 ### 4.4 `X` 扩展运行时
 
@@ -216,8 +239,8 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 | `X1`–`X3`、`X9` | 已完成（见 §2） | — | — | — |
 | `X4`、`X5`、`X12` | 已完成（见 §2）：`api/*` 57/57 注册；faux 可流式；审计覆盖方法级空壳 | — | — | — |
 | `X6` | `InteractiveMode` 构造直接抛错（扩展内嵌 TUI 场景） | [pi_ext_virtual_modules.cpp](src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp#L12282) | P2 | L（不建议做） |
-| `X7` | `pi-durable` `NodeExecutionEnv.watch()` 返回 `not_supported`；Cloudflare 沙箱 `serveCodemodeRemote`/`loadQuickJSWasm` 抛错 | [pi_ext_virtual_modules.cpp](src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp#L20683)、同文件 `serveCodemodeRemote`/`loadQuickJSWasm`（审计 `STUB`） | P2 | M / 不做 |
-| `X8` | QuickJS Node 内建缺口：`tls.connect`、`crypto.generateKeyPair/createECDH/createDiffieHellman/scrypt`、`child_process.fork`、`worker_threads.moveMessagePortToContext`；`cluster`/`dgram`/`http2`/`repl`/`wasi` 等模块不可用 | 审计 `STUB/PARTIAL` 列表；[pi_ext_virtual_modules.cpp](src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp#L22014) 不支持模块清单；`docs/node-compat.md` 已声明，靠系统 Node 兜底 | P2 | L |
+| `X7` | **已完成（2026-12-31，见顶部实施记录）**：`pi-durable` `NodeExecutionEnv.watch()` 改为 JS 轮询实现（200ms、快照 diff、`paths/created/deleted/updated` 事件）；Cloudflare 沙箱 `serveCodemodeRemote`/`loadQuickJSWasm` 按范围保持不做 | [pi_ext_virtual_modules.cpp](src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp) | — | — |
+| `X8` | **已完成可行范围（2026-12-31 阶段3B，见 §4.18）**：QuickJS 补齐 `tls.connect` + 客户端/服务端 ALPN、`crypto.generateKeyPairSync/async`、`createECDH`、`createDiffieHellman`、`diffieHellman(serialized KeyObject)`、`scryptSync/scrypt`、`child_process.fork`（非 IPC，`send` 仍不支持）、`worker_threads` 的 host-backed `MessageChannel`/`MessagePort` 转移与 `workerData`/`transferList`、`moveMessagePortToContext`（直接返回 port）；`cluster`/`dgram`/`http2`/`repl`/`wasi`/WebAssembly/共享内存与完整 transferable、fork 真 IPC 仍不做，由系统 Node 兜底 | [pi_ext_virtual_modules.cpp](src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp)、[pi_ext_host.cpp](src/runtime/src/pi_ext/pi_ext_host.cpp)、[node-compat.md](node-compat.md) | — | — |
 | `X10` | `--extension-runtime node` 在 Windows 构建不可用（各入口直接抛 `Node extension backend is not supported on Windows builds`）；需 Node ≥ 22.15 | [node_backend.cpp](src/runtime/src/pi_ext/node_backend.cpp#L774)（及 L919/L985/L1035） | P2 | M |
 | `X11` | **已完成（见 §2/§4.12）**：`enum`（数值/字符串/混合成员、`const enum`、常量折叠）与运行时 `namespace`（嵌套、点号形式、导出成员上提与引用重写）已按 `tsc` 形状生成代码；decorator 与 JSX **仍保持显式诊断后回退 Node**（范围决定：不做） | — | — | — |
 | `X12` | 已完成（见 §2） | — | — | — |
@@ -237,20 +260,20 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 
 | 编号 | 具体差距 | 依据 | 优先级 | 规模 |
 | --- | --- | --- | --- | --- |
-| `P1` | `pi-messages` 的 `debug=1`（rewrite 调试元数据）与请求级 `onPayload` 改写未暴露：`StreamRequest` 无 `debug`/`onPayload` 字段；现有 `pi_messages_rewrite` 诊断只来自响应事件 `rewrite` | [adapter.hpp](src/ai/include/pi/ai/adapter.hpp#L17-L47)；[pi_messages.cpp](src/ai/src/pi_messages.cpp#L395-L400)；上游 `api/pi-messages.ts` | P2 | S |
-| `P2` | 工具 `details`/`structuredContent` 无机器化对拍（扩展渲染器可能拿到不同字段集）；现有测试只断言个别字段（如 bash 截断） | `grep structuredContent tests/` 无快照用例；[bash.cpp](src/tools/src/bash.cpp#L422-L431) | P2 | S |
-| `P3` | `grep`/`find` 原生后端仅 Linux（mtgrep/fnd 及相关依赖），非 Linux 走内置实现，语义与 ripgrep/fd 有差 | [CMakeLists.txt](CMakeLists.txt#L58) 注释「Native search backends vendored from mtgrep / fnd (Linux only)」；[search-backends.md](search-backends.md) | P2 | M |
+| `P1` | **已完成（2026-12-31）**：`StreamRequest` 新增 `debug`/`onPayload`；`pi-messages` 请求在 `debug=true` 时追加 `?debug=1`，请求前把组装 payload/model 交给 `onPayload` 并采用返回值（`nullopt` 保持原 payload）；`tests/mock_http_test.py` 断言 query 与改写结果 | [adapter.hpp](src/ai/include/pi/ai/adapter.hpp)、[pi_messages.cpp](src/ai/src/pi_messages.cpp)、[stream_client.cpp](src/ai/src/stream_client.cpp) | — | — |
+| `P2` | **已完成（2026-12-31）**：修复工具结果差异（错误结果 `details={}`、bash `wall_time_seconds` 0.1s 舍入、扩展 `afterToolCall` 透传 `structuredContent`/`usage`，内容改写且未返回 `structuredContent` 时清除旧值）；新增 `test_tools` 逐工具 details/structuredContent 断言与扩展钩子断言 | [tools 源码](src/tools/src/)、[pi_ext_host.cpp](src/runtime/src/pi_ext/pi_ext_host.cpp)、[test_tools.cpp](tests/test_tools.cpp)、[test_pi_ext_host.cpp](tests/test_pi_ext_host.cpp) | — | — |
+| `P3` | **已完成（2026-12-30）**：`grep`/`find` 改为直接调用 `ripgrep`（`rg`）与 `fd`（兼容 `fdfind`），参数、limit/context 截断、JSON/路径语义与上游对齐；移除 mtgrep/fnd 构建、安装与测试依赖；随仓库集成 Linux/Windows x86_64/aarch64 预编译 `fd`/`rg`，构建测试优先使用并随 deb/rpm/安装包分发到 `libexec/pi-cpp/bin/`（见 [search-backends.md](search-backends.md)） | — | — | — |
 
 ### 4.7 `E` 工程化与验收
 
 | 编号 | 具体差距 | 依据 | 优先级 | 规模 |
 | --- | --- | --- | --- | --- |
 | `E1` | **已完成（见 §2/§4.12）**：仓库内提交录制基线 `tests/fixtures/rpc-baseline/default.json`（上游 pi 1.11.0），`compare_rpc.py --baseline` 可离线复现对拍；另附可选刷新脚本 `scripts/install_pi_baseline.sh` | — | — | — |
-| `E2` | 真实 provider 账号仅 DeepSeek 实测过，其余协议只有 mock | [gap-analysis.md](docs/gap-analysis.md#L11-L26)；`scripts/real_provider_e2e.py` 存在但需真实 key | P1 | S（外部依赖） |
-| `E3` | macOS 已移出 CI；终端实机验收缺（Kitty/iTerm2/macOS/Windows） | [.github/workflows/ci.yml](.github/workflows/ci.yml) 仅 ubuntu / windows / Debian 12 容器任务 | P2 | S |
-| `E4` | Release 仅 deb/rpm（无 macOS/Windows 产物、无通用 tar） | [.github/workflows/ci.yml](.github/workflows/ci.yml#L158-L292) 的 `package-debian12` + `release` job 只上传 deb/rpm | P2 | M |
+| `E2` | **dry-run 流程与验收手册已完成（2026-12-31 阶段1/3A）**：`real_provider_e2e.py --dry-run` 在凭据检查前输出全部选中 provider 的 `would-run` 计划（模型/鉴权/凭据与必需 env 状态）；阶段3A 增加 `--agent-dir` 与 OAuth `authStoreAvailable`、[acceptance-runbook.md](acceptance-runbook.md) 凭据矩阵/实跑命令/记录模板；本地 13 provider dry-run 复验通过。真实账号仅 DeepSeek 实测过，其余协议仍只有 mock | [acceptance-runbook.md](acceptance-runbook.md)；`scripts/real_provider_e2e.py`；[auth.md](auth.md) | P1 | S（真实账号为外部依赖） |
+| `E3` | **Linux 真实验收完成（2026-12-31 阶段3B）**：`tests/rpc_test.py::test_tui_bridge` 覆盖强制 Kitty/iTerm2/半块与 auto 环境变量探测（Kitty/WezTerm/Ghostty/iTerm2）、键盘协议启用与 CSI-u 回归；[terminal-acceptance.md](terminal-acceptance.md) 记录真实 Kitty 0.26.5 与 XTerm 379 各 31/31 通过（Linux Debian 12/X11）及执行/记录步骤。macOS 与 Windows Terminal 按用户要求明确暂缓（macOS 已移出 CI） | [acceptance-runbook.md](acceptance-runbook.md)；[.github/workflows/ci.yml](.github/workflows/ci.yml)；[tui.md](tui.md)；[terminal-acceptance.md](terminal-acceptance.md) | P2 | S（macOS/Windows 暂缓） |
+| `E4` | **已完成（2026-12-31 阶段1/3A）**：CPack 生成 Linux deb/rpm/通用 `tar.gz` 与 Windows 便携 ZIP；`package-debian12` 校验 tar 包解压与工具可执行，`windows` job 校验 ZIP 含 `pi-cpp.exe`/`fd.exe`/`rg.exe`，`release` 汇总发布两平台产物；阶段3A 新增 [acceptance-runbook.md](acceptance-runbook.md) 发布物验证步骤，本地复验 TGZ/DEB 解包与可执行（含 fd/rg），Windows ZIP 待 Windows CI 实跑；不含 macOS 安装包 | [acceptance-runbook.md](acceptance-runbook.md)；[.github/workflows/ci.yml](.github/workflows/ci.yml)；[install.md](install.md) | — | — |
 | `E5` | 已完成（见 §2/§4.11）：[sdk.md](sdk.md) 覆盖全部五层公开头、依赖方向、线程模型、嵌套调用与循环钩子语义、ABI/稳定性约定 | — | — | — |
-| `E6` | 真实 MCP server / OAuth 未实机验收（仅 mock 与 `smoke_pi_mcp_runtime.py` 本地冒烟） | [gap-analysis.md](docs/gap-analysis.md)；`scripts/smoke_pi_mcp_runtime.py` 无真实凭据 | P1 | S（外部依赖） |
+| `E6` | **本地真实包冒烟已完成（2026-12-31 阶段3B+）**：`smoke_pi_mcp_runtime.py --dry-run` 无需 package-dir/凭据即可校验并输出计划 JSON；已用本地安装的 `pi-mcp-adapter@7.0.1`（无账号）+ stdio mock MCP server 在 `--runtime node` 跑通（`ok=true`、`tool_result=echo:mcp-hi`、`final_text=mcp done`）；`--runtime quickjs` 报 `Extension JavaScript promise timed out`（已知限制）；外部真实 MCP/OAuth 仍待账号/服务条件 | [acceptance-runbook.md](acceptance-runbook.md)；`scripts/smoke_pi_mcp_runtime.py` | P1 | S（真实外部凭据为外部依赖） |
 | `E7`（新） | 已完成（见 §2 备注）：根因为 TUI `update_settings` 响应竞态重新打开已关闭的设置选择器，以及命令通知在发送请求之后写入导致慢响应覆盖；已改为同步更新 + 先置 loading 通知，并给 `test_tui_bridge` 增加失败诊断（通知序列/关键状态/等待时长）与 turn 结束同步 | — | — | — |
 
 ### 4.8 本次复核变更汇总（2026-12-29 晚）
@@ -260,7 +283,7 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 - **已消解（复核确认代码与测试均生效）**：`S1`、`S2`、`S3`、`T1`、`T3`（主路径；交互/资源子集见 `T5`/`T6`）。
 - **仍在（逐项重新确认，证据已更新到 §4）**：
   - P1：`X11`、`A1`、`E1`、`E2`、`E6`
-  - P2：`S4`–`S7`、`S9`、`S10`、`C1`–`C3`、`T2`、`X6`–`X8`、`X10`、`A2`–`A4`、`A6`、`P1`–`P3`、`E3`–`E5`
+  - P2：`S4`–`S7`、`S9`、`C1`–`C3`、`T2`、`X6`–`X8`、`X10`、`A2`–`A4`、`A6`、`P1`–`P3`、`E3`–`E5`（其中 `S10`/`T6`/`X8` 剩余已完成，见 §4.18）
   - P3：`S8`、`S11`、`S12`
   - 不做/已撤回：`A5`（auth 迁移，§3）、`X6`（`InteractiveMode`）、`X7` 中 Cloudflare 沙箱部分、`S11` 遥测
 - **新发现（`T4`–`T6`、`E7`，本轮首次登记）**：
@@ -430,7 +453,7 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 
 - **范围（用户确认）**：`S9`（`sessionShareDestination` 与 `/share` 自动/gist/radius 分支）、
   `C3`（`pi config` 交互式资源开关）、`A4`（独立 `usage` 汇总模型）；
-  `T6`+`S10`（CHANGELOG 数据源与版本提示）按用户决定**继续暂缓**。
+  `T6`+`S10`（CHANGELOG 数据源与版本提示）当时按用户决定暂缓，后续已在阶段3B 完成（§4.18）。
 - **`S9` `/share` 目标分支**：
   - 新增设置 `sessionShareDestination`（`auto`/`gist`/`radius`，默认 `auto`）：
     `config.{hpp,cpp}` 解析并校验（非法值回退 `auto` + `pi-cpp: settings:` 诊断），
@@ -468,8 +491,7 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
   - `tests/rpc_test.py::test_pi_config_cli`：`--help`、`--json` 列表、交互切换写入 `-path`、
     状态回读、`-l` 作用域、非法选项拒绝。
 - **遗留/边界**：
-  - `pi config` 只覆盖**顶层**资源；上游还能按 package 来源切换包内资源
-    （上游 `togglePackageResource` 改的是 package 过滤条件），pi-cpp 未实现。
+  - ~~`pi config` 只覆盖**顶层**资源~~：阶段 3B+ 已补 package 内资源列出/开关（写入 settings `packages` filter），见 §4.20。
   - `pi config` 的资源发现规则按 pi-cpp 的目录约定实现（扩展文件后缀、技能目录含 `SKILL.md`、
     prompt 为 `.md`、主题为目录内文件），与上游的 package 资源解析不是同一套。
   - Radius 分享需要有效的 Radius OAuth 凭据；本轮无法实机验收（与 `E2`/`E6` 同因）。
@@ -608,6 +630,104 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
   - Radius 实机凭据验收仍与 `E2`/`E6` 同因不可做。
   - 本轮与此前所有批次的改动均未提交（用户要求直接改、不提交）。
 
+### 4.16 阶段 1 实施结果（2026-12-31，E4 / E3 / E2 / E6 dry-run）
+
+- **E4 发布物**：
+  - `CMakeLists.txt` Linux CPack 生成器改为 `DEB;RPM;TGZ`，Windows 生成 `ZIP`，其他平台保留 `TGZ`。
+  - `.github/workflows/ci.yml`：Windows job 生成并校验便携 ZIP（包含 `pi-cpp.exe`、`fd.exe`、`rg.exe`）；
+    Debian 12 job 生成 deb/rpm/通用 `tar.gz` 并解压校验 `bin/pi-cpp`、`libexec/pi-cpp/bin/{fd,rg}`；
+    package artifact 分离包与日志；`release` job 汇总 Linux 包与 Windows ZIP 发布到 GitHub Release。
+  - 本地验证：`cpack -G TGZ` 生成 `pi-cpp-0.1.0-Linux.tar.gz`，检查包含 `bin/pi-cpp`、
+    `libexec/pi-cpp/bin/{fd,rg}` 与许可证，解压后三个二进制 `--version` 均可执行。Windows ZIP 仅完成 CMake/CI
+    配置，需由 Windows CI runner 实际运行验证。
+- **E3 终端自动矩阵与验收清单**：
+  - `tests/rpc_test.py::test_tui_bridge` 扩展为强制 Kitty/iTerm2/半块与 auto 环境探测 9 组断言
+    （`KITTY_WINDOW_ID`、`TERM=xterm-ghostty`、`WEZTERM_EXECUTABLE`、`TERM_PROGRAM=iTerm.app|WezTerm`、
+    `LC_TERMINAL=iTerm2`，半块禁止出现原生转义序列）。
+  - 新增 [terminal-acceptance.md](terminal-acceptance.md)，记录自动化覆盖范围与 Linux/macOS/Windows 真机清单；
+    真实终端/平台实机验收仍未执行。
+- **E2/E6 dry-run 流程**：
+  - `scripts/real_provider_e2e.py --dry-run` 在凭据检查前对全部选中 provider 输出 `would-run` 计划
+    （模型、鉴权方式、凭据 env 是否配置、缺失的必需 env），不回退为 skipped、不发请求；summary 增加
+    `dryRun`/`wouldRun`。
+  - `scripts/smoke_pi_mcp_runtime.py` 新增 `--dry-run`，无需 package-dir/真实凭据即可输出计划 JSON；
+    缺少 package-dir 且非 dry-run 仍返回退出码 2。
+  - `.github/workflows/real-provider.yml` 增加 `dry_run` 输入并通过 `--dry-run` 透传；
+    `tests/rpc_test.py::test_script_dry_runs` 覆盖两脚本 dry-run、缺 creds 计划与参数错误。
+- **验证**：`cmake --build build -j$(nproc)` 成功；`ctest --test-dir build --output-on-failure -j$(nproc)`
+  **15/15 通过**（含 `rpc` 138.74s、`rpc_upstream_parity` 20.41s）；本地 TGZ 打包与解压冒烟通过。
+- **遗留**：真实 provider/MCP/OAuth 凭据验收（E2/E6）、Windows CI 首次实际运行、Windows/macOS/真实终端
+  人工验收（E3）；本轮改动未提交。
+
+### 4.17 阶段 3A 验收执行收尾（2026-12-31）
+
+- **E2 验收手册与脚本**：
+  - 新增 [acceptance-runbook.md](acceptance-runbook.md)，覆盖 13 个 provider 的鉴权环境变量/默认模型/必需 env、
+    `--dry-run` 与真实运行命令、JSON 报告字段、CI 手动触发与验收记录模板。
+  - `scripts/real_provider_e2e.py` 增加 `--agent-dir`（或 `PI_CODING_AGENT_DIR`）指定 OAuth `auth.json`
+    来源目录；dry-run 追加 `authStoreAvailable`；无效 `--agent-dir` 返回 2；`tests/rpc_test.py::test_script_dry_runs`
+    覆盖 `--agent-dir` 与错误路径。
+  - 本地无凭据复验：13/13 provider 输出 `would-run`、`skipped=0`、`failed=0`；`--agent-dir` 指向含
+    `auth.json` 目录时 `authStoreAvailable=true` 且 `credentialConfigured=null`。
+- **E6 验收手册**：`acceptance-runbook.md` 补齐本地 mock 冒烟与真实 MCP/OAuth 执行步骤；
+  本地 dry-run 返回 `ok=true`、4 步计划；缺少 `--package-dir` 非 dry-run 返回 2。
+- **E3 验收步骤**：`docs/terminal-acceptance.md` 增加执行/记录入口，明确 Linux PTY 自动化通过但真实
+  Kitty/iTerm2/xterm、macOS、Windows Terminal 人工验收仍待外部执行。
+- **E4 发布物复验**：`cmake --build build` 成功；`cpack -G TGZ` 与 `cpack -G DEB` 生成
+  `pi-cpp-0.1.0-Linux.tar.gz` / `pi-cpp_0.1.0_amd64.deb`，解包后 `pi-cpp --version`、
+  `libexec/pi-cpp/bin/{fd,rg} --version` 均可执行（fd 10.5.2、ripgrep 16.0.0）。
+  Windows ZIP 与 RPM 本机不可直接复验：RPM 见阶段0 CentOS Stream 9 podman 记录，Windows ZIP 待 Windows CI。
+- **验证**：`.github/workflows/*.yml` 经 PyYAML 解析通过；`ctest --test-dir build --output-on-failure -j$(nproc)`
+  **15/15 通过**（`rpc` 138.64s、`rpc_upstream_parity` 20.43s）。
+- **遗留**：真实 provider 账号（E2）、真实 MCP/OAuth（E6）、真实终端/Windows/macOS（E3）与 Windows runner
+  ZIP（E4）需外部条件；本轮改动未提交。
+
+### 4.18 阶段 3B 实施结果（2026-12-31，T6/S10 + X8 剩余 + 本地终端验收）
+
+- **T6/S10**：
+  - 新增根 `CHANGELOG.md` 与 `cmake/generate_changelog_header.cmake`，构建时生成并嵌入 `pi_changelog.hpp`，
+    CMake 建立依赖并随安装包分发 `CHANGELOG.md`；
+  - `/changelog` 改为读取内置数据，仍按 `## [x.y.z]` 解析倒序；
+  - 启动时按 `lastChangelogVersion` 与当前版本比较，自动显示「What's New」摘要并持久化版本；
+    支持 `collapseChangelog` 折叠与 `extensionChangelogVersions` 扩展更新提示；设置往返/校验覆盖。
+- **X8 剩余**：
+  - `node:tls` 客户端/服务端 `alpnProtocols` 经 host OpenSSL 协商，`TLSSocket.alpnProtocol` 握手后暴露；
+  - `node:crypto.diffieHellman(serialized KeyObject)` 支持 KeyObject/Buffer/string（PEM/DER），
+    在 host 用 OpenSSL `EVP_PKEY_derive` 派生；
+  - `node:worker_threads` 支持 `MessagePort` 通过 `workerData`/`transferList` 转移、host-backed
+    `MessageChannel` 端口对、`receiveMessageOnPort`/`postMessage` 端口编码与 worker parent port 轮询。
+  - `tests/test_pi_ext_host.cpp` 断言 ALPN/EC DH；`tests/rpc_test.py::test_pi_ext_net_worker` 断言转移端口双向通信。
+- **本地终端验收**：Debian 12 + X11 下真实 Kitty 0.26.5 与 XTerm 379 各 **31/31** 通过并记录于
+  `docs/terminal-acceptance.md`（启动/缩放/流式取消/选择器/扩展模态/多行/编辑/剪贴板/媒体协议/OSC 52/`/share`/
+  键盘协议/退出）。期间发现并修复真实终端未启用键盘协议导致 Shift+Enter 无效：
+  `cmake/patches/ftxui/.../app.cpp` 启用 Kitty keyboard protocol（`CSI >1u`/`CSI <u`）与 xterm
+  modifyOtherKeys level 1（`CSI >4;1m`/`CSI >4;0m`）；`terminal_input_parser.cpp` 通用解析 CSI-u
+  修饰键（Ctrl+字母、Shift+Enter、Shift+Tab、UTF-8 等）；`tests/rpc_test.py` 增加协议启用与 CSI-u
+  Ctrl+J 回归并修正 `/settings` 折叠行断言。Kitty 0.26.5 在 `/copy` OSC 52 后退出 SIGSEGV 经最小复现
+  确认是终端外部缺陷，pi-cpp 退出码 0。macOS 与 Windows Terminal 按用户要求明确暂缓，不计入本轮失败。
+- **验证**：`cmake --build build -j$(nproc)` 成功；`ctest --test-dir build --output-on-failure -j$(nproc)`
+  **15/15 通过**（`rpc` 154.65s、`rpc_upstream_parity` 20.50s）；`cpack -G TGZ`/`-G DEB` 解包后
+  `pi-cpp --version`、`fd 10.5.2`、`rg 16.0.0` 可执行，且包内包含 `CHANGELOG.md`。本轮改动未提交。
+
+### 4.19 阶段 3B+ 进展（2026-12-31，md4c / TUI 增强 / E6 本地真实包）
+
+- **TUI Markdown**：内嵌 `tmp/md4c-0.5.3` 提取为项目源码并接入 CMake；assistant/text 消息由 md4c 解析后映射为 FTXUI 元素，覆盖标题、段落、强调、链接、代码/围栏、引用、列表/任务列表、表格等；原始 HTML 按纯文本处理，不执行；测试更新 Markdown 渲染断言，`docs/tui.md` 同步说明。
+- **TUI 小步增强**：`get_ui_settings` 增加 `sessionDir`，`/resume` 使用 RPC 解析后的有效会话目录；`/settings` 与 `/tree` 支持 `/` 搜索过滤（保持 `/settings` 默认平铺行兼容现有测试）、扩展 `select` 支持输入搜索过滤与 backspace/Esc 清空；`/share`、`/bug` 改用 shell-like tokenizer 支持带空格引号/转义路径；`/tree` 搜索显示父级匹配路径（无匹配自动关闭并提示）。
+- **E6 本地真实包**：用本地 npm 安装的 `pi-mcp-adapter@7.0.1`（40 个依赖，本地安装目录）跑真实 stdio mock MCP：`--runtime node` 全通过；`--runtime quickjs` 报 `Extension JavaScript promise timed out`，已记录在 `acceptance-runbook.md` 与 `terminal-acceptance.md`/本页 E6 行，外部 MCP/OAuth 仍待账号。
+- **验证**：`cmake --build build -j$(nproc)` 通过；`python3 tests/rpc_test.py build/pi-cpp` 全量通过（含 `/settings`、扩展 select 搜索、树/扩展 UI 与新增 CSI-u 回归）；`ctest --test-dir build --output-on-failure -j` 15/15 通过；`smoke_pi_npm.py --packages pi-caveman --runtime node --runtime-smoke` 通过（loaded=1）。Windows CI 实跑按用户要求待提交后 GitHub Actions 验证；远程自更新/Homebrew/npm 分发本轮不做。
+
+### 4.20 阶段 3B+ 收口（2026-12-31）
+
+- **测试稳定性**：`06_async_queue_cancel_recovery` 夹具等待改为轮询 SLOW 响应并容忍超时；定向单夹具 3 次与 `rpc_conformance` 全套通过。
+- **配置与审计**：`pi config` 列出/切换 package 内资源（`source`/`relativePath`，写入 package filter）；`test_pi_config_cli` 增加本地包断言并通过；`emitResourcesDiscover` 收集主题路径不再抛错。
+- **QuickJS Node 兼容**：
+  - `webcrypto.subtle` 支持 RSA-PSS/RSASSA-PKCS1-v1_5/ECDSA/ECDH 的 generateKey/importKey/exportKey/sign/verify/deriveBits；
+  - `X509Certificate` 通过新增宿主 `node.crypto.x509` 做 OpenSSL 解析与 checkHost/checkEmail/checkIP/checkIssued/checkPrivateKey/verify；
+  - `node:http` 服务端支持 chunked 请求体与 HTTP/1.1 keep-alive；测试补 keep-alive 连续请求与 raw chunked POST。
+- **TUI**：md4c 0.5.3 vendored 接入；`sessionDir` 经 `get_ui_settings` 传递；`/settings`、`/tree`、扩展 select 支持 `/` 或输入搜索；`/tree` 支持 `←`/`→` 折叠/展开；`/share`、`/bug` 支持 shell-like 引号/转义分词。
+- **E6 本地真实包**：`pi-mcp-adapter@7.0.1` + stdio mock 在 `--runtime node` 通过，`--runtime quickjs` 超时已记录；真实 provider/OAuth 仍需凭据。
+- **验证**：定向 `test_pi_ext_quickjs`、`test_pi_ext_net_worker`、`test_pi_config_cli` 通过；全量 `ctest` **15/15 通过**（`rpc` 151.87s、`rpc_conformance` 1.84s）；`audit_pi_ext_exports.py --stubs` 为 17 个明确的 host/Cloudflare/Interactive/inspector/fork 边界项（无未标注 stub）。Windows CI 待提交后由用户验证；远程自更新/Homebrew/npm 分发本轮不做。
+
 ## 5. 明确不做（不计入差距）
 
 `themes`/主题运行时、ACP、PowerShell、MCPApps UI、真 overlay/坐标焦点、Markdown 表格/链接/斜体、
@@ -622,10 +742,10 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
 - **部分完成项保持现状并在此标注**（不再继续补齐）：
   - `S7` `warnings.anthropicExtraUsage` 仅存储/暴露，pi-cpp 无对应 Anthropic extra-usage 告警源可抑制；
     `warnings.*` 目前只门控启动 stderr 诊断与 TUI 启动信任提示，不门控运行时事件流。
-  - `S5` 只实现过滤档位与 `app.tree.filter.*` 按键；树选择器的搜索过滤、折叠/展开（上游 `foldedNodes`/search query）未做。
+  - `S5` 已实现过滤档位、`app.tree.filter.*` 按键、树选择器搜索过滤与左右键折叠/展开（折叠状态为会话内临时状态）。
   - `S12`/`C1`/`C2` 主题与 `fullscreen` 视觉运行时保持 no-op，只保证参数被接收、校验并输出诊断，不伪装生效。
-- **`E2`/`E6` 无真实凭据**：用户当前不提供真实 provider key 与 MCP OAuth 凭据，这两项只能做 `--dry-run`，
-  不计入本轮可验收范围。
+- **`E2`/`E6` 无真实凭据**：用户当前不提供真实 provider key 与 MCP OAuth 凭据，真实账号/服务验收仍待外部条件；
+  阶段 1 已完成 `--dry-run` 流程、CI 输入与自动化断言，真实网络请求不在本轮可验收范围。
 
 ---
 
@@ -670,9 +790,9 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
   `A6` 有独立断言且无 provider 时行为不变。
 
 ### 批次 F：工程化与验收（P1/P2）
-- **进度**：`E5`（C++ SDK 文档 [sdk.md](sdk.md)，覆盖全部五层）**已完成**（见 §2/§4.11）；
-  剩余 `E1`（基线可复现）、`E2`/`E6`（真实 provider/MCP 验收）、`E3`/`E4`（终端实机清单、macOS/Windows 发布物）。
-- **依赖**：`E1` 独立；`E2`/`E6` 依赖用户提供凭据（**当前不提供，只能 `--dry-run`**）。
+- **进度**：`E5`（C++ SDK 文档）与 `E1`（离线基线）已完成；**阶段 1（2026-12-31）完成 `E4`、`E3` 自动矩阵/验收清单、
+  `E2`/`E6` dry-run 流程**（见 §2/§4.16）；剩余为真实凭据验收与真实终端/Windows CI 实机验证。
+- **依赖**：`E1` 独立；`E2`/`E6` 真实请求依赖用户提供凭据；`E3` 真实终端验收依赖对应平台环境。
 - **验收**：离线环境可跑 `compare_rpc.py`（fixtures 或脚本装好 `pi@1.11.0`）；
   `real_provider_e2e.py --dry-run` 与至少一个非 DeepSeek provider 实机记录；CI 产物包含预期格式；
   `docs/sdk.md` 覆盖 `pi::agent`/`pi::ai` 公开头与 ABI 约定。
@@ -715,6 +835,10 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
    批次 E 的 `A1`/`A2`、批次 F 的 `E5`、**批次 G 的 `X11`/`E1`**、**批次 H 的 `T5`/`T2`/`T4`**、
    **批次 I 的 `S9`/`C3`/`A4`**、**批次 J 的 `A3`/`S6`/`A6`**
    （见 §2/§4.9/§4.10/§4.11/§4.12/§4.13/§4.14/§4.15）
-1. `T6`+`S10`（CHANGELOG 数据源与版本提示）继续暂缓
-2. 批次 F 剩余（`E3`/`E4`；`E2`/`E6` 需外部凭据）
-3. 明确不做：§5 列出的项目（含 2026-12-29 追加的 `T4` 上传服务、`X11` decorator/JSX）；`A6` 的 provider composer 按上游实际不存在；`A5` 保持撤回（§3）
+1. 阶段 2/3A/3B 已完成（2026-12-31）：`P1`/`P2`/`X7`/`X8` 可行范围、验收执行手册与本地 dry-run/打包复验、
+   `T6`/`S10`、`X8` 剩余 ALPN/`diffieHellman(serialized)`/worker `MessagePort` 转移；`X8` 的 fork 真 IPC、
+   共享内存/完整 transferable、Cloudflare 沙箱等明确不做/Node 兜底
+2. 批次 F 收尾：`E3` Linux Kitty/xterm 本地实机验收已完成并记录；剩余 macOS/Windows Terminal 明确暂缓，
+   `E2`/`E6` 真实凭据验收与 Windows runner ZIP 实跑待外部条件
+3. 下一步修复/增强计划：按 `ToDo.md` 后续批次推进长尾兼容与真实环境验收
+4. 明确不做：§5 列出的项目（含 2026-12-29 追加的 `T4` 上传服务、`X11` decorator/JSX）；`A6` 的 provider composer 按上游实际不存在；`A5` 保持撤回（§3）

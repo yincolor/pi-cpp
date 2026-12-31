@@ -6,6 +6,11 @@ then drives a pi-cpp RPC prompt that calls the adapter's `mcp` proxy tool.
 Requires an installed pi-mcp-adapter package directory (with dependencies):
 
   python3 scripts/smoke_pi_mcp_runtime.py --package-dir /path/to/pi-mcp-adapter
+
+Use --dry-run to validate the binary and print the planned smoke configuration
+without requiring the package directory, network access, or credentials:
+
+  python3 scripts/smoke_pi_mcp_runtime.py --pi-cpp ./build/pi-cpp --dry-run
 """
 import argparse
 import http.server
@@ -160,19 +165,44 @@ def free_port_file_wait(port_file: str, proc: subprocess.Popen, timeout: float =
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pi-cpp", default="./build/pi-cpp")
-    ap.add_argument("--package-dir", required=True, help="installed pi-mcp-adapter package directory")
+    ap.add_argument("--package-dir", default="", help="installed pi-mcp-adapter package directory (required unless --dry-run)")
     ap.add_argument("--runtime", default="quickjs", choices=["quickjs", "node", "auto"])
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="validate inputs and print the planned smoke configuration without running")
     args = ap.parse_args()
 
-    package_dir = os.path.abspath(args.package_dir)
-    if not os.path.isdir(package_dir):
-        print(f"package dir not found: {package_dir}", file=sys.stderr)
-        return 2
     pi_cpp = os.path.abspath(args.pi_cpp)
     if not os.path.isfile(pi_cpp):
         print(f"pi-cpp binary not found: {pi_cpp}", file=sys.stderr)
+        return 2
+    package_dir = os.path.abspath(args.package_dir) if args.package_dir else ""
+    if package_dir and not os.path.isdir(package_dir):
+        print(f"package dir not found: {package_dir}", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        print(json.dumps({
+            "ok": True,
+            "dryRun": True,
+            "pi_cpp": pi_cpp,
+            "package_dir": package_dir or None,
+            "runtime": args.runtime,
+            "timeout": args.timeout,
+            "steps": [
+                "start local stdio MCP mock server",
+                "start local OpenAI-compatible SSE mock model",
+                "run RPC prompt calling mcp proxy tool",
+                "verify tool result echo:mcp-hi and final reply mcp done",
+            ],
+            "checks": {
+                "binary_exists": True,
+                "package_dir_exists": bool(package_dir),
+            },
+        }, ensure_ascii=False, indent=2))
+        return 0
+    if not package_dir:
+        print("error: --package-dir is required unless --dry-run is used", file=sys.stderr)
         return 2
 
     root = tempfile.mkdtemp(prefix="pi-cpp-mcp-smoke-")

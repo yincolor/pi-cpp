@@ -3334,3 +3334,229 @@
   - Radius 标签/警告仅 mock 测试，真实网关/凭据验收需 `E2`/`E6` 外部条件。
   - `rpc_upstream_parity` 仍受本机 Node/扩展依赖环境限制。
   - 本轮与此前所有批次的改动均未提交（用户要求直接改、不提交）。
+
+## 2026-12-30 — 批次 P3：`grep`/`find` 改用上游 ripgrep/fd
+
+- **范围**：按用户要求将 `grep`/`find` 从 Linux 专用 mtgrep/fnd 原生后端 + 非 Linux 内置回退，改为与上游 pi 一致地调用外部 `ripgrep`（`rg`）与 `fd`（兼容 `fdfind`）；未提交。
+- **完成项**：
+  - `src/tools/src/search.cpp`：`grep` 查找 `<agentDir>/bin/rg` 或 `PATH` 的 `rg`，调用参数与上游一致
+    （`--no-config --json --line-number --color=never --hidden`、`--ignore-case`/`--fixed-strings`/`--glob`/`--context`）；
+    流式解析 ripgrep JSON（`text`/base64 `bytes`），达到 limit 后只保留尾随 context 并提前终止子进程；
+    复现 100 匹配/500 字符/50KB 截断、`details` 与通知文本。`find` 查找 `fd`/`fdfind`，调用参数与上游一致
+    （`--hidden`、无 `.git` 祖先时 `--no-require-git`、`--glob --max-results limit+1`、路径模式 `--full-path`/
+    相对模式拼接转义根路径/全小写 pattern `--ignore-case`）；复现 fd 相对路径输出、1000 条/50KB 截断与通知。
+    移除内置 C++ grep/find 实现与 mtgrep/fnd 运行时查找。
+  - `CMakeLists.txt`：移除 mtgrep/fnd 的构建、`PI_CPP_HAVE_NATIVE_SEARCH`、pcre2/lzma/liburing/jemalloc 查找、
+    测试依赖与许可证安装；保留 `third_party/mtgrep`、`third_party/fnd` 历史源码。
+  - 测试：`tests/test_tools.cpp` 的 real-backend 测试对齐本机 rg/fd 上游语义（正 glob 覆盖 `.gitignore`、fixture 调整）；
+    `testNativeSearchBackends` 改为通过 `<agentDir>/bin/rg`、`fd` 伪工具验证查找优先级、JSON 解析与 limit。
+  - 文档/CI：重写 `docs/search-backends.md`；更新 `docs/install.md`、`docs/sdk.md`、`docs/ci.md`、
+    `docs/parity-status-2026-12-29.md`（P3 标记完成）；`.github/workflows/ci.yml` 与 `real-provider.yml`
+    安装 `ripgrep`/`fd-find` 并移除原生搜索依赖。
+- **验证命令与结果**：
+  - `cmake --build build -j$(nproc)`：成功。
+  - `./build/pi-cpp-test-tools`：`tools tests passed`。
+  - `ctest --test-dir build --output-on-failure -R 'tools|core' -j2`：**2/2 通过**（0.49s）。
+- **遗留风险/边界**：
+  - 运行时依赖外部 `rg`/`fd`，当前未实现上游的缺失自动下载（`PI_OFFLINE` 下载器）；找不到工具时直接报上游一致的
+    “not available and could not be downloaded”错误。
+  - Windows 路径模式以 fd 全量列举 + 工具层 glob 近似，未在 Windows 实机验证；CI 的 portable 测试不含 `tools`。
+
+## 2026-12-30 — 内置 fd / ripgrep 随项目分发
+
+- **范围**：按用户要求把 `tmp/` 中按 OS/CPU 架构准备的 `fd` 10.5.2 与 `ripgrep` 16.0.0 预编译可执行文件
+  按 C++ 项目 vendored 方式集成到 `third_party/`，供测试与 deb/rpm/安装包分发使用；运行时优先内置工具，
+  不依赖系统安装或联网下载；未提交。
+- **文件与布局**：
+  - `third_party/fd/bin/{linux-x86_64,linux-aarch64,windows-x86_64,windows-aarch64}/fd(.exe)` 与
+    `third_party/ripgrep/bin/{linux-x86_64,linux-aarch64,windows-x86_64,windows-aarch64}/rg(.exe)`。
+  - 同时保存各自上游 `README.md`、许可证（fd: Apache-2.0/MIT；ripgrep: COPYING/MIT/UNLICENSE）及 `VERSION`。
+- **CMake/打包**：
+  - `CMakeLists.txt` 按 `CMAKE_SYSTEM_NAME`/`CMAKE_SYSTEM_PROCESSOR` 选择平台二进制，构建时复制到
+    `${CMAKE_BINARY_DIR}/libexec/pi-cpp/bin/`，并让 `pi-cpp`、`pi-cpp-test-tools`、`pi-cpp-test-core`
+    依赖 `pi-cpp-bundled-tools`。
+  - 安装到 `${CMAKE_INSTALL_LIBEXECDIR}/pi-cpp/bin/`，许可证/版本文件安装到 `${PI_CPP_LICENSE_DIR}`；
+    CPack DEB/RPM 自动包含；RPM license 字段补充 Apache-2.0/Unlicense。`scripts/install.sh --uninstall`
+    同步清理 `libexec/pi-cpp` 与 licenses 目录。
+- **运行时**：
+  - `src/tools/src/search.cpp` 查找顺序改为：`PI_CPP_TOOLS_DIR` 显式覆盖 → 可执行文件相对
+    `libexec/pi-cpp/bin`（构建树 `<exeDir>/libexec/...` 与安装树 `<exeDir>/../libexec/...`）→
+    `<agentDir>/bin` → `PATH`；找不到时保留上游错误文案，不自动下载。
+- **测试/CI/文档**：
+  - `tests/test_tools.cpp::testGrepFindLs` 隔离 `PATH`/`<agentDir>` 验证使用内置工具；
+    `testNativeSearchBackends` 改用 `PI_CPP_TOOLS_DIR` 注入伪工具。
+  - `.github/workflows/ci.yml`、`real-provider.yml` 移除系统 `ripgrep`/`fd-find` 安装；DEB 冒烟检查
+    `/usr/libexec/pi-cpp/bin/{fd,rg}`。
+  - 更新 `docs/search-backends.md`、`docs/install.md`、`docs/ci.md`、`docs/sdk.md` 与 parity-status。
+- **验证**：
+  - `ctest --test-dir build -R '^(tools|rpc_upstream_parity)$' --output-on-failure`：2/2 通过；
+    `ctest --test-dir build --output-on-failure -j$(nproc)`：**15/15 通过**。
+  - `cmake --install build --prefix /tmp/pi-cpp-install-test`：安装 `/tmp/pi-cpp-install-test/libexec/pi-cpp/bin/{fd,rg}` 与许可证文件；
+    将测试二进制按 `bin/` + `libexec/pi-cpp/bin/` 布局复制后运行 `tools` 测试通过（验证安装布局查找）。
+  - 本地 `cpack -G DEB` 生成包检查：`/usr/libexec/pi-cpp/bin/{fd,rg}` 与 fd/ripgrep 许可证/版本文件均已打包，DEB `Depends` 不含 ripgrep/fd。
+- **边界**：macOS 未提供预编译二进制，回退 `<agentDir>/bin`/`PATH`；Windows 内置二进制已纳入构建树与安装包，但 Windows
+  CI 仍不运行 POSIX `tools` 集成测试。
+
+## 2026-12-31 — 阶段 0：macOS arm64 内置工具与 CentOS Stream 9 RPM 验证
+
+- **macOS arm64**：将 `tmp/` 中的 fd 10.5.2 / ripgrep 16.0.0 纳入 `third_party/{fd,ripgrep}/bin/macos-aarch64/`，
+  附版本与许可证；CMake 映射 `Darwin`/`arm64` 到该目录并随构建/安装分发；`docs/install.md`、`docs/ci.md` 同步。
+- **Windows 内置工具检查**：`third_party/{fd,ripgrep}/bin/windows-{x86_64,aarch64}/` 的 `fd.exe`/`rg.exe`
+  均为对应架构 PE32+ 文件；CMake 的 `Windows` + `x86_64/amd64/aarch64/arm64` 平台映射覆盖上述路径。
+  Windows 实机未在本轮运行（CI 的 Windows portable 测试不包含 POSIX `tools` 集成测试）。
+- **跨发行版构建修复**：`src/ai/src/websocket.cpp` 仅在 `LIBCURL_VERSION_NUM >= 0x075600` 时包含
+  `curl/websockets.h`，低版本 libcurl（CentOS Stream 9 的 7.76）使用既有 no-WebSocket stub；宿主机构建成功。
+- **CentOS Stream 9 RPM 验证**（podman `quay.io/centos/centos:stream9-minimal`）：
+  - 安装编译/测试/打包依赖后容器内 CMake 配置、构建成功；`cpack -G RPM` 生成 `pi-cpp-0.1.0-1.x86_64.rpm`。
+  - 全新容器安装 RPM 后 `/usr/bin/pi-cpp --version` 正常，`/usr/libexec/pi-cpp/bin/{fd,rg}` 可运行并输出
+    `fd 10.5.2` / `ripgrep 16.0.0`；通过 mock SSE 调用安装态 `grep`/`find` 验证内置工具解析成功。
+  - 容器内 `ctest --test-dir /work/build --output-on-failure -j4`：**15/15 通过**。`rpc` 需安装 `node` 供
+    fixture 使用；`rpc_upstream_parity` 需 mock agent 配置（无默认模型时为环境问题）；`rpc` 首次运行因 root
+    可写 `/nonexistent.jsonl` 产生测试间污染，删除后通过。
+- **宿主机验证**：`cmake --build build -j4` 成功；`ctest --test-dir build --output-on-failure -j$(nproc)`
+  **15/15 通过**。
+- **文档**：`docs/install.md`、`docs/ci.md` 更新 RPM 跨发行版验证与 macOS arm64 说明。未提交。
+
+## 2026-12-31 — 阶段 1：E4 发布物 / E3 终端自动矩阵 / E2·E6 dry-run
+
+- **E4 发布物**：
+  - `CMakeLists.txt`：Linux CPack 生成器 `DEB;RPM;TGZ`，Windows `ZIP`，其余平台 `TGZ`。
+  - `.github/workflows/ci.yml`：Windows job 生成并校验便携 ZIP（`pi-cpp.exe`、`fd.exe`、`rg.exe`）；
+    Debian 12 job 生成 deb/rpm/通用 `tar.gz` 并解压校验 `bin/pi-cpp` 与 `libexec/pi-cpp/bin/{fd,rg}`；
+    package artifact 区分包与日志；`release` job 汇总 Linux 包与 Windows ZIP 发布。
+- **E3 终端自动矩阵与清单**：
+  - `tests/rpc_test.py::test_tui_bridge` 增加 9 组协议断言：强制 Kitty/iTerm2/半块 + auto 探测
+    `KITTY_WINDOW_ID`/`TERM=xterm-ghostty`/`WEZTERM_EXECUTABLE`/`TERM_PROGRAM=iTerm.app|WezTerm`/
+    `LC_TERMINAL=iTerm2`，半块模式禁止原生转义序列。
+  - 新增 `docs/terminal-acceptance.md`，记录自动化覆盖边界与 Linux/macOS/Windows 人工验收清单。
+- **E2/E6 dry-run**：
+  - `scripts/real_provider_e2e.py --dry-run` 在凭据检查前输出全部选中 provider 的 `would-run` 计划
+    （模型、鉴权方式、凭据 env 配置状态、缺失必需 env），summary 增 `dryRun`/`wouldRun`。
+  - `scripts/smoke_pi_mcp_runtime.py` 新增 `--dry-run`，无需 package-dir/真实凭据输出计划 JSON；
+    非 dry-run 缺 package-dir 仍退出 2。
+  - `.github/workflows/real-provider.yml` 增加 `dry_run` 输入；`tests/rpc_test.py::test_script_dry_runs`
+    覆盖两脚本 dry-run、缺 creds 计划与缺参错误。
+- **文档**：更新 `docs/parity-status-2026-12-29.md`（§4.7/§4.16/§5/§6）、`docs/gap-analysis.md`、
+  `GAPS.md`、`docs/ci.md`、`docs/install.md`、`docs/tui.md`、`docs/auth.md`、`docs/pi-extensions.md`、
+  `ToDo.md`，新增 `docs/terminal-acceptance.md`。
+- **验证**：
+  - `cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo` + `cmake --build build -j$(nproc)` 成功。
+  - `ctest --test-dir build --output-on-failure -j$(nproc)`：**15/15 通过**（`rpc` 138.74s、
+    `rpc_upstream_parity` 20.41s）。
+  - 本地 `cpack -G TGZ` 生成 `pi-cpp-0.1.0-Linux.tar.gz`，解压检查 `bin/pi-cpp`、
+    `libexec/pi-cpp/bin/{fd,rg}` 可执行并输出版本；已验证后删除临时 tar。
+  - `real_provider_e2e.py --dry-run` 与 `smoke_pi_mcp_runtime.py --dry-run` 手动输出计划 JSON 正常。
+- **边界/遗留**：Windows ZIP 仅完成 CMake/CI 配置，需 Windows CI 首次实际运行；真实终端/macOS/Windows
+  实机验收与真实 provider/MCP/OAuth 凭据验收待外部条件；YAML 未做机器解析（环境无 PyYAML/Ruby/actionlint）。
+  未提交。
+
+## 2026-12-31 — 阶段 2：P1 / P2 / X7 / X8 可行子集
+
+- **P1（pi-messages 调试/改写钩子）**：
+  - `src/ai/include/pi/ai/adapter.hpp`：`StreamRequest` 增加 `bool debug` 与
+    `std::function<std::optional<Json>(const Json&, const Model&)> onPayload`。
+  - `src/ai/src/pi_messages.cpp`：`debug=true` 时请求 URL 追加 `?debug=1`。
+  - `src/ai/src/stream_client.cpp`：发送前调用请求级 `onPayload`，返回值（非 `nullopt`）替换 payload。
+  - `tests/test_ai_client.cpp` / `tests/mock_http_test.py`：验证 query 与改写后的 payload/options。
+- **P2（工具结果细节对齐）**：
+  - `ToolResult::error` 统一带 `details={}`；bash `wall_time_seconds` 按上游 0.1s 舍入。
+  - `AfterToolCallResult` 增加 `structuredContent`/`usage`，`pi_ext_host.cpp` 解析并应用扩展钩子返回值；
+    内容被改写且未返回 `structuredContent` 时清除旧值。
+  - `tests/test_tools.cpp` / `tests/test_pi_ext_host.cpp` 增加逐工具 details/structuredContent 与钩子断言。
+- **X7**：`pi-durable` `NodeExecutionEnv.watch()` 采用 200ms 轮询 + 快照 diff，派发
+  `paths/created/deleted/updated`；`tests/test_pi_ext_host.cpp` 覆盖；Cloudflare 沙箱部分保持不做。
+- **X8（QuickJS Node 内建可行子集）**：
+  - `crypto`：`scryptSync`/`scrypt`、`generateKeyPairSync`/`generateKeyPair`、`createECDH`、
+    `createDiffieHellman`（显式 prime/位数；`diffieHellman(serialized)` 未做）、KeyObject PEM/DER 导出与签名验证。
+  - `tls`：`tls.connect`/`TLSSocket.connect` 与 TLS server（OpenSSL 非阻塞握手，支持 ca/cert/key/
+    rejectUnauthorized/servername）；修复 `inet_pton` 空指针导致 segfault、以及 TLS server 双 socket 轮询丢数据问题。
+  - `child_process.fork`（系统 node 执行 JS 模块，无 IPC，`send` 不支持）；
+    `worker_threads.moveMessagePortToContext` 基础兼容（返回原 port）。
+  - `tests/test_pi_ext_host.cpp` M3 用例覆盖 scrypt/keygen/sign/ECDH/DH/fork/tls/moveMessagePortToContext。
+- **文档**：同步 `docs/parity-status-2026-12-29.md`、`docs/node-compat.md`、`docs/pi-extensions.md`、
+  `docs/gap-analysis.md`、`GAPS.md`、`ToDo.md`、`Done.md`。
+- **验证**：
+  - `cmake --build build -j$(nproc)` 成功。
+  - `ctest --test-dir build --output-on-failure -j$(nproc)`：**15/15 通过**（`rpc` 152.02s、
+    `rpc_upstream_parity` 20.44s、`pi_ext` 2.71s）。
+- **遗留/边界**：完整 `worker_threads` IPC/worker 语义、`diffieHellman(serialized)`、Cloudflare 沙箱、
+  TLS 完整 ALPN/session 语义未做，继续由系统 Node 兜底/明确不做；下一阶段计划见 ToDo 与 parity-status §6。
+
+
+## 2026-12-31 — 阶段 3A：验收执行手册与本地复验（E2 / E3 / E4 / E6）
+
+- **验收手册**：新增 `docs/acceptance-runbook.md`，包含：
+  - E2 13 个 provider 的鉴权方式/凭据 env/默认模型/必需 env 矩阵、dry-run 与真实运行命令、报告字段、
+    CI 手动触发与记录模板；
+  - E6 `smoke_pi_mcp_runtime.py` dry-run / 真实 MCP/OAuth 冒烟步骤与检查项；
+  - E3 Linux PTY 自动化入口 + 真实终端（Kitty/iTerm2/xterm/macOS/Windows Terminal）验收步骤与记录项；
+  - E4 Linux TGZ/DEB/RPM 与 Windows ZIP 验证步骤；状态总览与验收记录表。
+- **E2 脚本增强**：`scripts/real_provider_e2e.py` 增加 `--agent-dir`（或 `PI_CODING_AGENT_DIR`）作为 OAuth
+  `auth.json` 来源目录；dry-run 增加 `authStoreAvailable`；无效 `--agent-dir` 返回 2。
+  `tests/rpc_test.py::test_script_dry_runs` 增加 `--agent-dir` 成功/失败断言。
+- **文档同步**：`docs/auth.md`、`docs/ci.md`、`docs/terminal-acceptance.md`、`docs/gap-analysis.md`、
+  `docs/parity-status-2026-12-29.md`（顶部、E2/E3/E4/E6 行、§4.17、§6）、`GAPS.md`、`ToDo.md`。
+- **本地验证**：
+  - 构建 `cmake --build build -j$(nproc)` 成功；
+  - E2 无凭据 dry-run：13/13 provider `would-run`，`skipped=0`、`failed=0`；`--agent-dir` 指向含
+    `auth.json` 目录时 `authStoreAvailable=true`、`credentialConfigured=null`；缺失目录返回 2；
+  - E6 dry-run：`ok=true`、4 步计划；缺 `--package-dir` 非 dry-run 返回 2；
+  - E4：`cpack -G TGZ` / `cpack -G DEB` 生成 `pi-cpp-0.1.0-Linux.tar.gz` / `pi-cpp_0.1.0_amd64.deb`；
+    解包后 `pi-cpp --version`、`fd 10.5.2`、`rg 16.0.0` 均可执行；
+  - `.github/workflows/*.yml` 经 PyYAML 解析通过；
+  - `ctest --test-dir build --output-on-failure -j$(nproc)`：**15/15 通过**（`rpc` 138.64s、
+    `rpc_upstream_parity` 20.43s）；
+  - 本地无 rpmbuild / Windows runner，RPM 沿用阶段 0 CentOS Stream 9 podman 结果，Windows ZIP 待 CI 实跑。
+- **遗留/外部条件**：E2 真实 provider 账号（非 DeepSeek）、E6 真实 MCP/OAuth、E3 真实终端/macOS/Windows
+  人工验收、E4 Windows CI 首次实跑；本轮改动未提交。
+
+## 2026-12-31 — 阶段 3B：T6/S10 + X8 剩余 + 本地真实终端验收
+
+- **T6/S10（CHANGELOG / What's New / 扩展更新提示）**：
+  - 新增根 `CHANGELOG.md` 与 `cmake/generate_changelog_header.cmake`，构建时生成并嵌入 `pi_changelog.hpp`；
+    CMake 建立依赖并把 `CHANGELOG.md` 随安装包分发；
+  - `/changelog` 改为读取内置数据，按 `## [x.y.z]` 解析倒序；
+  - 启动时按 `lastChangelogVersion` 与当前版本比较，自动显示「What's New」摘要并持久化版本；
+    支持 `collapseChangelog` 折叠与 `extensionChangelogVersions` 扩展更新提示；设置往返/校验覆盖。
+- **X8 剩余三项**：
+  - `node:tls` 客户端/服务端 `alpnProtocols` 经 host OpenSSL 协商，`TLSSocket.alpnProtocol` 握手后暴露；
+  - `node:crypto.diffieHellman(serialized KeyObject)` 支持 KeyObject/Buffer/string（PEM/DER），
+    在 host 用 OpenSSL `EVP_PKEY_derive` 派生；
+  - `node:worker_threads` 支持 `MessagePort` 通过 `workerData`/`transferList` 转移、host-backed
+    `MessageChannel` 端口对、`receiveMessageOnPort`/`postMessage` 端口编码与 worker parent port 轮询；
+  - `tests/test_pi_ext_host.cpp` 断言 ALPN/EC DH；`tests/rpc_test.py::test_pi_ext_net_worker`
+    断言转移端口双向通信。
+- **真实终端验收与键盘协议修复（Linux Debian 12/X11）**：
+  - 修复 FTXUI 未启用终端增强键盘协议导致真实 Kitty/xterm 的 `Shift+Enter` 无法换行：
+    `cmake/patches/ftxui/src/ftxui/component/app.cpp` 启动时按终端发送 Kitty keyboard protocol
+    `CSI >1u`（退出 `CSI <u`）或 xterm modifyOtherKeys level 1 `CSI >4;1m`（退出 `CSI >4;0m`）；
+    `terminal_input_parser.cpp` 通用解析 `CSI codepoint[;modifier]u`（Ctrl+字母、Shift+Enter、
+    Shift+Tab、大写字母、UTF-8 等）。
+  - 本地真实 Kitty 0.26.5 与 XTerm 379 各 **31/31** 通过（启动/缩放重绘/流式取消/选择器/扩展模态/
+    Ctrl+J/Shift+Enter/Ctrl+T/G/V/媒体图片协议与半块回退/OSC 52/`/share`/键盘协议/退出）；
+    结果与清单记录于 `docs/terminal-acceptance.md`；macOS 与 Windows Terminal 按用户要求明确暂缓。
+  - Kitty 0.26.5 在 `/copy` 触发 OSC 52 后退出 SIGSEGV，经最小复现确认是 Kitty 外部缺陷
+    （pi-cpp 退出码 0，xterm 退出 rc=0）。
+  - `tests/rpc_test.py` 增加 xterm 协议启用序列与 CSI-u `Ctrl+J` 回归，修正 `/settings` 的
+    `Collapse changelog` 可见行断言。
+- **文档同步**：`docs/parity-status-2026-12-29.md`、`docs/terminal-acceptance.md`、`docs/tui.md`、
+  `docs/acceptance-runbook.md`、`GAPS.md`、`ToDo.md`、`Done.md`。
+- **验证**：
+  - `cmake --build build -j$(nproc)` 成功；
+  - `ctest --test-dir build --output-on-failure -j$(nproc)`：**15/15 通过**（`rpc` 154.65s、
+    `rpc_upstream_parity` 20.50s）；
+  - `cpack -G TGZ` / `-G DEB` 生成并解包验证：`pi-cpp --version`、`fd 10.5.2`、`rg 16.0.0` 可执行，
+    包内含 `CHANGELOG.md`。
+- **遗留/边界**：fork 真 IPC、共享内存/完整 transferable、Cloudflare 沙箱保持不做/Node 兜底；
+  真实 provider/MCP 凭据与 Windows runner ZIP 仍需外部条件；macOS/Windows Terminal 按用户要求暂缓；
+  本轮改动未提交。
+
+## 2026-12-31 — 阶段 3B+ 收尾：稳定性、配置资源、Node 兼容、TUI Markdown/增强
+
+- **测试稳定性**：`tests/fixtures/rpc/06_async_queue_cancel_recovery.json` 与 `rpc_test.py` 对应夹具避免固定等待时序竞争；连续 3 次单夹具及全套 rpc_conformance 通过。
+- **配置/审计**：`pi config` 增加 package 内资源来源与开关（`packages_manager` list/set + `config_cli` 输出/切换）；`emitResourcesDiscover` 收集 `themePaths`；定向 `test_pi_config_cli` 通过。
+- **TUI**：接入 `tmp/md4c-0.5.3` 源码到 `third_party/md4c/` 并由 CMake 编译/嵌入，Markdown 解析覆盖标题/段落/强调/代码/引用/列表/任务列表/表格/链接；TUI `get_ui_settings` 增加 `sessionDir`；`/settings`、`/tree`、扩展 `select` 增加搜索；`/tree` 增加左右键折叠/展开；`/share`、`/bug` 使用 shell-like 参数解析；相关文档同步。
+- **QuickJS Node 兼容**：`webcrypto.subtle` 增加 RSA-PSS/RSASSA-PKCS1-v1_5/ECDSA/ECDH 非对称密钥生成/导入导出/签名验签/deriveBits；`X509Certificate` 增加 OpenSSL 真实解析与 host 校验（`node.crypto.x509`）；`node:http` 服务端增加 chunked 请求体解码与 HTTP/1.1 keep-alive；补 `tests/rpc_test.py` 断言（含 openssl 自签证书与 keep-alive/chunked 请求）。
+- **Windows 边界**：文档明确 Windows 下 Node 扩展后端不可用、QuickJS socket/server/spawn 不完整，建议复杂扩展使用 WSL/Git Bash；Windows CI 实跑按用户要求待提交后验证。
+- **验证**：`cmake --build build` 成功；定向 `test_pi_ext_quickjs`、`test_pi_ext_net_worker`、`test_pi_config_cli` 通过；全量 `ctest --test-dir build --output-on-failure -j$(nproc)` **15/15 通过**（`rpc` 151.87s）；`audit_pi_ext_exports.py --stubs` 17 项均为明确边界。
+- **遗留/边界**：真实 provider/MCP 凭据验收、marketplace、远程自更新/Homebrew/npm 分发、fork 真 IPC、worker SharedArrayBuffer/完整 transferable、Windows 原生扩展运行时仍保持延后/明确不做；本轮改动未提交。

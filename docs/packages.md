@@ -39,6 +39,7 @@
 - config 接入：`RuntimeConfig.packages` 保留 user/project 作用域；package 资源在旧 native
   `resolvePackages` 之后追加到 `extensionPaths`/`skillPaths`/`promptTemplatePaths`，并遵守
   `--no-extensions`/`--no-skills`/`--no-prompt-templates`；project packages 仅在项目受信任时加载。
+- 包内资源开关：`pi config [-l|--local] [-a|--approve] [--json]` 现在同时列出包内 extensions/skills/prompts/themes，标记 `[package: source]` 并切换 package filter（`+/-<relativePath>`），写入 settings `packages[].{extensions,skills,prompts,themes}`，保留其他字段；`--json` 资源项含 `source`/`relativePath`。
 - CLI：`pi-cpp packages install <source> [-l|--local] [-a|--approve] [-na|--no-approve] [--json]`、
   `remove|uninstall`、`update [source]`、`list`（支持 `--scope`/`--local`/`--json`）；
   顶层 `pi-cpp install|remove|uninstall|list` 与 `pi-cpp update <source>` 为上游同名别名，等价于
@@ -60,6 +61,10 @@
   注册正常；`npm:pi-caveman` 从 1.0.11 更新到 1.0.12 后 remove；GitHub 源
   `git:github.com/sorinirimies/pi-squeeze` clone/list/update/load/remove 通过。远端安装为手动
   验收，离线自动化仍以本地目录/fake source 为主。
+- 真实 npm 定期冒烟（2026-12-31 复跑）：`scripts/smoke_pi_npm.py --pi-cpp build/pi-cpp
+  --packages pi-caveman --runtime node --runtime-smoke` 通过（`pi-caveman@1.0.12`，loaded=1，
+  commands=1，runtime=ok）。CI/本地可定期以 `--packages` 或 `--search` 重新运行；不执行 npm
+  lifecycle scripts。
 - 真实包加载同时补齐扩展 `agent_settled` 事件派发（`RpcServer::emitAgentSettled` 现在会转发到
   extension runner；`tests/rpc_test.py::test_pi_ext_quickjs` 断言该事件）。
 - 已废弃：`pi-package.json` 资源包格式与旧 `packages add/.../validate` 自研 CLI 仍保留兼容

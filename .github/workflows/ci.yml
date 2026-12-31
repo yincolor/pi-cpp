@@ -1,6 +1,7 @@
+---
 name: CI
 
-on:
+"on":
   push:
   pull_request:
   workflow_dispatch:
@@ -32,8 +33,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++ pkg-config \
             libcurl4-openssl-dev libssl-dev zlib1g-dev libzstd-dev \
-            libpng-dev libjpeg-dev libwebp-dev \
-            libpcre2-dev liblzma-dev liburing-dev libjemalloc-dev
+            libpng-dev libjpeg-dev libwebp-dev
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -94,7 +94,14 @@ jobs:
         shell: pwsh
         run: |
           $vcpkg = $env:VCPKG_INSTALLATION_ROOT
-          & "$vcpkg\vcpkg.exe" install curl:x64-windows --clean-after-build
+          & "$vcpkg\vcpkg.exe" install `
+            curl:x64-windows `
+            openssl:x64-windows `
+            zlib:x64-windows `
+            zstd:x64-windows `
+            libpng:x64-windows `
+            libjpeg-turbo:x64-windows `
+            --clean-after-build
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -115,6 +122,8 @@ jobs:
       - name: Test (portable subset)
         shell: pwsh
         run: |
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          $env:PATH = "$vcpkg\installed\x64-windows\bin;$env:PATH"
           ctest --test-dir build -C Release -L portable --output-on-failure 2>&1 | Tee-Object -FilePath test.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: CLI smoke
@@ -126,6 +135,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pi-cpp --version failed" }
           & $exe --help | Select-Object -First 5
           if ($LASTEXITCODE -ne 0) { throw "pi-cpp --help failed" }
+      - name: Build ZIP package
+        shell: pwsh
+        run: |
+          Push-Location build
+          try {
+            cpack -C Release -G ZIP
+            if ($LASTEXITCODE -ne 0) { throw "cpack ZIP failed" }
+            $zips = @(Get-ChildItem -Filter "*.zip")
+            if ($zips.Count -eq 0) { throw "no ZIP package generated" }
+            $zip = $zips[0]
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
+            try {
+              $names = @($archive.Entries | ForEach-Object { $_.FullName })
+            } finally {
+              $archive.Dispose()
+            }
+            foreach ($exeName in @("pi-cpp.exe", "fd.exe", "rg.exe")) {
+              if (-not ($names | Where-Object { $_ -like "*$exeName" })) {
+                throw "ZIP package missing $exeName"
+              }
+            }
+            $names | Write-Output
+          } finally {
+            Pop-Location
+          }
       - name: Surface build errors as annotations
         if: failure()
         shell: pwsh
@@ -143,6 +178,12 @@ jobs:
               Write-Output "::error::[$f] $line"
             }
           }
+      - name: Upload ZIP package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-cpp-windows-zip
+          path: build/*.zip
+          if-no-files-found: error
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -156,7 +197,7 @@ jobs:
           if-no-files-found: ignore
 
   package-debian12:
-    name: Debian 12 (test + deb/rpm)
+    name: Debian 12 (test + deb/rpm/tar)
     runs-on: ubuntu-latest
     container: debian:12
     timeout-minutes: 60
@@ -183,7 +224,6 @@ jobs:
             cmake ninja-build g++ pkg-config \
             libcurl4-openssl-dev libssl-dev zlib1g-dev libzstd-dev \
             libpng-dev libjpeg-dev libwebp-dev \
-            libpcre2-dev liblzma-dev liburing-dev libjemalloc-dev \
             python3 dpkg-dev rpm file
       - name: Resolve package version
         id: version
@@ -208,20 +248,40 @@ jobs:
         run: |
           set -o pipefail
           ctest --test-dir build --output-on-failure 2>&1 | tee test.log
-      - name: Build deb and rpm packages
+      - name: Build deb, rpm and tar packages
         run: |
           set -o pipefail
           (
             cd build
             cpack -G DEB
             cpack -G RPM
-            ls -lh pi-cpp_*.deb pi-cpp-*.rpm
+            cpack -G TGZ
+            ls -lh pi-cpp_*.deb pi-cpp-*.rpm pi-cpp-*.tar.gz
           ) 2>&1 | tee package.log
+      - name: Smoke test generic tar package
+        run: |
+          set -euo pipefail
+          tar -tzf build/pi-cpp-*.tar.gz | tee tar-list.txt
+          grep -Eq '^[^/]+/bin/pi-cpp$' tar-list.txt
+          grep -Eq '^[^/]+/libexec/pi-cpp/bin/fd$' tar-list.txt
+          grep -Eq '^[^/]+/libexec/pi-cpp/bin/rg$' tar-list.txt
+          rm -rf /tmp/pi-cpp-tar && mkdir -p /tmp/pi-cpp-tar
+          tar -xzf build/pi-cpp-*.tar.gz -C /tmp/pi-cpp-tar
+          pkg_dir=$(find /tmp/pi-cpp-tar -mindepth 1 -maxdepth 1 -type d | head -1)
+          test -n "$pkg_dir"
+          test -x "$pkg_dir/bin/pi-cpp"
+          test -x "$pkg_dir/libexec/pi-cpp/bin/fd"
+          test -x "$pkg_dir/libexec/pi-cpp/bin/rg"
+          "$pkg_dir/bin/pi-cpp" --version
+          "$pkg_dir/libexec/pi-cpp/bin/fd" --version
+          "$pkg_dir/libexec/pi-cpp/bin/rg" --version
       - name: Install DEB and smoke test
         run: |
           apt-get install -y ./build/pi-cpp_*.deb
           pi-cpp --version
           pi-cpp --help >/dev/null
+          test -x /usr/libexec/pi-cpp/bin/fd
+          test -x /usr/libexec/pi-cpp/bin/rg
           echo "installed: $(command -v pi-cpp)"
       - name: Verify RPM metadata
         run: |
@@ -251,11 +311,8 @@ jobs:
           path: |
             build/*.deb
             build/*.rpm
-            configure.log
-            build.log
-            test.log
-            package.log
-          if-no-files-found: ignore
+            build/*.tar.gz
+          if-no-files-found: error
       - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -272,7 +329,7 @@ jobs:
   release:
     name: GitHub Release (tag)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: package-debian12
+    needs: [package-debian12, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -280,14 +337,21 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: pi-cpp-debian12-packages
-          path: dist
+          path: dist/linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: pi-cpp-windows-zip
+          path: dist/windows
       - name: Publish packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ls -lh dist
+          set -euo pipefail
+          find dist -maxdepth 2 -type f -print | sort
+          mapfile -t assets < <(find dist -maxdepth 2 -type f | sort)
+          test "${#assets[@]}" -gt 0
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --title "$GITHUB_REF_NAME" --generate-notes
           fi

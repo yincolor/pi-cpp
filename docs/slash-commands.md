@@ -27,7 +27,7 @@
 | `/trust` | 无 | 只读返回 `get_trust_status` 同构数据：`cwd`、`projectTrusted`、`hasTrustRequiringProjectResources`、`savedDecision` 与 `options`（label/trusted/savedPath/updates）；参数非空报 Usage |
 | `/scoped-models` | 无 | TUI 本地：`Enable Models for Cycling` 多选列表（`[x]`/`[ ]`，Enter 切换，Esc 保存到 settings `enabledModels`；全选等价于不限定，写空数组）。RPC 侧等价于 `update_settings {"enabledModels": [...]}` + `get_available_models` |
 | `/import <session.jsonl>` | JSONL 路径（可带引号） | TUI 本地：确认后调用 RPC `import_session`（与 `pi-cpp import` 共用 `importSessionFile`，保留 id/cwd/timestamp/entries），再 `switch_session` 载入；重复 id / 文件缺失返回 RPC 错误 |
-| `/changelog` | 无 | TUI 本地：读取可执行文件目录或 cwd 的 `CHANGELOG.md`，按 `## [x.y.z]` 解析并倒序显示；无文件/无版本条目显示 `No changelog entries found.` |
+| `/changelog` | 无 | TUI 本地：读取构建时嵌入的内置 `CHANGELOG.md`，按 `## [x.y.z]` 解析并倒序显示；无版本条目显示 `No changelog entries found.`；版本变化后首次启动自动显示「What's New」并持久化 `lastChangelogVersion` |
 | `/hotkeys` | 无 | TUI 本地：按 `keybindingDefinitions()` 展示生效键位（含用户覆盖）与扩展快捷键 |
 
 分发顺序：

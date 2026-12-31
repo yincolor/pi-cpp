@@ -1,16 +1,25 @@
 # pi-cpp vs 原版 pi-agent 差距审计与补足计划
 
-> 基线：pi-cpp 为 C++17 重实现，行为基准 `tmp/pi-1.11.0`（pi-agent）。当前构建无告警、
-> `ctest` 14/14（含 keybindings、rpc_conformance）、`rpc_test.py` 全绿、`compare_rpc.py` 6 records 0 diff、QuickJS 扩展
-> examples 70/70 event_errors=0、静态导出审计 0 missing。
+> 基线：pi-cpp 为 C++17 重实现，行为基准 `tmp/pi-1.11.0` / `tmp/pi-1.12.0`（pi-agent）。当前构建无告警、
+> `ctest` 15/15（含 keybindings、rpc_conformance、rpc_upstream_parity）、`rpc_test.py` 全绿、QuickJS 扩展
+> examples 70/70 event_errors=0、静态导出审计 0 missing。阶段1（2026-12-31）已完成 E4 发布物、
+> E3 终端协议自动矩阵/验收清单、E2/E6 `--dry-run` 流程（真实凭据与真机验收待外部条件）。
+> 阶段3A（2026-12-31）新增 [acceptance-runbook.md](acceptance-runbook.md)：补齐 E2/E3/E4/E6
+> 凭据/平台矩阵、执行命令与验收记录模板；`real_provider_e2e.py` 增加 `--agent-dir` 与 OAuth
+> `authStoreAvailable`，本地复验 dry-run、TGZ/DEB 解压与 15/15 ctest，真实账号/真机/Windows runner 待外部。
+>
+> **2026-12-31 最新进展（阶段3B+）**：`rpc_conformance` flaky 夹具加固；`pi config` package 资源开关；
+> QuickJS `webcrypto.subtle` 非对称/`X509Certificate` 解析/`node:http` chunked+keep-alive；
+> TUI md4c Markdown、搜索/树折叠、`sessionDir`、`/share`/`/bug` 引号解析；E6 本地 `pi-mcp-adapter`
+> Node 后端通过。真实账号验收、Windows CI 实跑与 marketplace/远程分发仍延后（Windows 扩展运行边界已文档化）。
 >
 > 结论概览：核心自动化/协议矩阵/TUI/扩展运行时/MCP/packages 主体已接近 parity；本轮已完成
 > P1 行为边缘（OpenAI thinkingFormat 全量、Google/Interactions/Azure/Cloudflare compat 与错误
 > 分类、摘要禁用 prompt cache、branchSummary 语义澄清）、原版 packages 复用，以及真实 npm
 > registry/GitHub git packages 安装/加载/更新/移除验收（同时补齐扩展 `agent_settled` 事件）。
-> 剩余差距集中在 **其他 provider 真实账号验收（用户仅有 DeepSeek key，已实机通过；其余按用户
-> 要求仅逻辑复刻不实测）、扩展 SDK 边缘（真实 npm/git 远端临时刷新、marketplace；`runToolCall` 与调度器边缘已补齐）、跨平台实机；
-> deb/rpm 打包已接入 Debian 12 CI。**
+> 剩余差距集中在 **其他 provider/MCP/OAuth 真实账号验收（当前仅 DeepSeek 实机通过；其余只做
+> mock + `--dry-run` 流程）、扩展 SDK 边缘（真实 npm/git 远端临时刷新、marketplace；`runToolCall` 与调度器边缘已补齐）、
+> 真实终端与 Windows CI 实机验收；Linux deb/rpm/tar 与 Windows 便携 ZIP 已接入 Release CI。**
 
 ## 一、AI Provider / 协议 / 认证
 
@@ -23,7 +32,7 @@
 | 重试/错误分类 | provider 级重试 + Retry-After + Google 429 final + socket/overflow 边界 + strict-tool 降级诊断；Azure/Google/Cloudflare 错误边界已补 | 基本对齐 | 真实 provider 验证错误分类 |
 
 **计划**：DeepSeek 已实机验收通过；其他 provider 无测试 key，仅复刻逻辑并保留
-`scripts/real_provider_e2e.py`，有账号后再实机验证。
+`scripts/real_provider_e2e.py`，有账号后按 [acceptance-runbook.md](acceptance-runbook.md) 实机验证。
 
 ## 二、Agent 核心 / 会话 / 压缩
 
@@ -49,9 +58,9 @@
 | 域 | 差距 | 补足计划 |
 | --- | --- | --- |
 | 扩展加载（pi.extensions / 目录 / 显式路径 / 排除） | ✅ 已对齐；真实 npm 包（pi-squeeze/billion-context-pi/pi-caveman）隔离加载与命令注册通过 | 持续用真实包回归 |
-| SDK parity | pi-agent-core 值导出基本 parity；pi-coding-agent 扩展必需面已覆盖；`DefaultPackageManager` 支持 settings/安装路径/资源发现/install/update/onMissing/update 检查；`agent_settled` 已转发；真实 npm packages 隔离加载正常；缺失 SDK helpers、`appendUsage`、`createMcpExtension` 资源工具与管理器、codemode 执行、`pi-durable` 文件/SQLite 持久化（Harness/transcript/signal、`storage/sqlite`、`storage/memory`、`storage/jsonl`、`node:sqlite` shim）、packages API 已补齐；工具元数据透传与 `tools.execute` 完整校验/hooks 已补齐；`pi-durable` `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 与 `AgentSession` reload/extension bindings、`pi-schema`/`pi-telemetry`/`pi-mcp` 扩展导出、`CombinedAutocompleteProvider` 已补齐；阶段1又补 pi-codemode 全导出、`MemoryStorage`/`UsageDoc`/`addUsage`/`recordUsage`/`createSession`、pi-ai `EventStream`/`InMemory*Store`/`ModelsError`/`providers/*`/`compat`/utils、pi-images wasm 与 `InteractiveMode`/`physicalDependency` 等值导出 | 仅剩 type-only 导出（ts-strip 剥离）、`NodeExecutionEnv.watch` 等平台适配细节与上游完整 conformance 套件按需补齐；其余按需 |
+| SDK parity | pi-agent-core 值导出基本 parity；pi-coding-agent 扩展必需面已覆盖；阶段2补齐 pi-messages `debug`/`onPayload`、工具 `details`/`structuredContent` 对齐与扩展 `afterToolCall` 透传；`DefaultPackageManager` 支持 settings/安装路径/资源发现/install/update/onMissing/update 检查；`agent_settled` 已转发；真实 npm packages 隔离加载正常；缺失 SDK helpers、`appendUsage`、`createMcpExtension` 资源工具与管理器、codemode 执行、`pi-durable` 文件/SQLite 持久化（Harness/transcript/signal、`storage/sqlite`、`storage/memory`、`storage/jsonl`、`node:sqlite` shim）、packages API 已补齐；工具元数据透传与 `tools.execute` 完整校验/hooks 已补齐；`pi-durable` `env`/`env/node`、`images/fit`、`storage/sqlite/cloudflare`、`testing` 与 `AgentSession` reload/extension bindings、`pi-schema`/`pi-telemetry`/`pi-mcp` 扩展导出、`CombinedAutocompleteProvider` 已补齐；阶段1又补 pi-codemode 全导出、`MemoryStorage`/`UsageDoc`/`addUsage`/`recordUsage`/`createSession`、pi-ai `EventStream`/`InMemory*Store`/`ModelsError`/`providers/*`/`compat`/utils、pi-images wasm 与 `InteractiveMode`/`physicalDependency` 等值导出；阶段2补齐 `NodeExecutionEnv.watch` 轮询实现 | 仅剩 type-only 导出（ts-strip 剥离）、`X8` 完整 IPC/worker 语义与上游完整 conformance 套件按需补齐；其余按需 |
 | 事件/UI/命令/tool/wrapper | ✅ 已对齐（message_end/turn_end/user_bash custom operations/provider_stream_event 等） | 继续按真实包回归 |
-| 第三类 Node 内建（http2/cluster/wasi/WebAssembly/tls.connect/完整 worker/vm 隔离） | 交系统 Node 兜底 | 保持兜底；`node:sqlite` 已提供 DatabaseSync/StatementSync shim；Windows Node 后端仍不做 |
+| 第三类 Node 内建（http2/cluster/wasi/WebAssembly/完整 worker IPC/vm 隔离） | 阶段2/3B补齐 `tls.connect` + ALPN、`crypto.scrypt`/密钥生成/ECDH/DH/`diffieHellman(serialized)`、非 IPC `fork`、worker `MessagePort` 转移/`MessageChannel`、`moveMessagePortToContext` 基础兼容；其余交系统 Node 兜底 | 保持兜底；`node:sqlite` 已提供 DatabaseSync/StatementSync shim；Windows Node 后端仍不做 |
 | ts-strip | 自研，支持主流 TS；不支持 enum/runtime namespace/decorator/JSX | 按需补 enum 等高频语法 |
 
 ## 五、MCP
@@ -68,7 +77,7 @@
 | 域 | 差距 | 补足计划 |
 | --- | --- | --- |
 | 行式对话/面板/编辑器/选择器/图片/斜杠命令 | ✅ 已对齐（含 /share /bug /trust、Ctrl+R、半块图片） | — |
-| Markdown 表格/链接/斜体、选择器搜索 | 🚫 按用户决定不做 | 保持不做 |
+| Markdown 渲染与选择器搜索 | ✅ 已接入内嵌 md4c 0.5.3（标题/段落/强调/链接/代码/引用/列表/任务列表/表格/围栏等）；`/settings`、扩展 select、`/tree` 支持 `/` 搜索过滤；`/share`、`/bug` 支持引号/转义路径 tokenizer；`sessionDir` 使用 RPC 解析的有效目录 | 后续可按需补树折叠等交互细节 |
 | Keybindings 运行时 | ✅ 平台默认 + legacy 迁移 + 冲突诊断 + `/settings` 与 `/reload` 热更新（阶段3） | — |
 | 主题运行时子系统 | 🚫 明确不做；插件/扩展修改主题直接抛错崩溃（用户 m08786） | 保持不做 |
 | 真 overlay/坐标焦点/完整主题组件库/富编辑器 | 🚫 明确不做 | 保持不做 |
@@ -80,19 +89,18 @@
 | --- | --- | --- |
 | CLI 子命令 | ✅ auth/mcp/sessions/stats/doctor/completion/extensions/import/usage/run limits/export | 对齐线上订阅额度、Radius 上传 |
 | Packages | ✅ 复用原版 pi-agent 扩展 package 包：settings `packages`（user/project）解析、npm/git/本地目录 source、`packages install/remove|uninstall/update/list` CLI、config 资源注入、`DefaultPackageManager` 最小语义；旧 `pi-package.json` CLI 保留兼容；真实 npm registry（pi-squeeze/billion-context-pi/pi-caveman 安装、pi-caveman 1.0.11→1.0.12 更新、remove）与 GitHub git 远端（clone/update/load/remove）已隔离验收 | 保持本地自动化回归覆盖；远端安装为手动验收 |
-| 预编译发布/安装器/远程自更新 | 🚫 暂不做预编译发布/通用安装器/公共 SDK 发布物（用户 m01357：只做 CMake 构建，后续仅需 deb/rpm 分发） | 等上传 GitHub 仓库后，用 CI Debian 12 容器构建、打包 deb/rpm、测试并提交 Release |
-| 跨平台 CI | ✅ GitHub Actions 双端已通过（Linux 全量 + Debian 12 打包、Windows MSVC portable）；macOS CI 已按需求移除 | Windows 实机人工验收与发行版兼容 |
-| 公共 C++ SDK / ABI | 可嵌入 API 已有；公共文档暂不作为当前目标（用户明确发布只做 CMake/deb/rpm） | 暂缓，按后续需求 |
+| 预编译发布/安装器/远程自更新 | ✅ 阶段1 已完成（2026-12-31）：CPack 生成 Linux deb/rpm/通用 tar.gz 与 Windows 便携 ZIP；Linux 包由 Debian 12 容器构建/解压校验，Windows ZIP 由 Windows CI 校验并随 Release 发布；不做远程自更新，macOS 安装包不在当前范围 | 首次 Windows CI Release 实际运行确认 |
+| 跨平台 CI | ✅ GitHub Actions 双端已通过（Linux 全量 + Debian 12 打包、Windows MSVC portable）；阶段1 新增 Windows 便携 ZIP 与 Linux tar 产物校验；macOS CI 已按需求移除 | Windows 实机人工验收与发行版兼容 |
+| 公共 C++ SDK / ABI | ✅ [sdk.md](sdk.md) 已完成五层公开头、依赖方向、线程模型、嵌套调用与 ABI 约定 | 随 API 变更维护 |
 
 ## 八、补足优先级（建议顺序）
 
-1. **已有测试基线**：Linux 构建无告警、`ctest` 14/14（含 keybindings、6 组 RPC conformance fixtures 覆盖错误路径/扩展 UI 取消全量与异步队列取消恢复、HTTP(S) ExternalSchemaResolver 与 provider 重试边界测试）、`rpc_test.py` 全绿；`compare_rpc.py` 需
-   修采样窗口（真实 HOME 下 0.2s grace 未收齐 agent events）。
+1. **已有测试基线**：Linux 构建无告警、`ctest` **15/15**（含 keybindings、6 组 RPC conformance fixtures 覆盖错误路径/扩展 UI 取消全量与异步队列取消恢复、HTTP(S) ExternalSchemaResolver 与 provider 重试边界测试、上游 baseline parity）、`rpc_test.py` 全绿；`compare_rpc.py --baseline` 已离线 0 diff（`E1` 完成）。
 2. **真实验收（按可用账号）**：DeepSeek key 已通过 `real_provider_e2e.py`；其他 provider 暂按用户
    条件只复刻逻辑不实测，待有 key/账号后补真实 OAuth/MCP/`update models`。
 3. **扩展 SDK 与工具边界**：核心扩展项已补齐（packages API、MCP 资源/管理器与默认 codemode exposure、核心内置 codemode 工具、pi-durable 文件/SQLite/memory/jsonl 持久化与完整 Storage/IndexedDB/store 适配、任务调度 phases/signal/waiting/abort/重试、`node:sqlite` shim、工具元数据/`tools.execute` 管线、复杂 package 依赖解析增强）；已补齐 packages 临时刷新/离线/autoload delta/pinned 更新与 `runToolCall`/pi-durable 调度器边缘；仍余 marketplace 与真实 npm/git 远端实机验收，Node 后端嵌套扩展工具已通过异步宿主桥支持。
-4. **跨平台/分发**：GitHub Actions Linux/Windows/Debian 12 已通过（macOS CI 已移除），
-   Windows 实机与 tag Release 流程待最终确认；Windows/macOS 安装包不在当前范围。
+4. **跨平台/分发**：阶段1 已完成 Linux deb/rpm/tar 与 Windows 便携 ZIP、Release 产物汇总和
+   E3 终端协议自动矩阵（9 组）；真实终端/Windows 实机验收与首次 tag Release 待环境确认，macOS 安装包不在当前范围。
 
 ## 九、明确不做（不变）
 
@@ -100,5 +108,5 @@
 > 扩展 UI 协议细节补齐（2026-12-31）。
 
 主题运行时子系统（插件/扩展修改主题直接抛错崩溃，用户 m08786）、ACP、PowerShell、MCPApps UI、pi-rust native 扩展协议、
-TUI 真 overlay/坐标焦点/完整主题组件库/富编辑器、TUI Markdown 表格/链接/斜体与选择器搜索、
+TUI 真 overlay/坐标焦点/完整主题组件库/富编辑器、
 自研 pi-package 资源包格式与自研远程市场（改为复用原版）。

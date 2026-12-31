@@ -259,7 +259,9 @@ import * as consumers from "node:stream/consumers";
 import { ReadableStream } from "node:stream/web";
 import { URL, URLSearchParams, pathToFileURL, fileURLToPath, domainToASCII, domainToUnicode } from "node:url";
 import { parseArgs, styleText, MIMEType, debuglog, stripVTControlCharacters } from "node:util";
-import { execFileSync, execFile, spawn } from "node:child_process";
+import { execFileSync, execFile, spawn, fork } from "node:child_process";
+import * as tls from "node:tls";
+import { MessageChannel, moveMessagePortToContext } from "node:worker_threads";
 import * as readline from "node:readline";
 import * as readlinePromises from "node:readline/promises";
 import { createRequire } from "node:module";
@@ -433,6 +435,126 @@ export default function m3Extension(pi) {
         crypto.randomBytes(4).length, crypto.randomUUID().length,
         Buffer.isBuffer(crypto.createHash("sha256").update("x").digest()),
       ];
+      const scryptHex = crypto.scryptSync("password", "salt", 16, { N: 16, r: 1, p: 1 }).toString("hex");
+      let scryptAsyncHex = "";
+      await new Promise((resolve, reject) => crypto.scrypt("password", "salt", 16, { N: 16, r: 1, p: 1 }, (err, key) => {
+        if (err) reject(err); else { scryptAsyncHex = key.toString("hex"); resolve(); }
+      }));
+      const rsaPair = crypto.generateKeyPairSync("rsa", { modulusLength: 1024 });
+      const rsaPublicPem = rsaPair.publicKey.export({ type: "spki", format: "pem" });
+      const rsaPrivateDer = rsaPair.privateKey.export({ type: "pkcs8", format: "der" });
+      const ecPair = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+      const ecPublicDer = ecPair.publicKey.export({ type: "spki", format: "der" });
+      let asyncPairOk = false;
+      await new Promise((resolve) => crypto.generateKeyPair("ec", { namedCurve: "prime256v1" }, (err, pub, priv) => {
+        asyncPairOk = !err && pub && priv && pub.asymmetricKeyType === "ec";
+        resolve();
+      }));
+      const aliceEcdh = crypto.createECDH("prime256v1");
+      const alicePub = aliceEcdh.generateKeys();
+      const bobEcdh = crypto.createECDH("prime256v1");
+      const bobPub = bobEcdh.generateKeys();
+      const ecdhMatch = aliceEcdh.computeSecret(bobPub).equals(bobEcdh.computeSecret(alicePub));
+      const dh1 = crypto.createDiffieHellman(256);
+      const dh2 = crypto.createDiffieHellman(dh1.getPrime(), dh1.getGenerator());
+      const dhPub1 = dh1.generateKeys();
+      const dhPub2 = dh2.generateKeys();
+      const dhMatch = dh1.computeSecret(dhPub2).equals(dh2.computeSecret(dhPub1));
+      const ecKeyA = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+      const ecKeyB = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+      const dhSecretA = crypto.diffieHellman({ privateKey: ecKeyA.privateKey, publicKey: ecKeyB.publicKey });
+      const dhSecretB = crypto.diffieHellman({ privateKey: ecKeyB.privateKey, publicKey: ecKeyA.publicKey });
+      const serializedDhMatch = dhSecretA.length > 0 && dhSecretA.equals(dhSecretB);
+      const signer = crypto.createSign("sha256");
+      signer.update("pair-sign");
+      const rsaSig = signer.sign(rsaPair.privateKey);
+      const verifier = crypto.createVerify("sha256");
+      verifier.update("pair-sign");
+      const rsaVerified = verifier.verify(rsaPair.publicKey, rsaSig);
+      const derVerifier = crypto.createVerify("sha256");
+      derVerifier.update("pair-sign");
+      const derPemVerified = derVerifier.verify(rsaPublicPem, rsaSig);
+      out.crypto_extra = [scryptHex, scryptAsyncHex, rsaVerified && derPemVerified, rsaPrivateDer.length > 0,
+        ecPublicDer.length > 0, asyncPairOk, ecdhMatch, dhMatch,
+        crypto.getCurves().includes("prime256v1"), serializedDhMatch];
+      const forkFile = path.join(process.cwd(), "m3-fork-child.js");
+      fs.writeFileSync(forkFile, "console.log('fork-ok');");
+      const forkChild = fork(forkFile, [], { cwd: process.cwd() });
+      let forkOut = "";
+      forkChild.stdout.on("data", (chunk) => { forkOut += Buffer.from(chunk).toString(); });
+      const forkCode = await new Promise((resolve) => forkChild.on("exit", (code) => resolve(code)));
+      fs.unlinkSync(forkFile);
+      const channel = new MessageChannel();
+      const movedPort = moveMessagePortToContext(channel.port1, {});
+      out.fork_extra = [forkCode, forkOut.trim(), movedPort === channel.port1];
+      const tlsKey = `-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDNQXKbTSh/biYr
+eiw/zCxnsJ69ijcldBFTyh1rVgJt21Sx58vf4bpAfbBuMEJf1415LCx703uD6dEi
+cCzq38z51VuGQvX8yyXa1MqiuTGd8L2NgkTrPCHDfc5rUkrtM5zlgHdn8rr04Gt5
+K4O1bI97ZdbUT5EsDNlQhewVd91Jbs79i6EGz2locYN3pPHo+ClqEgGFrOec4itD
+NukWWP48LvjTGJVfc724eNjZvX6cqduKiF6NiPv3cFGMy0YCrYoJwm6AtPeoXuHj
+T+gKDsbP6r4fkenvq7ASieVn/IEZ9jQ+nAC2aS0UPH/QFHsAb5RZBwZIIJo22Xc7
+9U9xTM5lAgMBAAECggEAAcw28sFEP4l5cBwL0ys4oFfdrA9P2FYh6Lf2dgA02T14
+im5bTMSvWu0+5Fgr3KcIqC0I3rTFeixMFp8g5ZW8N9v0h0KC4QnudPI0LCSvGJEJ
+N/oSHHVUXl/1tN7tpRI0p5XudcyccpScnF0TND2VLCGCNi3UOayLIrdpj+6S05fO
+06TzAH38oUsg+Nv8PmyMi3Wm66Rogu7cOdGC5TU2RczH7bzGS8OR/u9lhnN8qEG9
+DXwatGcs+YmQ6IfaxqOUKjyP8DORWxp7vHiZUGlj8+TSH418Z0AAtCLIi8lydULZ
+yIukevex7WXgkA1oy5csFsWrKb37S67CWZCxdjJFKQKBgQD8QoaIyIC4xpVTzbip
+OcagxRIeZHo6TKX1eGiO1/W5UZuBRu6w5haC4+143Q2IjLcBuXqpzpVj96fIALnb
+ryuOHXJ2U2Z6cTTWzjJ+fAyWaDy1fEcJyoVjht3FBx2v1MkRJgMLF0A19trm2AdR
+3rYpixuRgEUSCSGAqB9k+6T5dwKBgQDQTIN3718jIKEyWFNDJl2zdL6aTTRkdt7t
+PRj2BUC2o6Okzr+7M9lSsD51dnAixqEYmiBabdWLMX5Nva3Sd+vFmCQvI7cMhp9p
+NROyPzMV9vHRKwx0x09Z3RJml0jaxCWJDUH6s5j01+S8rgduQr4FJIzvPt+Hb7N9
+H2mHDWmuAwKBgE3jEHztQ2lJz1N3wltlvmFnV6fQqDiV7+vxyH7KSVF11Ai/aPVv
+pWW2kFzwC7ysjdjXdvs1EMUz8zb6mmgtFsqjZvMH3y1RBNqKAecx0AUknBIBFEH+
+qN7JBnJONylSDt7fmLL089t1o7MA4omxtRbwn4t2Sl0+Onzp6/+W/yITAoGBAJ2E
+vwa7ph5SVpRT5uMo6EMFTf4x1CUFH6AYTAAACOgU53OCRcuzcezuCs2ZO0ORIdIQ
++9ZmqM4SJ4lynzhCJ7HNU8+yGoMGaxaMZNCuqls527Rp8Yl+D6vNWlTqotWM7zWt
+KPAFUO4XNYrZsBTZtAj/kvR5f2BUQE+mqY7PvdMxAoGAUdfW8FKr5MU2PDzcpob2
+2snNvxczUxt2PUMxirvlzbpv/faclSkEb09A1kHOTCnKNLmWos91ak2HitJcu0UL
+CFjxjzkn6Z6DQ1MEg8379mDemEOlsU38AD+P7F3BAUA0B0MG1CCCjOy+itALZB3F
+5KSYKOv3x9YQvpDRSG7EIrs=
+-----END PRIVATE KEY-----`;
+      const tlsCert = `-----BEGIN CERTIFICATE-----
+MIIDJTCCAg2gAwIBAgIUG0/oDoBRnglMB5sAkmby8hfSQrMwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIzMDE3MjAyMloXDTI2MTIz
+MTE3MjAyMlowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEAzUFym00of24mK3osP8wsZ7CevYo3JXQRU8oda1YCbdtU
+sefL3+G6QH2wbjBCX9eNeSwse9N7g+nRInAs6t/M+dVbhkL1/Msl2tTKorkxnfC9
+jYJE6zwhw33Oa1JK7TOc5YB3Z/K69OBreSuDtWyPe2XW1E+RLAzZUIXsFXfdSW7O
+/YuhBs9paHGDd6Tx6PgpahIBhaznnOIrQzbpFlj+PC740xiVX3O9uHjY2b1+nKnb
+iohejYj793BRjMtGAq2KCcJugLT3qF7h40/oCg7Gz+q+H5Hp76uwEonlZ/yBGfY0
+PpwAtmktFDx/0BR7AG+UWQcGSCCaNtl3O/VPcUzOZQIDAQABo28wbTAdBgNVHQ4E
+FgQUn7EDcNIcik/lSrdEmLIbLckS8C4wHwYDVR0jBBgwFoAUn7EDcNIcik/lSrdE
+mLIbLckS8C4wDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SH
+BH8AAAEwDQYJKoZIhvcNAQELBQADggEBAAETXtg8QLYDLSGVBKv8CwcjtMTPlRn1
+xqoSHgOE6m4J2V7U9rnZbzlGb03c59gVsHNcf+z/7TELtUfI5uclTOf3U/gwv4bH
+yTqT2nyChGUQQq/A074pyyf+4u5wNh79QGPie4FiqXnujTMkIWuEGdAMCTiioVAz
+Huku/2dENcwJzPXdeAeIolJ72YxiJDGCriPLvQozfXhF/9/KdPdUm5n/EIY3PjJg
+k1ErB2CePlfewWR1dhikMMk3+e3dXJ+ochuWUCFAuYROBzM1LUeChhUmxy+VR6bE
+jP+cAONTf9d0mcm9o6w1yse/Mmi6qBgmREVE/IjINzuNiY6yVTGLQqM=
+-----END CERTIFICATE-----`;
+      let tlsServerAlpn = false;
+      const tlsServer = tls.createServer({ key: tlsKey, cert: tlsCert, alpnProtocols: ["h2", "http/1.1"] }, (socket) => {
+        tlsServerAlpn = socket.alpnProtocol;
+        socket.on("data", (chunk) => { socket.write("reply:" + chunk.toString()); socket.end(); });
+      });
+      const tlsPort = await new Promise((resolve) => tlsServer.listen(0, "127.0.0.1", () => resolve(tlsServer.address().port)));
+      const tlsResult = await new Promise((resolve, reject) => {
+        let tlsClientAlpn = false;
+        const socket = tls.connect({ host: "127.0.0.1", port: tlsPort, ca: tlsCert, servername: "localhost", alpnProtocols: ["h2", "http/1.1"] }, () => {
+          tlsClientAlpn = socket.alpnProtocol;
+          socket.write("ping");
+        });
+        let text = "";
+        let tlsAuthorized = false;
+        socket.on("secureConnect", () => { tlsAuthorized = socket.authorized; });
+        socket.on("data", (chunk) => { text += chunk.toString(); });
+        socket.on("end", () => { tlsServer.close(); resolve([tlsAuthorized, text, tlsServerAlpn, tlsClientAlpn]); });
+        socket.on("error", reject);
+        setTimeout(() => reject(new Error("tls timeout")), 3000);
+      });
+      out.tls_extra = tlsResult;
       const gz = zlib.gzipSync(Buffer.from("hello zlib"));
       const def = zlib.deflateSync(Buffer.from("hello zlib"));
       out.zlib = [zlib.gunzipSync(gz).toString(), zlib.inflateSync(def).toString(), zlib.unzipSync(gz).toString(),
@@ -1205,7 +1327,14 @@ export default function m3Extension(pi) {
         const p0EnvExecOut = [];
         const p0EnvExec = await p0EnvNode.exec(["/bin/echo", "hello"], { onOutput: (chunk, ctx, meta) => p0EnvExecOut.push(meta.stream + ":" + String(chunk).trim()) }, {});
         const p0EnvRemove = await p0EnvNode.remove("sub", { recursive: true, force: true }, {});
-        const p0EnvWatch = await p0EnvNode.watch(["."], () => {}, {});
+        const p0WatchEvents = [];
+        const p0EnvWatch = await p0EnvNode.watch([{ path: ".", recursive: true }], (change) => p0WatchEvents.push(change), {});
+        const p0EnvWatchMode = p0EnvWatch.ok ? p0EnvWatch.value.mode : "";
+        if (p0EnvWatch.ok) {
+          await p0EnvNode.writeFile("watched.txt", "watched", {});
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          await p0EnvWatch.value.stop({});
+        }
         const p0EnvDecoder = new durableEnv.StreamDecoder();
         const p0EnvBomText = p0EnvDecoder.end(new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69]));
         const p0EnvScanner = new durableEnv.LineScanner();
@@ -1665,7 +1794,7 @@ export default function m3Extension(pi) {
           typeof durableTesting.createExpectAssertions === "function" && Array.isArray(durableTesting.STORAGE_READ_BENCHMARKS) && typeof durableImagesFit.fitImage === "function",
           p0EnvWrite.ok && p0EnvRead.ok && p0EnvRead.value === "one\ntwo\n" && p0EnvLines.ok && p0EnvLines.value.length === 2 && p0EnvAppend.ok && p0EnvInfo.ok && p0EnvInfo.value.kind === "file" && p0EnvInfo.value.size === 14 && p0EnvList.ok && p0EnvList.value.some((entry) => entry.name === "a.txt") && !p0EnvMissing.ok && p0EnvMissing.error.code === "not_found",
           p0EnvBinaryWrite.ok && p0EnvBinary.ok && p0EnvBinary.value.length === 3 && p0EnvBinary.value[1] === 2 && p0EnvDir.ok && p0EnvExists.ok && p0EnvExists.value === true && p0EnvRemove.ok && p0EnvExec.ok && p0EnvExec.value.exitCode === 0,
-          p0EnvBomText === "hi" && p0EnvScan.length === 2 && p0EnvScan[0].text === "a" && p0EnvScan[0].terminated === true && p0EnvScan[1].text === "b" && p0EnvScan[1].terminated === false && p0Item7FileError.code === "not_found" && p0Item7FileError.path === "x" && p0Item7ExecError.code === "timeout" && !p0EnvWatch.ok && p0EnvWatch.error.code === "not_supported",
+          p0EnvBomText === "hi" && p0EnvScan.length === 2 && p0EnvScan[0].text === "a" && p0EnvScan[0].terminated === true && p0EnvScan[1].text === "b" && p0EnvScan[1].terminated === false && p0Item7FileError.code === "not_found" && p0Item7FileError.path === "x" && p0Item7ExecError.code === "timeout" && p0EnvWatch.ok && p0EnvWatchMode === "polling" && p0WatchEvents.some((change) => change.kind === "paths" && change.paths.some((entry) => entry.endsWith("watched.txt"))),
           p0FitOmitted.kind === "omitted" && p0FitOmitted.note.includes("image/gif") && p0FitFitted.kind === "fitted" && p0FitFitted.image.mimeType === "image/png" && p0FitFitted.image.data === "BAUG" && p0FitFitted.notes.length === 2 && p0FitUnchanged.kind === "unchanged" && p0FitChanged.kind === "fitted" && p0FitChanged.content.length === 2 && p0FitChanged.notes.length === 2 && p0FitExtension && p0FitExtension.name === "fit-images",
           p0CfRead && p0CfRead.v === 11 && p0CfDocRev === 1 && p0CfDoc && p0CfDoc.count === 4 && p0CfRunCount === 1 && p0CfRow && p0CfRow.name === "n2" && p0CfAll.length === 1 && p0CfTx === 2 && p0CfClosed === true,
           p0AssertRejects === true && p0CommitStored === 5 && p0CommitRefused === true && p0ConfCases.length === 3 && p0EnvConfCases.length === 3 && p0RegCount === 3 && p0RegEnvCount === 3 && durableTesting.storageBenchmarkPrimaryRecordCount(durableTesting.TIMING_SCALE) > 0,
@@ -2244,6 +2373,18 @@ export default function m3Extension(pi) {
                   cr[3].asString() == "ae4d0c95af6b46d32d0adff928f06dd0" && cr[4].asBool() &&
                   cr[5].asInt() == 4 && cr[6].asInt() == 36 && cr[7].asBool(),
               "m3 crypto hash/hmac/pbkdf2");
+        const auto& cx = parsed.at("crypto_extra").asArray();
+        check(cx[0].asString() == "45133c3dfba48c82235df51a53499241" &&
+                  cx[1].asString() == "45133c3dfba48c82235df51a53499241" &&
+                  cx[2].asBool() && cx[3].asBool() && cx[4].asBool() &&
+                  cx[5].asBool() && cx[6].asBool() && cx[7].asBool() && cx[8].asBool() && cx[9].asBool(),
+              "m3 crypto scrypt/keygen/ECDH/DH/diffieHellman");
+        const auto& fx = parsed.at("fork_extra").asArray();
+        check(fx[0].asInt() == 0 && fx[1].asString() == "fork-ok" && fx[2].asBool(),
+              "m3 child_process.fork + moveMessagePortToContext");
+        const auto& tx = parsed.at("tls_extra").asArray();
+        check(tx[0].asBool() && tx[1].asString() == "reply:ping" &&
+                  tx[2].asString() == "h2" && tx[3].asString() == "h2", "m3 tls.connect/client + ALPN");
         const auto& zl = parsed.at("zlib").asArray();
         check(zl[0].asString() == "hello zlib" && zl[1].asString() == "hello zlib" &&
                   zl[2].asString() == "hello zlib" && zl[3].asBool(), "m3 zlib roundtrip");

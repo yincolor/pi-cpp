@@ -483,11 +483,28 @@ void testBashExecution() {
 
 void testGrepFindLs() {
   TempDir temp;
+  TempDir isolatedEnv;
+  const fs::path emptyPath = isolatedEnv.path / "empty-path";
+  const fs::path isolatedAgent = isolatedEnv.path / "agent";
+  fs::create_directories(emptyPath);
+  fs::create_directories(isolatedAgent);
+  const char* oldPath = std::getenv("PATH");
+  const std::string savedPath = oldPath ? oldPath : "";
+  const bool hadPath = oldPath != nullptr;
+  const char* oldAgentDir = std::getenv("PI_CODING_AGENT_DIR");
+  const std::string savedAgentDir = oldAgentDir ? oldAgentDir : "";
+  const bool hadAgentDir = oldAgentDir != nullptr;
+  const char* oldToolsDir = std::getenv("PI_CPP_TOOLS_DIR");
+  const std::string savedToolsDir = oldToolsDir ? oldToolsDir : "";
+  const bool hadToolsDir = oldToolsDir != nullptr;
+  testSetEnv("PATH", emptyPath.c_str());
+  testSetEnv("PI_CODING_AGENT_DIR", isolatedAgent.c_str());
+  testUnsetEnv("PI_CPP_TOOLS_DIR");
   writeRaw(temp.path / "a.txt", "Hello World\nsecond line\nthird Hello\n");
   writeRaw(temp.path / "sub/b.txt", "hello lower\nHELLO UPPER\n");
   writeRaw(temp.path / "sub/c.log", "Hello log\n");
   writeRaw(temp.path / ".hidden.txt", "Hello hidden\n");
-  writeRaw(temp.path / ".git/config", "Hello git\n");
+  writeRaw(temp.path / ".git/config", "git config\n");
   writeRaw(temp.path / ".gitignore", "ignored.txt\n");
   writeRaw(temp.path / "ignored.txt", "Hello ignored\n");
   fs::create_directories(temp.path / "empty");
@@ -512,7 +529,7 @@ void testGrepFindLs() {
   CHECK_CONTAINS(insensitiveText, "sub/b.txt:1: hello lower");
   CHECK_CONTAINS(insensitiveText, "sub/b.txt:2: HELLO UPPER");
   CHECK_NOT_CONTAINS(insensitiveText, "sub/c.log");
-  CHECK_NOT_CONTAINS(insensitiveText, "ignored.txt");
+  CHECK_CONTAINS(insensitiveText, "ignored.txt:1: Hello ignored");
 
   auto literalRegex = grepTool->execute(
       "g3", Json::parse(R"({"pattern":"Hello W.rld","literal":true})"), token, {});
@@ -575,58 +592,61 @@ void testGrepFindLs() {
     lsTool->execute("l4", Json::parse(R"({"path":"a.txt"})"), token, {});
   });
   CHECK_CONTAINS(lsFileError, "Not a directory");
+
+  if (hadPath) testSetEnv("PATH", savedPath.c_str());
+  else testUnsetEnv("PATH");
+  if (hadAgentDir) testSetEnv("PI_CODING_AGENT_DIR", savedAgentDir.c_str());
+  else testUnsetEnv("PI_CODING_AGENT_DIR");
+  if (hadToolsDir) testSetEnv("PI_CPP_TOOLS_DIR", savedToolsDir.c_str());
+  else testUnsetEnv("PI_CPP_TOOLS_DIR");
 }
 
 
 void testNativeSearchBackends() {
 #ifndef _WIN32
   TempDir temp;
-  fs::path fakeMtgrep = temp.path / "fake-mtgrep";
-  writeRaw(fakeMtgrep,
+  fs::path agentDir = temp.path / "agent";
+  fs::create_directories(agentDir / "bin");
+  fs::path fakeRg = agentDir / "bin" / "rg";
+  writeRaw(fakeRg,
            "#!/bin/sh\n"
            "cat <<'JSON'\n"
-           "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"native/from-mtgrep.txt\"},"
+           "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"native/from-rg.txt\"},"
            "\"lines\":{\"text\":\"Hello native\\n\"},\"line_number\":7}}\n"
            "JSON\n");
-  fs::permissions(fakeMtgrep, fs::perms::owner_all, fs::perm_options::replace);
-  fs::path fakeFnd = temp.path / "fake-fnd";
-  writeRaw(fakeFnd,
+  fs::permissions(fakeRg, fs::perms::owner_all, fs::perm_options::replace);
+  fs::path fakeFd = agentDir / "bin" / "fd";
+  writeRaw(fakeFd,
            "#!/bin/sh\n"
-           "printf 'sub/native.txt\\n.git/config\\nignored.txt\\nother.txt\\n'\n");
-  fs::permissions(fakeFnd, fs::perms::owner_all, fs::perm_options::replace);
+           "for arg in \"$@\"; do [ \"$arg\" = \"*.zzz\" ] && exit 0; done\n"
+           "printf 'sub/native.txt\\nignored.txt\\nother.txt\\n'\n");
+  fs::permissions(fakeFd, fs::perms::owner_all, fs::perm_options::replace);
 
-  const char* oldMtgrep = std::getenv("PI_CPP_MTGREP");
-  const char* oldFnd = std::getenv("PI_CPP_FND");
-  std::string savedMtgrep = oldMtgrep ? oldMtgrep : "";
-  std::string savedFnd = oldFnd ? oldFnd : "";
-  bool hadMtgrep = oldMtgrep != nullptr;
-  bool hadFnd = oldFnd != nullptr;
-  testSetEnv("PI_CPP_MTGREP", fakeMtgrep.c_str());
-  testSetEnv("PI_CPP_FND", fakeFnd.c_str());
+  const char* oldToolsDir = std::getenv("PI_CPP_TOOLS_DIR");
+  std::string savedToolsDir = oldToolsDir ? oldToolsDir : "";
+  bool hadToolsDir = oldToolsDir != nullptr;
+  testSetEnv("PI_CPP_TOOLS_DIR", (agentDir / "bin").c_str());
 
   auto grepTool = createGrepTool(temp.path);
   auto findTool = createFindTool(temp.path);
   CancelToken token;
   auto grepText = textOf(grepTool->execute(
       "ng1", Json::parse(R"({"pattern":"Hello"})"), token, {}));
-  CHECK_CONTAINS(grepText, "native/from-mtgrep.txt:7: Hello native");
+  CHECK_CONTAINS(grepText, "native/from-rg.txt:7: Hello native");
 
   auto findText = textOf(findTool->execute(
       "nf1", Json::parse(R"({"pattern":"*.txt","limit":2})"), token, {}));
   CHECK_CONTAINS(findText, "sub/native.txt");
   CHECK_CONTAINS(findText, "ignored.txt");
   CHECK_NOT_CONTAINS(findText, "other.txt");
-  CHECK_NOT_CONTAINS(findText, ".git/config");
   CHECK_CONTAINS(findText, "2 results limit reached");
 
   auto findNone = textOf(findTool->execute(
       "nf2", Json::parse(R"({"pattern":"*.zzz"})"), token, {}));
   CHECK_EQ(findNone, std::string("No files found matching pattern"));
 
-  if (hadMtgrep) testSetEnv("PI_CPP_MTGREP", savedMtgrep.c_str());
-  else testUnsetEnv("PI_CPP_MTGREP");
-  if (hadFnd) testSetEnv("PI_CPP_FND", savedFnd.c_str());
-  else testUnsetEnv("PI_CPP_FND");
+  if (hadToolsDir) testSetEnv("PI_CPP_TOOLS_DIR", savedToolsDir.c_str());
+  else testUnsetEnv("PI_CPP_TOOLS_DIR");
 #else
   (void)0;
 #endif

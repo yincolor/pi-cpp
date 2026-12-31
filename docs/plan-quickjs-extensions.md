@@ -482,6 +482,7 @@ before/after 工具钩子接入点、`--no-extensions`、项目 trust 诊断文�
 - npm 大样本：28 候选（26 sampling）QuickJS loaded 11，另 4 定向包 loaded，累计 30 包 loaded 15；
   13 个 `install_failed` 为 npm install 15s 超时（网络/未缓存依赖）；详见 `docs/pi-extensions.md`。
 - 已知限制：pi-durable 与图像 resize/convert 为加载级 shim；QuickJS 不支持模块由系统 Node 兜底。
+- **2026-12-31 补记**：QuickJS `node:http` 服务端 chunked 请求体/HTTP/1.1 keep-alive、`webcrypto.subtle` 非对称（RSA-PSS/RSASSA/ECDSA/ECDH）、`X509Certificate` 真实解析校验、`pi config` 包内资源开关已补；剩余长尾为 worker SharedArrayBuffer/完整 transferable、fork IPC、dgram/cluster/http2/repl/wasi/WebAssembly、Windows socket。
 - 下一步：见 `ToDo.md` “下面的计划（按优先级）”。
 
 ## 10. 已确认决策与实施策略

@@ -1859,6 +1859,54 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
               renderedValue(mode) + " in " + scopeName + "; using idle");
         }
       }
+      if (const Json* value = settings.find("collapseChangelog")) {
+        if (value->isBool()) {
+          config.collapseChangelog = value->asBool();
+        } else {
+          config.collapseChangelog = false;
+          config.settingsDiagnostics.push_back(
+              "collapseChangelog: expected a boolean, got " + renderedValue(value) + " in " +
+              scopeName + "; using false");
+        }
+      }
+      if (const Json* value = settings.find("lastChangelogVersion")) {
+        if (value->isString()) {
+          config.lastChangelogVersion = value->asString();
+        } else {
+          config.settingsDiagnostics.push_back(
+              "lastChangelogVersion: expected a string, got " + renderedValue(value) + " in " +
+              scopeName + "; ignoring");
+        }
+      }
+      if (const Json* value = settings.find("radiusIntroShown")) {
+        if (value->isBool()) {
+          config.radiusIntroShown = value->asBool();
+        } else {
+          config.radiusIntroShown = false;
+          config.settingsDiagnostics.push_back(
+              "radiusIntroShown: expected a boolean, got " + renderedValue(value) + " in " +
+              scopeName + "; using false");
+        }
+      }
+      if (const Json* value = settings.find("extensionChangelogVersions")) {
+        if (!value->isObject()) {
+          config.settingsDiagnostics.push_back(
+              "extensionChangelogVersions: expected an object, got " + renderedValue(value) +
+              " in " + scopeName + "; ignoring");
+        } else {
+          config.extensionChangelogVersions.clear();
+          for (const auto& kv : value->asObject()) {
+            if (kv.second.isString()) {
+              config.extensionChangelogVersions[kv.first] = kv.second.asString();
+            } else {
+              config.settingsDiagnostics.push_back(
+                  "extensionChangelogVersions." + kv.first +
+                  ": expected a string, got " + renderedValue(&kv.second) + " in " + scopeName +
+                  "; ignoring");
+            }
+          }
+        }
+      }
     }
     if (const Json* legacy = settings.find("showCacheMissNotices"); legacy && legacy->isBool()) {
       const bool shown = legacy->asBool();
@@ -2474,6 +2522,7 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     for (const auto& diagnostic : resolution.diagnostics) {
       config.packageDiagnostics.push_back(diagnostic);
     }
+    config.extensionChangelogs = resolution.changelogs;
     if (!config.noExtensions) {
       for (const auto& path : resolution.extensionPaths) config.extensionPaths.push_back(path);
     }

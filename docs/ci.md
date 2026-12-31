@@ -6,14 +6,16 @@ pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.gith
 
 | Job | 运行环境 | 配置 | 测试范围 |
 | --- | --- | --- | --- |
-| `linux` | `ubuntu-latest` | GCC + Ninja + Release，安装 curl/OpenSSL/zlib/zstd/PNG/JPEG/WebP/原生搜索依赖 | 完整 `ctest`（14 项） |
-| `windows` | `windows-latest` | MSVC（CMake 默认 Visual Studio 生成器 x64）+ vcpkg `curl:x64-windows` + Release | `ctest -L portable`（10 项）与 `--version`/`--help` 冒烟 |
-| `package-debian12` | `debian:12` 容器 | GCC + Ninja + Release，DPKG/RPM 打包工具 | 完整 `ctest`（14 项）+ CPack 生成 deb/rpm + DEB 安装冒烟 + RPM 元数据检查 |
-| `release` | `ubuntu-latest` | 仅 `v*` tag 触发 | 发布 `package-debian12` 产物到 GitHub Release |
+| `linux` | `ubuntu-latest` | GCC + Ninja + Release，安装 curl/OpenSSL/zlib/zstd/PNG/JPEG/WebP 开发包（搜索工具使用仓库内置 `fd`/`rg`） | 完整 `ctest`（15 项） |
+| `windows` | `windows-latest` | MSVC（CMake 默认 Visual Studio 生成器 x64）+ vcpkg `curl`/`openssl`/`zlib`/`zstd`/`libpng`/`libjpeg-turbo` + Release | `ctest -L portable`（10 项）、`--version`/`--help` 冒烟、生成并校验 Windows ZIP（含 `pi-cpp.exe`/`fd.exe`/`rg.exe`） |
+| `package-debian12` | `debian:12` 容器 | GCC + Ninja + Release，DPKG/RPM 打包工具（测试与打包使用仓库内置 `fd`/`rg`，不安装系统 ripgrep/fd-find） | 完整 `ctest`（15 项）+ CPack 生成 deb/rpm/通用 tar.gz + tar 包解压冒烟 + DEB 安装冒烟 + RPM 元数据检查 |
+| `release` | `ubuntu-latest` | 仅 `v*` tag 触发 | 发布 `package-debian12`（deb/rpm/tar.gz）与 `windows`（ZIP）产物到 GitHub Release |
 
 此外 `.github/workflows/real-provider.yml` 为手动触发的真实厂商 key 冒烟测试
-（`workflow_dispatch`，可选 provider/model，运行 `scripts/real_provider_e2e.py`，缺少对应 secret
-的厂商自动 skipped），与常规 CI 分离。
+（`workflow_dispatch`，可选 provider/model 与 `dry_run`，运行 `scripts/real_provider_e2e.py`；
+缺少对应 secret 的厂商自动 skipped；选择 `dry_run` 时只输出计划、不要求凭据也不发网络请求），
+与常规 CI 分离。凭据矩阵、真实运行命令与外部验收记录模板见
+[acceptance-runbook.md](acceptance-runbook.md)。
 
 `CXX`/平台说明：
 
@@ -24,7 +26,11 @@ pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.gith
   `build/_deps/`）；其余第三方库 vendored 在 `third_party/`；curl 由系统/vcpkg 提供。CI 需要
   允许配置阶段访问 `codeload.github.com`；离线复用缓存可加 `-DFETCHCONTENT_FULLY_DISCONNECTED=ON`。
   CI 通过 `actions/cache` 缓存 `build/_deps/`，key 由 `cmake/*.cmake` 和 `CMakeLists.txt` 哈希生成；
-  每次 job 结束上传 `build/Testing/Temporary` 日志与（Debian 12 job）deb/rpm 产物。
+  每次 job 结束上传 `build/Testing/Temporary` 日志；Debian 12 job 上传 deb/rpm/tar.gz 产物，
+  Windows job 上传 ZIP 产物。
+- `third_party/fd` 与 `third_party/ripgrep` 内置 Linux/Windows x86_64、aarch64 以及 macOS arm64 的预编译可执行文件；
+  构建阶段自动复制到 `build/libexec/pi-cpp/bin/`，测试优先使用这些内置工具，不依赖 CI runner/容器安装
+  `ripgrep`/`fd-find`。安装包安装到 `libexec/pi-cpp/bin/`。
 - Windows 后端仍不启用 POSIX Node 子进程；Windows CI 只运行跨平台单元/协议测试。
   `tools`（依赖 POSIX shell 脚本）、`pi_ext`、`rpc` 等集成测试在 Linux CI 覆盖。
 
@@ -51,13 +57,16 @@ Windows 多配置生成器需要加 `-C Release`。
   `/bin/sh` 与 `cmd.exe` 下行为一致。
 - `src/runtime/src/mcp_cli.cpp` 的 Windows TUI 输入回退使用标准库
   `std::this_thread::sleep_for`，不再依赖未声明的 `Sleep`。
-- `tests/mock_http_test.py` 的 zstd 解码需要系统/CI 的 libzstd（Linux/`package-debian12` CI 已安装；
-  Windows CI 未安装 zstd 时 Codex SSE 自动回退明文请求，测试通过）。
+- 构建与完整测试要求系统提供 OpenSSL、zlib、zstd、libpng、libjpeg 开发文件（CMake 缺失时直接
+  报错）。CI 的 Linux/`package-debian12`/Windows job 均安装对应开发包；`tests/mock_http_test.py`
+  的 zstd 解码也依赖 libzstd。
 
 ## 打包与发布
 
 - `CMakeLists.txt` 使用 `PI_CPP_PACKAGE_VERSION`（默认 `0.1.0`）作为项目版本；推送 `vX.Y.Z` tag 时
-  `package-debian12` job 自动改用 tag 版本并生成 `pi-cpp_<ver>_amd64.deb` 与 `pi-cpp-<ver>-1.x86_64.rpm`。
+  `package-debian12` job 自动改用 tag 版本并生成 `pi-cpp_<ver>_amd64.deb`、
+  `pi-cpp-<ver>-1.x86_64.rpm` 与通用 `pi-cpp-<ver>-Linux.tar.gz`；Windows job 生成
+  `pi-cpp-<ver>-win64.zip`（ZIP 内含 `bin/pi-cpp.exe` 与 `libexec/pi-cpp/bin/{fd,rg}.exe`）。
 - 新增/修改 tag 会由 `release` job 通过 `gh release create/upload` 发布到对应 GitHub Release（需要该 job
   的 `contents: write` 权限，使用自带 `GITHUB_TOKEN`）。
 - 本地复现打包：
@@ -65,12 +74,18 @@ Windows 多配置生成器需要加 `-C Release`。
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPI_CPP_PACKAGE_VERSION=0.1.0
 cmake --build build -j4
-cd build && cpack -G DEB && cpack -G RPM
+cd build && cpack -G DEB && cpack -G RPM && cpack -G TGZ
+# Windows 生成器可在 build 目录执行：cpack -C Release -G ZIP
 ```
 
 ## 已知限制
 
 - Windows 未运行 POSIX 相关集成测试（`tools`/`pi_ext`/`rpc`）；macOS 构建已按需求移出 CI，
-  代码仍保留 macOS 可移植性分支但不再由 CI 验证。
-- 发布产物仅有 Debian 12 容器构建的 deb/rpm；RPM 在 Debian 12 上生成，跨发行版（如 RHEL/Fedora）
-  兼容性需在目标发行版实测。未包含 Homebrew/npm/Windows/macOS 安装包（见 `docs/install.md`）。
+  代码仍保留 macOS 可移植性分支但不再由 CI 验证；macOS arm64 已内置 `fd`/`rg`，macOS Intel
+  会回退到 `<agentDir>/bin` 或 `PATH`。
+- 发布产物包含 Debian 12 容器构建的 deb/rpm/通用 tar.gz 与 Windows ZIP；RPM 除 Debian 12 外已在
+  CentOS Stream 9 podman 容器中验证打包、安装与内置 `fd`/`rg` 搜索工具运行，其他 RPM 发行版仍需按需实测。
+  未包含 macOS 安装包或 Homebrew/npm 包（见 `docs/install.md`）。
+- Windows 原生 TUI 与 macOS 终端尚无实机验收；终端图片协议自动探测矩阵由 Linux PTY 集成测试覆盖
+  （Kitty/iTerm2/Unicode 半块及环境变量 auto 分支），实机验收清单见 `docs/terminal-acceptance.md`，
+  执行步骤与记录模板见 `docs/acceptance-runbook.md`。

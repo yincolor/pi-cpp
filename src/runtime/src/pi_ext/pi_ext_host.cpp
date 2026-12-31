@@ -50,10 +50,16 @@
 #define PI_PCLOSE pclose
 #endif
 #ifdef PI_CPP_HAS_OPENSSL
+#include <openssl/bn.h>
+#include <openssl/ec.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/obj_mac.h>
 #include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #endif
 #ifdef PI_CPP_HAS_ZLIB
 #include <zlib.h>
@@ -167,6 +173,95 @@ std::string hexEncode(const std::string& bytes) {
   }
   return out;
 }
+
+#ifdef PI_CPP_HAS_OPENSSL
+int opensslCurveNid(const std::string& name) {
+  std::string lower = name;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower == "prime256v1" || lower == "secp256r1" || lower == "p-256" || lower == "p256") {
+    return NID_X9_62_prime256v1;
+  }
+  if (lower == "secp384r1" || lower == "p-384" || lower == "p384") return NID_secp384r1;
+  if (lower == "secp521r1" || lower == "p-521" || lower == "p521") return NID_secp521r1;
+  if (lower == "secp256k1") return NID_secp256k1;
+  const int sn = OBJ_sn2nid(lower.c_str());
+  if (sn != NID_undef) return sn;
+  return OBJ_txt2nid(lower.c_str());
+}
+
+std::string bioBase64(BIO* bio) {
+  char* data = nullptr;
+  const long len = BIO_get_mem_data(bio, &data);
+  if (!data || len <= 0) return {};
+  return base64Encode(std::string(data, static_cast<size_t>(len)));
+}
+
+bool exportPkey(EVP_PKEY* pkey, bool isPrivate, const std::string& requestedType,
+                const std::string& requestedFormat, std::string& out) {
+  std::string type = requestedType;
+  std::string format = requestedFormat;
+  std::transform(type.begin(), type.end(), type.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  std::transform(format.begin(), format.end(), format.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (format.empty()) format = "pem";
+  if (isPrivate && type.empty()) type = "pkcs8";
+  if (!isPrivate && type.empty()) type = "spki";
+  if (format == "pem") {
+    BIO* bio = BIO_new(BIO_s_mem());
+    if (!bio) return false;
+    bool ok = false;
+    if (!isPrivate) {
+      if (type == "spki") ok = PEM_write_bio_PUBKEY(bio, pkey) == 1;
+      else if (type == "pkcs1") {
+        RSA* rsa = EVP_PKEY_get1_RSA(pkey);
+        if (rsa) { ok = PEM_write_bio_RSAPublicKey(bio, rsa) == 1; RSA_free(rsa); }
+      }
+    } else {
+      if (type == "pkcs8") ok = PEM_write_bio_PrivateKey(bio, pkey, nullptr, nullptr, 0, nullptr, nullptr) == 1;
+      else if (type == "pkcs1") {
+        RSA* rsa = EVP_PKEY_get1_RSA(pkey);
+        if (rsa) { ok = PEM_write_bio_RSAPrivateKey(bio, rsa, nullptr, nullptr, 0, nullptr, nullptr) == 1; RSA_free(rsa); }
+      } else if (type == "sec1") {
+        EC_KEY* ec = EVP_PKEY_get1_EC_KEY(pkey);
+        if (ec) { ok = PEM_write_bio_ECPrivateKey(bio, ec, nullptr, nullptr, 0, nullptr, nullptr) == 1; EC_KEY_free(ec); }
+      }
+    }
+    if (ok) out = bioBase64(bio);
+    BIO_free(bio);
+    return ok;
+  }
+  if (format == "der") {
+    int len = 0;
+    unsigned char* der = nullptr;
+    if (!isPrivate) {
+      if (type == "spki") len = i2d_PUBKEY(pkey, &der);
+      else if (type == "pkcs1") {
+        RSA* rsa = EVP_PKEY_get1_RSA(pkey);
+        if (rsa) { len = i2d_RSAPublicKey(rsa, &der); RSA_free(rsa); }
+      }
+    } else {
+      if (type == "pkcs8") len = i2d_PrivateKey(pkey, &der);
+      else if (type == "pkcs1") {
+        RSA* rsa = EVP_PKEY_get1_RSA(pkey);
+        if (rsa) { len = i2d_RSAPrivateKey(rsa, &der); RSA_free(rsa); }
+      } else if (type == "sec1") {
+        EC_KEY* ec = EVP_PKEY_get1_EC_KEY(pkey);
+        if (ec) { len = i2d_ECPrivateKey(ec, &der); EC_KEY_free(ec); }
+      }
+    }
+    if (len > 0 && der) {
+      out = base64Encode(std::string(reinterpret_cast<char*>(der), static_cast<size_t>(len)));
+      OPENSSL_free(der);
+      return true;
+    }
+    if (der) OPENSSL_free(der);
+    return false;
+  }
+  return false;
+}
+#endif
 
 struct FetchStreamHandle {
   std::mutex mutex;
@@ -679,6 +774,7 @@ struct PiExtHost::Core : std::enable_shared_from_this<PiExtHost::Core> {
     std::string host;
 #ifdef PI_CPP_HAS_OPENSSL_SSL
     SSL_CTX* sslCtx = nullptr;
+    std::shared_ptr<std::string> alpnWire;
 #endif
   };
   struct NetSocketState {
@@ -691,7 +787,9 @@ struct PiExtHost::Core : std::enable_shared_from_this<PiExtHost::Core> {
     bool writeShutdown = false;
     bool closed = false;
     bool handshakeDone = true;
+    bool tlsClient = false;
     std::string error;
+    std::string alpnProtocol;
 #ifdef PI_CPP_HAS_OPENSSL_SSL
     SSL* ssl = nullptr;
 #endif
@@ -700,6 +798,15 @@ struct PiExtHost::Core : std::enable_shared_from_this<PiExtHost::Core> {
   std::mutex workerMutex;
   int nextWorkerId = 1;
   int nextWorkerThreadId = 1;
+  struct WorkerPortState {
+    int id = 0;
+    int peer = 0;
+    bool closed = false;
+    std::vector<Json> inbox;
+  };
+  std::map<int, WorkerPortState> workerPorts;
+  std::mutex workerPortMutex;
+  int nextWorkerPortId = 1;
   std::map<int, std::shared_ptr<CodemodeJob>> codemodeJobs;
   std::mutex codemodeMutex;
   int nextCodemodeId = 1;
@@ -1228,7 +1335,7 @@ JSValue workerHostCallFunction(JSContext* ctx, JSValueConst, int argc, JSValueCo
                          op == "node.fetchStart" || op == "node.fetchPoll" ||
                          op == "node.fetchAbort" || op == "node.fetchDispose" ||
                          op.rfind("node.base64.", 0) == 0 || op == "node.dns.lookup" ||
-                         op == "node.os.info";
+                         op == "node.os.info" || op.rfind("node.worker.port.", 0) == 0;
     if (!allowed) {
       return JS_ThrowInternalError(ctx, "operation is not available in QuickJS worker: %s", op.c_str());
     }
@@ -1615,6 +1722,59 @@ void PiExtHost::Core::closeAllNet() {
   for (int id : servers) closeNetServer(id);
 }
 
+#ifdef PI_CPP_HAS_OPENSSL_SSL
+static std::string alpnWireFromJson(const Json* value) {
+  if (!value || value->isNull()) return {};
+  std::vector<std::string> protocols;
+  if (value->isString()) {
+    protocols.push_back(value->asString());
+  } else if (value->isArray()) {
+    for (const auto& item : value->asArray()) {
+      if (item.isString()) protocols.push_back(item.asString());
+    }
+  }
+  std::string wire;
+  for (const auto& protocol : protocols) {
+    if (protocol.empty() || protocol.size() > 255) continue;
+    wire.push_back(static_cast<char>(protocol.size()));
+    wire.append(protocol);
+  }
+  return wire;
+}
+
+static const Json* alpnJsonFromTls(const Json& tls) {
+  if (const Json* v = tls.find("alpnProtocols")) return v;
+  if (const Json* v = tls.find("ALPNProtocols")) return v;
+  return nullptr;
+}
+
+static int alpnSelectCallback(SSL*, const unsigned char** out, unsigned char* outlen,
+                              const unsigned char* in, unsigned int inlen, void* arg) {
+  const auto* wire = static_cast<const std::string*>(arg);
+  if (!wire || wire->empty()) return SSL_TLSEXT_ERR_NOACK;
+  unsigned char* selected = nullptr;
+  unsigned char selectedLen = 0;
+  if (SSL_select_next_proto(&selected, &selectedLen,
+                            reinterpret_cast<const unsigned char*>(wire->data()),
+                            static_cast<unsigned int>(wire->size()), in, inlen) ==
+      OPENSSL_NPN_NEGOTIATED) {
+    *out = selected;
+    *outlen = selectedLen;
+    return SSL_TLSEXT_ERR_OK;
+  }
+  return SSL_TLSEXT_ERR_NOACK;
+}
+
+static std::string selectedAlpn(SSL* ssl) {
+  if (!ssl) return {};
+  const unsigned char* data = nullptr;
+  unsigned int len = 0;
+  SSL_get0_alpn_selected(ssl, &data, &len);
+  if (!data || len == 0) return {};
+  return std::string(reinterpret_cast<const char*>(data), len);
+}
+#endif
+
 void PiExtHost::Core::flushNetSocket(NetSocketState& st) {
   if (st.fd < 0 || st.closed) return;
   if (!st.handshakeDone) return;
@@ -1678,9 +1838,10 @@ void PiExtHost::Core::readNetSocket(NetSocketState& st, std::string& data) {
   if (!st.handshakeDone) {
 #ifdef PI_CPP_HAS_OPENSSL_SSL
     if (st.ssl) {
-      const int r = SSL_accept(st.ssl);
+      const int r = st.tlsClient ? SSL_connect(st.ssl) : SSL_accept(st.ssl);
       if (r == 1) {
         st.handshakeDone = true;
+        st.alpnProtocol = selectedAlpn(st.ssl);
       } else {
         const int err = SSL_get_error(st.ssl, r);
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return;
@@ -1735,6 +1896,62 @@ void PiExtHost::Core::readNetSocket(NetSocketState& st, std::string& data) {
 
 std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const Json& params) {
   if (op.rfind("node.worker.", 0) == 0) {
+    if (op.rfind("node.worker.port.", 0) == 0) {
+      std::lock_guard<std::mutex> lock(workerPortMutex);
+      Json out = Json::object();
+      out.set("error", "");
+      if (op == "node.worker.port.createPair") {
+        const int a = nextWorkerPortId++;
+        const int b = nextWorkerPortId++;
+        WorkerPortState pa;
+        pa.id = a;
+        pa.peer = b;
+        WorkerPortState pb;
+        pb.id = b;
+        pb.peer = a;
+        workerPorts[a] = pa;
+        workerPorts[b] = pb;
+        out.set("a", static_cast<int64_t>(a));
+        out.set("b", static_cast<int64_t>(b));
+        return out;
+      }
+      const int portId = static_cast<int>(jsonInt(params, "id", 0));
+      auto it = workerPorts.find(portId);
+      if (op == "node.worker.port.post") {
+        if (it == workerPorts.end() || it->second.closed) {
+          out.set("error", "port is closed");
+          return out;
+        }
+        auto peerIt = workerPorts.find(it->second.peer);
+        if (peerIt == workerPorts.end() || peerIt->second.closed) {
+          out.set("error", "port peer is closed");
+          return out;
+        }
+        peerIt->second.inbox.push_back(params.find("value") ? *params.find("value") : Json());
+        return out;
+      }
+      if (op == "node.worker.port.poll") {
+        if (it == workerPorts.end()) {
+          out.set("missing", true);
+          out.set("messages", Json::array());
+          out.set("closed", true);
+          return out;
+        }
+        Json messages = Json::array();
+        for (auto& msg : it->second.inbox) messages.push(std::move(msg));
+        it->second.inbox.clear();
+        out.set("missing", false);
+        out.set("messages", std::move(messages));
+        out.set("closed", it->second.closed);
+        return out;
+      }
+      if (op == "node.worker.port.close") {
+        if (it != workerPorts.end()) it->second.closed = true;
+        out.set("missing", it == workerPorts.end());
+        return out;
+      }
+      return std::nullopt;
+    }
     if (op == "node.worker.create") {
       const std::string filename = jsonString(params, "filename");
       const Json workerData = params.find("workerData") ? *params.find("workerData") : Json();
@@ -1770,6 +1987,7 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
           registerPiExtVirtualModules(handle->modules->virtualModules());
           installWorkerPiHost(rt, coreShared.get(), handle, &hostCtx);
           rt.eval(piExtBootstrapSource(), "<pi-worker-bootstrap>");
+          try { handle->modules->importModule("node:crypto"); } catch (...) {}
           JSContext* ctx = rt.context();
           JSValue global = JS_GetGlobalObject(ctx);
           Json ctxJson = Json::object();
@@ -1940,6 +2158,11 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
                                   (ossl ? ERR_error_string(ossl, nullptr) : "invalid cert/key"));
             return out;
           }
+          const std::string alpnWire = alpnWireFromJson(alpnJsonFromTls(*tls));
+          if (!alpnWire.empty()) {
+            server.alpnWire = std::make_shared<std::string>(alpnWire);
+            SSL_CTX_set_alpn_select_cb(ctx, alpnSelectCallback, server.alpnWire.get());
+          }
           server.sslCtx = ctx;
         }
       }
@@ -2010,6 +2233,7 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
             const int hs = SSL_accept(socket.ssl);
             if (hs == 1) {
               socket.handshakeDone = true;
+              socket.alpnProtocol = selectedAlpn(socket.ssl);
             } else {
               const int hsErr = SSL_get_error(socket.ssl, hs);
               if (hsErr != SSL_ERROR_WANT_READ && hsErr != SSL_ERROR_WANT_WRITE) {
@@ -2056,6 +2280,8 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
       out.set("eof", st.eof);
       out.set("error", st.error);
       out.set("writeClosed", st.writeShutdown);
+      out.set("handshakeDone", st.handshakeDone);
+      out.set("alpnProtocol", st.alpnProtocol);
       out.set("closed", st.closed || (st.eof && st.writeShutdown && st.writeBuf.empty()));
       if (st.closed) {
         out.set("closed", true);
@@ -2172,6 +2398,115 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
       ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
       NetSocketState socket;
       socket.fd = fd;
+      if (const Json* tls = params.find("tls"); tls && tls->isObject()) {
+#ifdef PI_CPP_HAS_OPENSSL_SSL
+        SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) {
+          ::close(fd);
+          out.set("error", "TLS client context allocation failed");
+          return out;
+        }
+        const bool rejectUnauthorized = jsonBool(*tls, "rejectUnauthorized", true);
+        SSL_CTX_set_verify(ctx, rejectUnauthorized ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
+        const std::string ca = jsonString(*tls, "ca");
+        if (!ca.empty()) {
+          X509_STORE* store = SSL_CTX_get_cert_store(ctx);
+          BIO* caBio = BIO_new_mem_buf(ca.data(), static_cast<int>(ca.size()));
+          if (caBio && store) {
+            X509* cert = nullptr;
+            while ((cert = PEM_read_bio_X509(caBio, nullptr, nullptr, nullptr)) != nullptr) {
+              X509_STORE_add_cert(store, cert);
+              X509_free(cert);
+            }
+            ERR_clear_error();
+          }
+          if (caBio) BIO_free(caBio);
+        } else if (rejectUnauthorized) {
+          SSL_CTX_set_default_verify_paths(ctx);
+        }
+        const std::string clientCert = jsonString(*tls, "cert");
+        const std::string clientKey = jsonString(*tls, "key");
+        bool tlsConfigOk = true;
+        if (!clientCert.empty()) {
+          BIO* bio = BIO_new_mem_buf(clientCert.data(), static_cast<int>(clientCert.size()));
+          X509* cert = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
+          if (bio) BIO_free(bio);
+          if (!cert || SSL_CTX_use_certificate(ctx, cert) != 1) tlsConfigOk = false;
+          if (cert) X509_free(cert);
+        }
+        if (!clientKey.empty()) {
+          BIO* bio = BIO_new_mem_buf(clientKey.data(), static_cast<int>(clientKey.size()));
+          EVP_PKEY* key = bio ? PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr) : nullptr;
+          if (bio) BIO_free(bio);
+          if (!key || SSL_CTX_use_PrivateKey(ctx, key) != 1) tlsConfigOk = false;
+          if (key) EVP_PKEY_free(key);
+        }
+        if (tlsConfigOk) {
+          SSL* ssl = SSL_new(ctx);
+          if (!ssl) {
+            tlsConfigOk = false;
+          } else {
+            SSL_set_fd(ssl, fd);
+            const std::string servername = jsonString(*tls, "servername", host);
+            if (!servername.empty()) SSL_set_tlsext_host_name(ssl, servername.c_str());
+            if (rejectUnauthorized) {
+              X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
+              if (param) {
+                unsigned char ipBytes[16] = {0};
+                if (inet_pton(AF_INET, host.c_str(), ipBytes) == 1 || inet_pton(AF_INET6, host.c_str(), ipBytes) == 1) {
+                  X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str());
+                } else {
+                  X509_VERIFY_PARAM_set1_host(param, servername.c_str(), servername.size());
+                }
+              }
+            }
+            const std::string alpnWire = alpnWireFromJson(alpnJsonFromTls(*tls));
+            if (!alpnWire.empty()) {
+              SSL_set_alpn_protos(ssl, reinterpret_cast<const unsigned char*>(alpnWire.data()),
+                                   static_cast<unsigned int>(alpnWire.size()));
+            }
+            SSL_set_connect_state(ssl);
+            const int hs = SSL_connect(ssl);
+            if (hs == 1) {
+              socket.handshakeDone = true;
+              socket.alpnProtocol = selectedAlpn(ssl);
+            } else {
+              const int hsErr = SSL_get_error(ssl, hs);
+              if (hsErr == SSL_ERROR_WANT_READ || hsErr == SSL_ERROR_WANT_WRITE) {
+                socket.handshakeDone = false;
+              } else {
+                const unsigned long ossl = ERR_get_error();
+                socket.error = ossl ? ERR_error_string(ossl, nullptr) : "TLS handshake failed";
+                socket.closed = true;
+                socket.eof = true;
+              }
+            }
+            socket.ssl = ssl;
+            socket.tlsClient = true;
+            if (socket.closed) {
+              SSL_free(ssl);
+              socket.ssl = nullptr;
+            }
+          }
+        }
+        SSL_CTX_free(ctx);
+        if (!tlsConfigOk) {
+          ERR_clear_error();
+          ::close(fd);
+          out.set("error", "TLS client configuration failed");
+          return out;
+        }
+        if (socket.closed) {
+          ::close(fd);
+          out.set("error", socket.error.empty() ? "TLS handshake failed" : socket.error);
+          return out;
+        }
+#else
+        ::close(fd);
+        out.set("error", "TLS client is not available in this build (OpenSSL SSL not found)");
+        return out;
+#endif
+      }
       const int id = nextNetId++;
       netSockets[id] = socket;
       out.set("id", static_cast<int64_t>(id));
@@ -2462,6 +2797,288 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
     throw std::runtime_error("crypto.pbkdf2Sync is not available in this build");
 #endif
   }
+  if (op == "node.crypto.scrypt") {
+#ifdef PI_CPP_HAS_OPENSSL
+    const std::string password = base64Decode(jsonString(params, "passwordBase64"));
+    const std::string salt = base64Decode(jsonString(params, "saltBase64"));
+    const int keylen = static_cast<int>(std::max<int64_t>(1, jsonInt(params, "keylen", 32)));
+    const uint64_t N = static_cast<uint64_t>(std::max<int64_t>(2, jsonInt(params, "N", 16384)));
+    const uint64_t r = static_cast<uint64_t>(std::max<int64_t>(1, jsonInt(params, "r", 8)));
+    const uint64_t pval = static_cast<uint64_t>(std::max<int64_t>(1, jsonInt(params, "p", 1)));
+    const int64_t maxmemIn = jsonInt(params, "maxmem", 32 * 1024 * 1024);
+    const uint64_t maxmem = static_cast<uint64_t>(std::max<int64_t>(1024, maxmemIn));
+    std::string out(static_cast<size_t>(keylen), '\0');
+    if (EVP_PBE_scrypt(password.data(), password.size(),
+                       reinterpret_cast<const unsigned char*>(salt.data()), salt.size(),
+                       N, r, pval, static_cast<size_t>(maxmem),
+                       reinterpret_cast<unsigned char*>(out.data()), static_cast<size_t>(keylen)) != 1) {
+      ERR_clear_error();
+      throw std::runtime_error("scrypt failed");
+    }
+    Json result = Json::object();
+    result.set("dataBase64", base64Encode(out));
+    return result;
+#else
+    throw std::runtime_error("crypto.scryptSync is not available in this build");
+#endif
+  }
+  if (op == "node.crypto.generateKeyPair") {
+#ifdef PI_CPP_HAS_OPENSSL
+    std::string type = jsonString(params, "type", "rsa");
+    std::transform(type.begin(), type.end(), type.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    EVP_PKEY_CTX* ctx = nullptr;
+    if (type == "rsa") {
+      ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+      if (!ctx || EVP_PKEY_keygen_init(ctx) != 1) {
+        if (ctx) EVP_PKEY_CTX_free(ctx);
+        ERR_clear_error();
+        throw std::runtime_error("RSA key generation initialization failed");
+      }
+      const int bits = static_cast<int>(std::max<int64_t>(512, jsonInt(params, "modulusLength", 2048)));
+      if (EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits) != 1) {
+        EVP_PKEY_CTX_free(ctx);
+        ERR_clear_error();
+        throw std::runtime_error("Invalid RSA modulus length");
+      }
+      const int64_t exponent = jsonInt(params, "publicExponent", 65537);
+      if (exponent != 65537) {
+        BIGNUM* e = BN_new();
+        if (e && BN_set_word(e, static_cast<BN_ULONG>(exponent)) == 1 &&
+            EVP_PKEY_CTX_set1_rsa_keygen_pubexp(ctx, e) == 1) {
+          BN_free(e);
+        } else {
+          if (e) BN_free(e);
+          EVP_PKEY_CTX_free(ctx);
+          ERR_clear_error();
+          throw std::runtime_error("Invalid RSA public exponent");
+        }
+      }
+    } else if (type == "ec") {
+      const std::string curve = jsonString(params, "namedCurve", "prime256v1");
+      const int nid = opensslCurveNid(curve);
+      if (nid == NID_undef) {
+        ERR_clear_error();
+        throw std::runtime_error("Unsupported EC curve: " + curve);
+      }
+      ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
+      if (!ctx || EVP_PKEY_keygen_init(ctx) != 1 ||
+          EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, nid) != 1 ||
+          EVP_PKEY_CTX_set_ec_param_enc(ctx, OPENSSL_EC_NAMED_CURVE) != 1) {
+        if (ctx) EVP_PKEY_CTX_free(ctx);
+        ERR_clear_error();
+        throw std::runtime_error("EC key generation initialization failed");
+      }
+    } else {
+      int nid = NID_undef;
+      if (type == "ed25519") nid = EVP_PKEY_ED25519;
+      else if (type == "ed448") nid = EVP_PKEY_ED448;
+      else if (type == "x25519") nid = EVP_PKEY_X25519;
+      else if (type == "x448") nid = EVP_PKEY_X448;
+      if (nid == NID_undef) throw std::runtime_error("Unsupported key type: " + type);
+      ctx = EVP_PKEY_CTX_new_id(nid, nullptr);
+      if (!ctx || EVP_PKEY_keygen_init(ctx) != 1) {
+        if (ctx) EVP_PKEY_CTX_free(ctx);
+        ERR_clear_error();
+        throw std::runtime_error("Key generation initialization failed");
+      }
+    }
+    EVP_PKEY* pkey = nullptr;
+    const int rc = EVP_PKEY_keygen(ctx, &pkey);
+    EVP_PKEY_CTX_free(ctx);
+    if (rc != 1 || !pkey) {
+      ERR_clear_error();
+      throw std::runtime_error("Key generation failed");
+    }
+    std::string publicType = jsonString(params, "publicKeyType", "spki");
+    std::string publicFormat = jsonString(params, "publicKeyFormat", "pem");
+    std::string privateType = jsonString(params, "privateKeyType", "pkcs8");
+    std::string privateFormat = jsonString(params, "privateKeyFormat", "pem");
+    std::string publicB64, privateB64;
+    const bool pubOk = exportPkey(pkey, false, publicType, publicFormat, publicB64);
+    const bool privOk = exportPkey(pkey, true, privateType, privateFormat, privateB64);
+    EVP_PKEY_free(pkey);
+    if (!pubOk || !privOk) {
+      ERR_clear_error();
+      throw std::runtime_error("Key export failed (unsupported key encoding)");
+    }
+    Json result = Json::object();
+    result.set("publicKeyBase64", publicB64);
+    result.set("privateKeyBase64", privateB64);
+    result.set("publicKeyFormat", publicFormat);
+    result.set("privateKeyFormat", privateFormat);
+    return result;
+#else
+    throw std::runtime_error("crypto.generateKeyPair is not available in this build");
+#endif
+  }
+  if (op == "node.crypto.diffieHellman") {
+#ifdef PI_CPP_HAS_OPENSSL
+    const std::string privBytes = base64Decode(jsonString(params, "privateKeyBase64"));
+    const std::string pubBytes = base64Decode(jsonString(params, "publicKeyBase64"));
+    if (privBytes.empty() || pubBytes.empty()) {
+      throw std::runtime_error("privateKey and publicKey are required");
+    }
+    auto parseKey = [](const std::string& bytes, bool isPrivate) -> EVP_PKEY* {
+      BIO* bio = BIO_new_mem_buf(bytes.data(), static_cast<int>(bytes.size()));
+      if (!bio) return nullptr;
+      EVP_PKEY* key = nullptr;
+      if (bytes.find("-----BEGIN") != std::string::npos) {
+        key = isPrivate ? PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr)
+                        : PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr);
+      } else {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
+        key = isPrivate ? d2i_AutoPrivateKey(nullptr, &p, static_cast<long>(bytes.size()))
+                        : d2i_PUBKEY(nullptr, &p, static_cast<long>(bytes.size()));
+      }
+      BIO_free(bio);
+      return key;
+    };
+    EVP_PKEY* priv = parseKey(privBytes, true);
+    EVP_PKEY* pub = parseKey(pubBytes, false);
+    EVP_PKEY_CTX* dctx = nullptr;
+    std::string secret;
+    bool ok = priv && pub;
+    if (ok) {
+      dctx = EVP_PKEY_CTX_new(priv, nullptr);
+      ok = dctx && EVP_PKEY_derive_init(dctx) == 1 &&
+           EVP_PKEY_derive_set_peer(dctx, pub) == 1;
+      if (ok) {
+        size_t len = 0;
+        ok = EVP_PKEY_derive(dctx, nullptr, &len) == 1 && len > 0;
+        if (ok) {
+          secret.resize(len);
+          ok = EVP_PKEY_derive(dctx, reinterpret_cast<unsigned char*>(secret.data()), &len) == 1;
+          if (ok) secret.resize(len);
+        }
+      }
+    }
+    if (dctx) EVP_PKEY_CTX_free(dctx);
+    if (priv) EVP_PKEY_free(priv);
+    if (pub) EVP_PKEY_free(pub);
+    if (!ok) {
+      ERR_clear_error();
+      throw std::runtime_error("Failed to compute Diffie-Hellman shared secret");
+    }
+    Json result = Json::object();
+    result.set("dataBase64", base64Encode(secret));
+    return result;
+#else
+    throw std::runtime_error("crypto.diffieHellman is not available in this build");
+#endif
+  }
+  if (op == "node.crypto.ecdhGenerate" || op == "node.crypto.ecdhPublic" || op == "node.crypto.ecdhCompute") {
+#ifdef PI_CPP_HAS_OPENSSL
+    const std::string curve = jsonString(params, "curve", "prime256v1");
+    const int nid = opensslCurveNid(curve);
+    if (nid == NID_undef) {
+      ERR_clear_error();
+      throw std::runtime_error("Unsupported ECDH curve: " + curve);
+    }
+    EC_KEY* key = EC_KEY_new_by_curve_name(nid);
+    if (!key) {
+      ERR_clear_error();
+      throw std::runtime_error("ECDH curve allocation failed");
+    }
+    auto fail = [&](const char* message) -> std::string {
+      EC_KEY_free(key);
+      ERR_clear_error();
+      throw std::runtime_error(message);
+    };
+    const EC_GROUP* group = EC_KEY_get0_group(key);
+    if (!group) return Json(fail("ECDH group missing"));
+    const size_t fieldSize = static_cast<size_t>((EC_GROUP_get_degree(group) + 7) / 8);
+    auto parseHex = [](const std::string& hex) -> std::string {
+      std::string out;
+      if (hex.size() % 2 != 0) out.push_back('\0');
+      for (size_t i = 0; i + 1 < hex.size() || (i < hex.size() && hex.size() % 2 == 1);) {
+        if (hex.size() % 2 == 1) {
+          if (i == 0) { out.push_back(static_cast<char>(std::stoi(hex.substr(0, 1), nullptr, 16))); i = 1; continue; }
+        }
+        if (i + 1 >= hex.size()) break;
+        out.push_back(static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+        i += 2;
+      }
+      if (hex.size() % 2 == 1 && !out.empty()) {
+        // handled above
+      }
+      return out;
+    };
+    auto privateHex = [&](const EC_KEY* ec) -> std::string {
+      const BIGNUM* priv = EC_KEY_get0_private_key(ec);
+      if (!priv) return {};
+      std::string bytes(fieldSize, '\0');
+      BN_bn2binpad(priv, reinterpret_cast<unsigned char*>(bytes.data()), static_cast<int>(bytes.size()));
+      return hexEncode(bytes);
+    };
+    auto publicHex = [&](const EC_KEY* ec) -> std::string {
+      const EC_POINT* pub = EC_KEY_get0_public_key(ec);
+      if (!pub) return {};
+      const size_t len = EC_POINT_point2oct(group, pub, POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, nullptr);
+      if (len == 0) return {};
+      std::string bytes(len, '\0');
+      EC_POINT_point2oct(group, pub, POINT_CONVERSION_UNCOMPRESSED,
+                         reinterpret_cast<unsigned char*>(bytes.data()), len, nullptr);
+      return hexEncode(bytes);
+    };
+    if (op == "node.crypto.ecdhGenerate") {
+      if (EC_KEY_generate_key(key) != 1) return Json(fail("ECDH key generation failed"));
+      Json result = Json::object();
+      result.set("privateKeyHex", privateHex(key));
+      result.set("publicKeyHex", publicHex(key));
+      EC_KEY_free(key);
+      return result;
+    }
+    const std::string privHex = jsonString(params, "privateKeyHex", "");
+    const std::string privBytes = parseHex(privHex);
+    BIGNUM* priv = BN_bin2bn(reinterpret_cast<const unsigned char*>(privBytes.data()),
+                             static_cast<int>(privBytes.size()), nullptr);
+    if (!priv || EC_KEY_set_private_key(key, priv) != 1) {
+      if (priv) BN_free(priv);
+      return Json(fail("Invalid ECDH private key"));
+    }
+    if (op == "node.crypto.ecdhPublic") {
+      EC_POINT* pub = EC_POINT_new(group);
+      if (!pub || EC_POINT_mul(group, pub, priv, nullptr, nullptr, nullptr) != 1 ||
+          EC_KEY_set_public_key(key, pub) != 1) {
+        if (pub) EC_POINT_free(pub);
+        BN_free(priv);
+        return Json(fail("ECDH public key derivation failed"));
+      }
+      EC_POINT_free(pub);
+      Json result = Json::object();
+      result.set("publicKeyHex", publicHex(key));
+      BN_free(priv);
+      EC_KEY_free(key);
+      return result;
+    }
+    const std::string peerHex = jsonString(params, "publicKeyHex", "");
+    const std::string peerBytes = parseHex(peerHex);
+    EC_POINT* peer = EC_POINT_new(group);
+    if (!peer || EC_POINT_oct2point(group, peer,
+                                    reinterpret_cast<const unsigned char*>(peerBytes.data()),
+                                    peerBytes.size(), nullptr) != 1) {
+      if (peer) EC_POINT_free(peer);
+      BN_free(priv);
+      return Json(fail("Invalid ECDH peer public key"));
+    }
+    std::string secret(fieldSize, '\0');
+    const int secretLen = ECDH_compute_key(secret.data(), secret.size(), peer, key, nullptr);
+    EC_POINT_free(peer);
+    BN_free(priv);
+    EC_KEY_free(key);
+    if (secretLen <= 0) {
+      ERR_clear_error();
+      throw std::runtime_error("ECDH shared secret computation failed");
+    }
+    secret.resize(static_cast<size_t>(secretLen));
+    Json result = Json::object();
+    result.set("dataBase64", base64Encode(secret));
+    return result;
+#else
+    throw std::runtime_error("crypto ECDH is not available in this build");
+#endif
+  }
   if (op == "node.crypto.sign" || op == "node.crypto.verify") {
 #ifdef PI_CPP_HAS_OPENSSL
     const bool verify = op == "node.crypto.verify";
@@ -2473,29 +3090,39 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
     else if (algorithm.rfind("dsa-", 0) == 0) algorithm = algorithm.substr(4);
     const EVP_MD* md = EVP_get_digestbyname(algorithm.c_str());
     if (!md) throw std::runtime_error("Unsupported signature digest: " + algorithm);
-    const std::string pem = base64Decode(jsonString(params, "keyBase64"));
+    const std::string keyBytes = base64Decode(jsonString(params, "keyBase64"));
     const std::string data = base64Decode(jsonString(params, "dataBase64"));
-    if (pem.empty()) throw std::runtime_error("Key is required");
-    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-    if (!bio) throw std::runtime_error("OpenSSL BIO allocation failed");
-    EVP_PKEY* pkey = verify
-        ? PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr)
-        : PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
-    BIO_free(bio);
-    if (!pkey) {
-      if (verify) {
+    if (keyBytes.empty()) throw std::runtime_error("Key is required");
+    EVP_PKEY* pkey = nullptr;
+    if (keyBytes.find("-----BEGIN") != std::string::npos) {
+      BIO* bio = BIO_new_mem_buf(keyBytes.data(), static_cast<int>(keyBytes.size()));
+      if (!bio) throw std::runtime_error("OpenSSL BIO allocation failed");
+      pkey = verify
+          ? PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr)
+          : PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+      BIO_free(bio);
+      if (!pkey && verify) {
         // A private key file also contains the public key; try that as a fallback.
-        BIO* bio2 = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+        BIO* bio2 = BIO_new_mem_buf(keyBytes.data(), static_cast<int>(keyBytes.size()));
         if (bio2) {
           pkey = PEM_read_bio_PrivateKey(bio2, nullptr, nullptr, nullptr);
           BIO_free(bio2);
         }
       }
-      if (!pkey) {
-        ERR_clear_error();
-        throw std::runtime_error("Failed to parse PEM key");
+    } else {
+      const unsigned char* p = reinterpret_cast<const unsigned char*>(keyBytes.data());
+      pkey = verify ? d2i_PUBKEY(nullptr, &p, static_cast<long>(keyBytes.size()))
+                    : d2i_AutoPrivateKey(nullptr, &p, static_cast<long>(keyBytes.size()));
+      if (!pkey && verify) {
+        p = reinterpret_cast<const unsigned char*>(keyBytes.data());
+        pkey = d2i_AutoPrivateKey(nullptr, &p, static_cast<long>(keyBytes.size()));
       }
     }
+    if (!pkey) {
+      ERR_clear_error();
+      throw std::runtime_error("Failed to parse key material");
+    }
+    const std::string padding = jsonString(params, "padding", "");
     EVP_MD_CTX* mdctx = EVP_MD_CTX_new();
     bool ok = false;
     std::string signature;
@@ -2503,13 +3130,21 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
       if (verify) {
         const std::string sig = base64Decode(jsonString(params, "signatureBase64"));
         const unsigned char* sigp = reinterpret_cast<const unsigned char*>(sig.data());
-        if (EVP_DigestVerifyInit(mdctx, nullptr, md, nullptr, pkey) == 1 &&
+        EVP_PKEY_CTX* pctx = nullptr;
+        if (EVP_DigestVerifyInit(mdctx, &pctx, md, nullptr, pkey) == 1 &&
+            (padding != "pss" ||
+             (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1 &&
+              EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) == 1)) &&
             EVP_DigestVerifyUpdate(mdctx, data.data(), data.size()) == 1 &&
             EVP_DigestVerifyFinal(mdctx, sigp, sig.size()) == 1) {
           ok = true;
         }
       } else {
-        if (EVP_DigestSignInit(mdctx, nullptr, md, nullptr, pkey) == 1 &&
+        EVP_PKEY_CTX* pctx = nullptr;
+        if (EVP_DigestSignInit(mdctx, &pctx, md, nullptr, pkey) == 1 &&
+            (padding != "pss" ||
+             (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1 &&
+              EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) == 1)) &&
             EVP_DigestSignUpdate(mdctx, data.data(), data.size()) == 1) {
           size_t len = 0;
           if (EVP_DigestSignFinal(mdctx, nullptr, &len) == 1) {
@@ -2536,6 +3171,221 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
     return out;
 #else
     throw std::runtime_error("crypto " + op + " is not available in this build");
+#endif
+  }
+  if (op == "node.crypto.x509") {
+#ifdef PI_CPP_HAS_OPENSSL
+    auto parseCert = [](const std::string& bytes) -> X509* {
+      BIO* bio = BIO_new_mem_buf(bytes.data(), static_cast<int>(bytes.size()));
+      if (bio) {
+        X509* cert = nullptr;
+        if (bytes.find("-----BEGIN") != std::string::npos) {
+          cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+        } else {
+          const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
+          cert = d2i_X509(nullptr, &p, static_cast<long>(bytes.size()));
+        }
+        BIO_free(bio);
+        return cert;
+      }
+      return nullptr;
+    };
+    auto parsePublicOrCert = [&](const std::string& bytes) -> EVP_PKEY* {
+      EVP_PKEY* key = nullptr;
+      if (bytes.find("-----BEGIN") != std::string::npos) {
+        BIO* bio = BIO_new_mem_buf(bytes.data(), static_cast<int>(bytes.size()));
+        if (!bio) return nullptr;
+        key = PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr);
+        BIO_free(bio);
+        if (!key && bytes.find("BEGIN CERTIFICATE") != std::string::npos) {
+          X509* cert = parseCert(bytes);
+          if (cert) {
+            key = X509_get_pubkey(cert);
+            X509_free(cert);
+          }
+        }
+      } else {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
+        key = d2i_PUBKEY(nullptr, &p, static_cast<long>(bytes.size()));
+        if (!key) {
+          p = reinterpret_cast<const unsigned char*>(bytes.data());
+          X509* cert = d2i_X509(nullptr, &p, static_cast<long>(bytes.size()));
+          if (cert) {
+            key = X509_get_pubkey(cert);
+            X509_free(cert);
+          }
+        }
+      }
+      return key;
+    };
+    auto parsePrivate = [](const std::string& bytes) -> EVP_PKEY* {
+      EVP_PKEY* key = nullptr;
+      if (bytes.find("-----BEGIN") != std::string::npos) {
+        BIO* bio = BIO_new_mem_buf(bytes.data(), static_cast<int>(bytes.size()));
+        if (!bio) return nullptr;
+        key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+        BIO_free(bio);
+      } else {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
+        key = d2i_AutoPrivateKey(nullptr, &p, static_cast<long>(bytes.size()));
+      }
+      return key;
+    };
+    auto nameText = [](X509_NAME* name) -> std::string {
+      if (!name) return "";
+      BIO* bio = BIO_new(BIO_s_mem());
+      if (!bio) return "";
+      X509_NAME_print_ex(bio, name, 0, XN_FLAG_RFC2253);
+      char* data = nullptr;
+      long len = BIO_get_mem_data(bio, &data);
+      std::string out(data ? data : "", len > 0 ? static_cast<size_t>(len) : 0);
+      BIO_free(bio);
+      return out;
+    };
+    auto timeText = [](const ASN1_TIME* t) -> std::string {
+      if (!t) return "";
+      BIO* bio = BIO_new(BIO_s_mem());
+      if (!bio) return "";
+      ASN1_TIME_print(bio, t);
+      char* data = nullptr;
+      long len = BIO_get_mem_data(bio, &data);
+      std::string out(data ? data : "", len > 0 ? static_cast<size_t>(len) : 0);
+      BIO_free(bio);
+      return out;
+    };
+    auto digestText = [](X509* cert, const EVP_MD* md) -> std::string {
+      unsigned char digest[EVP_MAX_MD_SIZE];
+      unsigned int len = 0;
+      if (!cert || X509_digest(cert, md, digest, &len) != 1) return "";
+      static const char* hex = "0123456789ABCDEF";
+      std::string out;
+      for (unsigned int i = 0; i < len; ++i) {
+        if (i) out += ":";
+        out += hex[(digest[i] >> 4) & 0xf];
+        out += hex[digest[i] & 0xf];
+      }
+      return out;
+    };
+    const std::string certBytes = base64Decode(jsonString(params, "certBase64"));
+    X509* cert = parseCert(certBytes);
+    if (!cert) {
+      ERR_clear_error();
+      throw std::runtime_error("Failed to parse X509 certificate");
+    }
+    const std::string action = jsonString(params, "action", "info");
+    bool actionResult = false;
+    if (action == "checkHost") {
+      const std::string value = jsonString(params, "value");
+      actionResult = X509_check_host(cert, value.c_str(), value.size(), 0, nullptr) == 1;
+      X509_free(cert);
+      return Json(actionResult);
+    }
+    if (action == "checkEmail") {
+      const std::string value = jsonString(params, "value");
+      actionResult = X509_check_email(cert, value.c_str(), value.size(), 0) == 1;
+      X509_free(cert);
+      return Json(actionResult);
+    }
+    if (action == "checkIP") {
+      const std::string value = jsonString(params, "value");
+      actionResult = X509_check_ip_asc(cert, value.c_str(), 0) == 1;
+      X509_free(cert);
+      return Json(actionResult);
+    }
+    if (action == "checkIssued") {
+      X509* issuer = parseCert(base64Decode(jsonString(params, "issuerBase64")));
+      actionResult = issuer && X509_check_issued(issuer, cert) == X509_V_OK &&
+                     X509_verify(cert, X509_get0_pubkey(issuer)) == 1;
+      if (issuer) X509_free(issuer);
+      X509_free(cert);
+      if (!actionResult) ERR_clear_error();
+      return Json(actionResult);
+    }
+    if (action == "checkPrivateKey") {
+      EVP_PKEY* key = parsePrivate(base64Decode(jsonString(params, "keyBase64")));
+      actionResult = key && X509_check_private_key(cert, key) == 1;
+      if (key) EVP_PKEY_free(key);
+      X509_free(cert);
+      if (!actionResult) ERR_clear_error();
+      return Json(actionResult);
+    }
+    if (action == "verify") {
+      EVP_PKEY* key = parsePublicOrCert(base64Decode(jsonString(params, "keyBase64")));
+      actionResult = key && X509_verify(cert, key) == 1;
+      if (key) EVP_PKEY_free(key);
+      X509_free(cert);
+      if (!actionResult) ERR_clear_error();
+      return Json(actionResult);
+    }
+    Json result = Json::object();
+    result.set("subject", nameText(X509_get_subject_name(cert)));
+    result.set("issuer", nameText(X509_get_issuer_name(cert)));
+    std::string san;
+    GENERAL_NAMES* names = static_cast<GENERAL_NAMES*>(
+        X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr));
+    if (names) {
+      for (int i = 0; i < sk_GENERAL_NAME_num(names); ++i) {
+        const GENERAL_NAME* gen = sk_GENERAL_NAME_value(names, i);
+        std::string entry;
+        if (gen->type == GEN_DNS || gen->type == GEN_EMAIL || gen->type == GEN_URI) {
+          const ASN1_IA5STRING* str = gen->d.ia5;
+          if (str && str->data) entry = std::string(reinterpret_cast<const char*>(str->data),
+                                                    static_cast<size_t>(str->length));
+          if (gen->type == GEN_DNS) entry = "DNS:" + entry;
+          else if (gen->type == GEN_EMAIL) entry = "email:" + entry;
+          else entry = "URI:" + entry;
+        } else if (gen->type == GEN_IPADD && gen->d.ip && gen->d.ip->data) {
+          char buf[INET6_ADDRSTRLEN] = {0};
+          const int len = gen->d.ip->length;
+          if (len == 4) {
+            inet_ntop(AF_INET, gen->d.ip->data, buf, sizeof(buf));
+            entry = std::string("IP Address:") + buf;
+          } else if (len == 16) {
+            inet_ntop(AF_INET6, gen->d.ip->data, buf, sizeof(buf));
+            entry = std::string("IP Address:") + buf;
+          }
+        }
+        if (!entry.empty()) {
+          if (!san.empty()) san += ", ";
+          san += entry;
+        }
+      }
+      GENERAL_NAMES_free(names);
+    }
+    result.set("subjectAltName", san);
+    BIGNUM* serialBn = ASN1_INTEGER_to_BN(X509_get_serialNumber(cert), nullptr);
+    if (serialBn) {
+      char* hex = BN_bn2hex(serialBn);
+      if (hex) {
+        result.set("serialNumber", std::string(hex));
+        OPENSSL_free(hex);
+      }
+      BN_free(serialBn);
+    } else {
+      result.set("serialNumber", "");
+    }
+    result.set("fingerprint", digestText(cert, EVP_sha1()));
+    result.set("fingerprint256", digestText(cert, EVP_sha256()));
+    Json usage = Json::array();
+    static const char* const usageNames[] = {
+        "digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment",
+        "keyAgreement", "keyCertSign", "cRLSign", "encipherOnly", "decipherOnly"};
+    ASN1_BIT_STRING* keyUsage = static_cast<ASN1_BIT_STRING*>(
+        X509_get_ext_d2i(cert, NID_key_usage, nullptr, nullptr));
+    if (keyUsage) {
+      for (int i = 0; i < 9; ++i) {
+        if (ASN1_BIT_STRING_get_bit(keyUsage, i)) usage.push(std::string(usageNames[i]));
+      }
+      ASN1_BIT_STRING_free(keyUsage);
+    }
+    result.set("keyUsage", std::move(usage));
+    result.set("validFrom", timeText(X509_get0_notBefore(cert)));
+    result.set("validTo", timeText(X509_get0_notAfter(cert)));
+    result.set("ca", X509_check_ca(cert) > 0);
+    X509_free(cert);
+    return result;
+#else
+    throw std::runtime_error("crypto.X509Certificate is not available in this build");
 #endif
   }
   if (op == "node.crypto.cipher") {
@@ -4261,6 +5111,8 @@ std::vector<std::string> PiExtHost::loadAll(JsRuntime& runtime, const std::vecto
   registerPiExtVirtualModules(core_->modules->virtualModules());
   installPiHost(runtime, core_);
   runtime.eval(piExtBootstrapSource(), "<pi-host-bootstrap>");
+  // Match Node's global Web Crypto availability without requiring an explicit import.
+  try { core_->modules->importModule("node:crypto"); } catch (...) {}
   for (const auto& entry : entries) {
     const int extIndex = static_cast<int>(core_->extensions.size());
     core_->extensions.push_back({entry.path, entry.name, entry.scope, entry.project});
@@ -4396,8 +5248,38 @@ pi::agent::AfterToolCallHook PiExtHost::afterToolCallHook() const {
         out.content = std::move(blocks);
       }
       if (const Json* details = result.find("details")) out.details = *details;
+      if (const Json* structured = result.find("structuredContent")) {
+        out.structuredContent = *structured;
+      }
       if (const Json* isError = result.find("isError"); isError && isError->isBool()) {
         out.isError = isError->asBool();
+      }
+      if (const Json* usage = result.find("usage"); usage && usage->isObject()) {
+        pi::ai::Usage parsed;
+        parsed.input = usage->intOr("input", 0);
+        parsed.output = usage->intOr("output", 0);
+        parsed.cacheRead = usage->intOr("cacheRead", 0);
+        parsed.cacheWrite = usage->intOr("cacheWrite", 0);
+        parsed.totalTokens = usage->intOr("totalTokens", 0);
+        if (const Json* value = usage->find("cacheWrite1h");
+            value && value->isInt()) {
+          parsed.cacheWrite1h = value->asInt();
+        }
+        if (const Json* value = usage->find("reasoning"); value && value->isInt()) {
+          parsed.reasoning = value->asInt();
+        }
+        if (const Json* value = usage->find("imageOutput"); value && value->isInt()) {
+          parsed.imageOutput = value->asInt();
+        }
+        if (const Json* cost = usage->find("cost"); cost && cost->isObject()) {
+          parsed.cost.input = cost->doubleOr("input", 0.0);
+          parsed.cost.output = cost->doubleOr("output", 0.0);
+          parsed.cost.cacheRead = cost->doubleOr("cacheRead", 0.0);
+          parsed.cost.cacheWrite = cost->doubleOr("cacheWrite", 0.0);
+          parsed.cost.total = cost->doubleOr("total", 0.0);
+          parsed.cost.totalFromProvider = cost->boolOr("totalFromProvider", false);
+        }
+        out.usage = parsed;
       }
       if (result.boolOr("terminate", false)) out.terminate = true;
     } catch (const std::exception& error) {

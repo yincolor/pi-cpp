@@ -25,10 +25,10 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 | `node:util` + `node:util/types` | promisify/callbackify/inspect/format/types/isDeepStrictEqual/inherits/TextEncoder/TextDecoder；完整 `parseArgs`（strict/allowPositionals/tokens/allowNegative/options/short/multiple/default 与错误码）；`styleText`（ANSI 样式表、validateStream/NO_COLOR）；`MIMEType`/`MIMEParams`；`debuglog`（NODE_DEBUG）；`stripVTControlCharacters`；util/types 独立布尔判定函数集 |
 | `node:querystring` | parse/stringify/escape/unescape/encode/decode（escape 空格为 %20，parse 接受 +） |
 | `node:string_decoder` | StringDecoder utf8（不完整序列缓冲）、base64/base64url、hex、latin1、utf16le；write/end |
-| `node:crypto` | randomBytes/randomFillSync/randomFill/randomUUID/randomInt/createHash（sha1/sha256/sha512/md5，OpenSSL 可用时；否则 sha256 回退）/createHmac/pbkdf2Sync/pbkdf2/timingSafeEqual；`hkdfSync`（返回 ArrayBuffer）/`hkdf`（回调）；`webcrypto`/`CryptoKey`：getRandomValues/randomUUID + `subtle` 的 SHA-1/256/384/512 digest、HMAC import/export/generate/sign/verify、AES-GCM/CBC import/export/generate/encrypt/decrypt、PBKDF2/HKDF deriveBits/deriveKey（不支持 RSA/EC/ECDSA/Ed25519 密钥）；`sign`/`verify`/`createSign`/`createVerify`（PEM 私钥/公钥，RSA-SHA* 等摘要）；`createCipheriv`/`createDecipheriv`（AES-CBC/GCM，一次性 final 语义）；`KeyObject`/`X509Certificate` 最小类与常用导出；digest 默认返回 Buffer，支持 hex/base64/base64url/buffer |
+| `node:crypto` | randomBytes/randomFillSync/randomFill/randomUUID/randomInt/createHash（sha1/sha256/sha512/md5，OpenSSL 可用时；否则 sha256 回退）/createHmac/pbkdf2Sync/pbkdf2/timingSafeEqual；`hkdfSync`（返回 ArrayBuffer）/`hkdf`（回调）；`webcrypto`/`CryptoKey`：getRandomValues/randomUUID + `subtle` 的 SHA-1/256/384/512 digest、HMAC import/export/generate/sign/verify、AES-GCM/CBC import/export/generate/encrypt/decrypt、PBKDF2/HKDF deriveBits/deriveKey，以及 RSA-PSS/RSASSA-PKCS1-v1_5/ECDSA/ECDH 的 SPKI/PKCS8 导入导出、密钥生成、签名验签与 ECDH deriveBits（RSA-OAEP 仅支持密钥生成/导入导出，无加密操作）；`sign`/`verify`/`createSign`/`createVerify`（PEM 私钥/公钥，RSA-SHA* 等摘要）；`createCipheriv`/`createDecipheriv`（AES-CBC/GCM，一次性 final 语义）；`generateKeyPairSync`/`generateKeyPair`（RSA/EC/Ed25519/X25519 等，支持 SPKI/PKCS8 PEM/DER 导出，KeyObject 可直接用于 sign/verify）、`createECDH`（prime256v1 等曲线 keygen/computeSecret/公钥压缩与导入导出）、`createDiffieHellman`（显式 prime 或位数生成，BigInt 实现）、`diffieHellman(serialized KeyObject)`（KeyObject/Buffer/string 的 PEM/DER 私钥+公钥经 OpenSSL 派生）、`scryptSync`/`scrypt`（OpenSSL，支持 N/cost、r/blockSize、p/parallelization、maxmem）；`KeyObject`/`PublicKeyObject`/`PrivateKeyObject`（密钥生成/导出/签名验签），`X509Certificate` 经 OpenSSL 解析 subject/issuer/SAN/serial/fingerprint/keyUsage/validity/ca，并支持 checkHost/checkEmail/checkIP/checkIssued/checkPrivateKey/verify；digest 默认返回 Buffer，支持 hex/base64/base64url/buffer |
 | `node:zlib` | gzipSync/gunzipSync/deflateSync/inflateSync/deflateRawSync/inflateRawSync/unzipSync（宿主 zlib；构建无 zlib 时报错）；constants |
 | `node:stream` + `stream/consumers` + `stream/web` + `stream/promises` | 最小 Readable/Writable/Duplex/Transform/PassThrough（data/end/finish/error/close、pipe、async iterator、Readable.from）、consumers（text/buffer/json）、pipeline/finished、Web ReadableStream/WritableStream/TransformStream 基础 |
-| `node:child_process` | execSync/spawnSync/execFileSync（直接 argv 执行，支持 cwd/timeout/maxBuffer/encoding/env/input；options.shell 走 shell）；`spawn` 为 POSIX 真实交互式子进程（管道 stdin/stdout/stderr、spawn/data/exit/close 事件、env/cwd/shell、kill，支持 stdio MCP）；execFile/exec 仍为伪异步；fork 抛 ERR_PI_UNSUPPORTED |
+| `node:child_process` | execSync/spawnSync/execFileSync（直接 argv 执行，支持 cwd/timeout/maxBuffer/encoding/env/input；options.shell 走 shell）；`spawn` 为 POSIX 真实交互式子进程（管道 stdin/stdout/stderr、spawn/data/exit/close 事件、env/cwd/shell、kill，支持 stdio MCP）；execFile/exec 仍为伪异步；`fork` 以 `PI_NODE_EXECUTABLE` 或 `node` 执行 JS 模块（非 IPC，`send` 仍报 ERR_PI_UNSUPPORTED） |
 | `node:timers` + `timers/promises` | 全局 setTimeout/clearTimeout/setInterval/clearInterval/setImmediate/clearImmediate；setTimeout 返回带 `unref/ref` 的 handle；timers/promises setTimeout/setImmediate/setInterval（AbortSignal） |
 | `node:assert` + `assert/strict` | ok/equal/notEqual/strictEqual/notStrictEqual/deepEqual/deepStrictEqual/notDeep*/throws/doesNotThrow/rejects/doesNotReject/match/doesNotMatch/ifError/fail，ERR_ASSERTION；strict 命名空间使用严格版本 |
 | `node:perf_hooks` | performance mark/measure/clear/entries、PerformanceObserver、`Histogram`/`RecordableHistogram`/`IntervalHistogram`、`createHistogram`、`monitorEventLoopDelay` |
@@ -37,9 +37,9 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 | `node:readline` | 最小 `Interface`/`createInterface`（可对异步迭代输入按行异步迭代，close/on/once/pause/resume/write 等） |
 | `node:dns` / `node:dns/promises` | lookup（POSIX getaddrinfo，Windows 报错）；resolve 系列暂不支持 |
 | `node:net` | Socket/Server/createServer/connect/createConnection/isIP/isIPv4/isIPv6/BlockList/Stream；POSIX 非阻塞 socket 轮询桥，支持 TCP 与 Unix domain socket；TLS 走 `__tls` 选项 |
-| `node:http` / `node:https` | 客户端 `request`/`get`/`ClientRequest`/`IncomingMessage`/`Agent`/globalAgent 经宿主 fetch 桥（缓冲响应、异步事件）；服务端 `createServer`/`Server.listen`/`ServerResponse`：完整请求后派发 `request` 事件，响应支持 `Content-Length`（不支持 chunked/keep-alive）；HTTPS 服务端要求 `key`/`cert`（OpenSSL 可用时） |
-| `node:worker_threads` | `isMainThread`/`threadId`/`workerData`/`parentPort`/`Worker`/`MessageChannel`/`MessagePort`/`receiveMessageOnPort`；worker 独立 JsLoop/QuickJS 线程，支持消息往返与 `workerData`，worker 内宿主调用仅开放 fs/process/child_process/crypto/fetch/dns/os/base64 子集 |
-| `node:tls` | 服务端 `Server`/`createServer`/`TLSSocket`（复用 net + OpenSSL）；`connect` 明确抛 `ERR_PI_UNSUPPORTED`（客户端请用 https/fetch） |
+| `node:http` / `node:https` | 客户端 `request`/`get`/`ClientRequest`/`IncomingMessage`/`Agent`/globalAgent 经宿主 fetch 桥（缓冲响应、异步事件）；服务端 `createServer`/`Server.listen`/`ServerResponse`：支持 Content-Length 与 chunked 请求体解码、HTTP/1.1 keep-alive 连接复用、`Content-Length` 响应；HTTPS 服务端要求 `key`/`cert`（OpenSSL 可用时） |
+| `node:worker_threads` | `isMainThread`/`threadId`/`workerData`/`parentPort`/`Worker`/`MessageChannel`/`MessagePort`/`receiveMessageOnPort`/`moveMessagePortToContext`（直接返回 port，无真实 vm context 迁移）；worker 独立 JsLoop/QuickJS 线程，支持消息往返、`workerData` 与 `transferList` 中 `MessagePort` 转移，`MessageChannel` 可由宿主创建端口对；worker 内宿主调用仅开放 fs/process/child_process/crypto/fetch/dns/os/base64/worker port 子集 |
+| `node:tls` | 服务端 `Server`/`createServer`/`TLSSocket` 与客户端 `connect`/`TLSSocket.connect`（复用 net + OpenSSL 非阻塞 TLS 握手，支持 rejectUnauthorized/ca/cert/key/servername 与 `secureConnect`；服务端和客户端均支持 `alpnProtocols`，握手后暴露 `socket.alpnProtocol`）；未做会话恢复/完整 TLS 选项语义 |
 | `node:domain` / `node:trace_events` / `node:inspector` | 最小兼容实现（domain 事件包装、trace_events 开关对象、inspector Session/open/close/url 空操作） |
 | `node:async_hooks` | `AsyncLocalStorage`（run/getStore/enterWith/exit/disable）、`AsyncResource`、execution/triggerAsyncId、createHook 空实现 |
 | `node:diagnostics_channel` | `Channel`/`channel`/hasSubscribers/subscribe/unsubscribe、TracingChannel/tracingChannel |
@@ -56,10 +56,12 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 `cluster`、`dgram`、`http2`、`repl`、`wasi`。
 
 这些模块名（含 `node:` 与无前缀）注册为虚拟模块，求值即抛出带 `ERR_PI_UNSUPPORTED` 的异常。
-`process.binding`/`process.dlopen`/`process.exit`/`child_process.fork` 同样抛
+`process.binding`/`process.dlopen`/`process.exit` 同样抛
 `ERR_PI_UNSUPPORTED`。`node:process` 还导出 `cwd`/`chdir`/`nextTick`/`hrtime`/`env`/`argv`/
-`platform`/`arch`/`version`/`pid`/`stdout`/`stderr`/`on`/`once` 等命名导出。`net`/`http`/`https`/`dns` 在 Windows 上的 socket/server 能力尚未实现
-（返回错误）；`tls.connect` 与 `dns.resolve*` 亦未实现。
+`platform`/`arch`/`version`/`pid`/`stdout`/`stderr`/`on`/`once` 等命名导出。Windows 上 `node`
+扩展后端不可用，QuickJS 的 `net`/`http`/`https`/`dns` socket/server 与 `child_process.spawn`
+也尚未实现（返回错误）；Windows 复杂扩展请使用 WSL/Git Bash 或等待后续 Windows 运行时支持。
+`dns.resolve*` 未实现；`tls.connect` 客户端已提供基础实现。
 
 ## 3. 主要差异（DIFFERENCES）
 
@@ -67,7 +69,7 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 - `child_process.spawn` 在 POSIX 下为真实交互式子进程（独立管道 + 轮询事件，支持长驻进程与 stdio 双向通信，
   如 MCP stdio server）；`exec`/`execFile` 仍为伪异步（先同步执行再微任务发事件）；Windows 下 spawn 暂不支持
   （ERR_PI_UNSUPPORTED）；不支持 detached/IPC；直接 execFile/spawnSync 使用 argv 执行，`options.shell` 走 shell；
-  `fork` 仍不支持。
+  `fork` 可用 `node` 启动 JS 模块，但无 IPC channel（`send`/`disconnect` 受限）。
 - `fetch` 经宿主 libcurl 桥：默认走 `node.fetchStart`/`fetchPoll`/`fetchAbort`/`fetchDispose`
   后台流式句柄，`Response.body`/`getReader()`/`text()`/`json()`/`arrayBuffer()` 按块消费，支持
   `AbortSignal` 取消；若宿主/测试桩未提供流式 op 则回退 `node.fetch` 缓冲响应。无重定向策略
@@ -75,8 +77,10 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 - `zlib` 压缩字节流可能与 Node 的 zlib 实现不同（互操作/往返一致）；支持同步/回调/流 API 与
   `crc32`；无 brotli/zstd、字典参数。
 - `crypto` 支持哈希/HMAC/PBKDF2/HKDF/随机数/安全比较/签名验签/AES-CBC 与 GCM 加解密（`update`
-  收集、`final` 一次性输出）及基础 `webcrypto.subtle`（SHA/HMAC/AES-GCM/CBC/PBKDF2/HKDF）；
-  不支持 RSA/EC/ECDSA/Ed25519 密钥与完整 X509 解析；`X509Certificate` 仅为最小占位。
+  收集、`final` 一次性输出）及 `webcrypto.subtle`（SHA/HMAC/AES-GCM/CBC/PBKDF2/HKDF，以及
+  RSA-PSS/RSASSA-PKCS1-v1_5/ECDSA/ECDH 非对称签名验签/导入导出/派生）；已支持 RSA/EC/Ed25519
+  密钥生成、KeyObject 导出、ECDH、显式 prime DH、`diffieHellman(serialized)`、scrypt 与
+  `X509Certificate` 真实证书解析/校验；`webcrypto.subtle` 仍无 RSA-OAEP 加解密。
 - `fs` 的 fd 级 open/read/write 为简化实现（非真实 OS fd），`watch`/`watchFile` 为 JS 轮询实现（无 inotify/kqueue 实时事件），`glob`/`cp` 为基于 minimatch 的兼容实现；Windows 特有模式未覆盖。
 - `stream` 为最小实现，无完整背压/objectMode 保真；`stream/web` 为简化实现。
 - `URL`/`URLSearchParams` 覆盖常见场景，不保证完整 WHATWG IDNA/百分号编码边缘行为。
@@ -85,10 +89,11 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 - `child_process.execFileSync`/`spawnSync` 默认直接 argv 执行（`options.shell` 时经 `/bin/sh -c`），
   `spawn` 在 POSIX 下为真实交互式子进程；Windows 使用 `_popen`/受限路径并合并 stdout/stderr。
 - `http`/`https` 客户端为缓冲式（经宿主同步 fetch 桥，无真正流式/连接池/keep-alive/TLS 选项）；
-  服务端为轮询式实现，仅支持 `Content-Length` 请求/响应体，不支持 chunked、keep-alive、升级
-  连接与完整 header 语义；HTTPS 服务端依赖构建时 OpenSSL。`net` 服务器仅 POSIX，使用 5ms 轮询
-  驱动，不是事件驱动真实 socket 回调；`worker_threads` 无 SharedArrayBuffer/transferable 完整
-  语义，worker 内不能直接访问 net/UI/扩展桥全部 op；`tls.connect` 不支持；`v8.serialize` 非真实
+  服务端为轮询式实现，支持 chunked 请求体和 HTTP/1.1 keep-alive 连接复用，仍不支持升级连接
+  （WebSocket）、完整流式/背压与全部 header 边缘语义；HTTPS 服务端依赖构建时 OpenSSL。`net` 服务器仅 POSIX，使用 5ms 轮询
+  驱动，不是事件驱动真实 socket 回调；`worker_threads` 支持 `MessagePort` 转移/host-backed `MessageChannel`，
+  但无 SharedArrayBuffer/完整 transferable 语义，worker 内不能直接访问 net/UI/扩展桥全部 op；
+  `tls.connect` 支持 ALPN 基础协商，但无会话恢复/完整 TLS 选项；`v8.serialize` 非真实
   V8 序列化格式；`vm` 非隔离 realm；`readline` 无真实 TTY 行编辑。
 
 完整列表在 `resources/pi_ext_js/unsupported.js` 中维护；扩展可通过 `import ... from
@@ -101,9 +106,9 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
   zlib、perf_hooks、stream/consumers/PassThrough、Web ReadableStream、fs promises/truncate、
   child_process 分离 stdout/stderr、assert/util types/module/constants/timers/promises/fetch
   全局、`pi:unsupported` 表、`node:dgram` 等未支持模块与 `process.dlopen` 的
-  `ERR_PI_UNSUPPORTED`；shim 测试覆盖 `node:http`/`https`/`tls`/`worker_threads`/`dns` 等导出。
-- `tests/rpc_test.py::test_pi_ext_net_worker`：端到端验证 HTTP 服务端 POST 回显/header、HTTPS
-  自签服务端、TCP 回显、`net.connect` 自连与 worker 消息往返。
+  `ERR_PI_UNSUPPORTED`；shim 测试覆盖 `node:http`/`https`/`tls`（含 ALPN、`diffieHellman(serialized)`）/`worker_threads`/`dns` 等导出。
+- `tests/rpc_test.py::test_pi_ext_net_worker`：端到端验证 HTTP 服务端 POST 回显/header、keep-alive 连续请求、
+  chunked POST、HTTPS 自签服务端、TCP 回显、`net.connect` 自连、worker 消息往返与转移 `MessagePort`。
 - `tests/fixtures/node-compat/`：从 pi-rust `crates/pi-js/tests` 的 `node_buffer.rs` /
   `node_core.rs` 移植的夹具子集：
   - `buffer.fixture.js` ↔ `buffer.expected.json`
@@ -112,7 +117,7 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
   events/querystring/process/module 等一致）。`pi_ext` ctest 自动加载目录并对比。
 - `tests/rpc_test.py::test_pi_ext_quickjs` 通过 MockServer 的 `/pi-fetch`（GET）、`/pi-echo`
   （POST）与 `/api/stream`（分块 SSE）端到端验证全局 `fetch`、Headers/Response.text、POST body
-  以及 `streamProxy` 真流式消费。
+  以及 `streamProxy` 真流式消费与 `webcrypto.subtle` 非对称/ECDH/X509（测试内用 openssl 生成自签证书）。
 
 ## 5. 后续（M3-B 剩余）
 
@@ -120,8 +125,8 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 `trace_events`/`inspector` 已补齐基础实现；`punycode` 已改为原版 `punycode.js` 2.3.1，
 `path.matchesGlob` 已接入原版 minimatch 11.0.27（Vendored 到 `third_party/node-js/` 并随二进制嵌入，
 保留 MIT/BlueOak 许可文件）。仍待做：`dgram`/`cluster`/
-`http2`/`repl`/`wasi`、`WebAssembly`（QuickJS 无解释器）、`tls.connect`、Windows
-socket、HTTP chunked/keep-alive 与 worker 完整语义。需要这些能力时建议使用
+`http2`/`repl`/`wasi`、`WebAssembly`（QuickJS 无解释器）、Windows
+socket、`SharedArrayBuffer`/完整 transferable 等 worker 长尾语义（HTTP chunked/keep-alive 已补齐）。需要这些能力时建议使用
 `--extension-runtime node`。
 
 

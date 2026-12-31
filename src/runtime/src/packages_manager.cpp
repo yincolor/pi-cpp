@@ -1521,6 +1521,97 @@ std::vector<PackageListEntry> listConfiguredPackages(
   return result;
 }
 
+std::vector<PackageResourceStatus> listPackageResources(
+    const PackageSourceConfig& cfg, const PackageManagerOptions& options) {
+  std::vector<PackageResourceStatus> result;
+  const auto entries = listConfiguredPackages({cfg}, options);
+  if (entries.empty() || !entries.front().installed ||
+      entries.front().installedPath.empty()) {
+    return result;
+  }
+  const fs::path root(entries.front().installedPath);
+  Json manifest = Json::object();
+  bool manifestFound = false;
+  readPiManifest(root, &manifest, &manifestFound);
+  const PackageSourceConfig* filter = cfg.hasFilter ? &cfg : nullptr;
+  for (const auto& type : {std::string("extensions"), std::string("skills"),
+                           std::string("prompts"), std::string("themes")}) {
+    const auto candidates = collectCandidates(root, type, manifest, manifestFound);
+    const auto enabled = collectResourcesForType(root, type, filter, false, manifest, manifestFound);
+    for (const auto& file : candidates) {
+      PackageResourceStatus status;
+      status.type = type;
+      status.path = file;
+      std::error_code relEc;
+      fs::path relPath = fs::relative(fs::path(file), root, relEc);
+      status.relativePath = relEc ? fs::path(file).filename().generic_string()
+                                  : relPath.generic_string();
+      const fs::path filePath(file);
+      if (type == "skills" && filePath.filename() == "SKILL.md") {
+        status.display = filePath.parent_path().filename().string();
+      } else {
+        status.display = filePath.filename().string();
+      }
+      status.enabled = std::find(enabled.begin(), enabled.end(), file) != enabled.end();
+      result.push_back(std::move(status));
+    }
+  }
+  return result;
+}
+
+bool setPackageResourceEnabled(const fs::path& settingsPath, const std::string& source,
+                               const std::string& type,
+                               const std::string& resourceRelativePath, bool enabled,
+                               std::string* error) {
+  Json settings;
+  bool existed = false;
+  if (!readSettingsObject(settingsPath, &settings, &existed, error)) return false;
+  const Json* packagesPtr = settings.find("packages");
+  if (!packagesPtr || !packagesPtr->isArray()) {
+    if (error) *error = "packages entry not found in settings";
+    return false;
+  }
+  Json packages = *packagesPtr;
+  const std::string rel = normalizePattern(resourceRelativePath);
+  if (rel.empty()) {
+    if (error) *error = "empty resource path";
+    return false;
+  }
+  bool changed = false;
+  for (auto& item : packages.asArray()) {
+    std::string itemSource;
+    if (item.isString()) itemSource = item.asString();
+    else if (item.isObject()) itemSource = item.stringOr("source");
+    if (trimAscii(itemSource) != trimAscii(source)) continue;
+    Json obj = item.isObject() ? item : Json::object();
+    obj.set("source", itemSource);
+    Json array = Json::array();
+    if (const Json* existing = obj.find(type); existing && existing->isArray()) {
+      for (const auto& entry : existing->asArray()) {
+        if (!entry.isString()) continue;
+        std::string pattern = normalizePattern(entry.asString());
+        std::string stripped = pattern;
+        if (!stripped.empty() && (stripped[0] == '+' || stripped[0] == '-' || stripped[0] == '!')) {
+          stripped.erase(0, 1);
+        }
+        if (stripped == rel) continue;
+        array.push(entry.asString());
+      }
+    }
+    array.push(std::string(enabled ? "+" : "-") + rel);
+    obj.set(type, std::move(array));
+    item = std::move(obj);
+    changed = true;
+    break;
+  }
+  if (!changed) {
+    if (error) *error = "packages entry not found for " + source;
+    return false;
+  }
+  settings.set("packages", std::move(packages));
+  return writeSettingsObject(settingsPath, settings, error);
+}
+
 PackageManagerResolution resolveConfiguredPackages(
     const std::vector<PackageSourceConfig>& configured, const PackageManagerOptions& options) {
   PackageManagerResolution resolution;
@@ -1662,6 +1753,7 @@ PackageManagerResolution resolveConfiguredPackages(
         entry.name = pkg.stringOr("name");
         entry.version = pkg.stringOr("version");
       }
+      const size_t extensionCountBefore = resolution.extensionPaths.size();
       const PackageSourceConfig* filter = item.cfg.hasFilter ? &item.cfg : nullptr;
       if (item.deltaFilter) {
         // Collect base resources using the user entry filter (if any), then
@@ -1684,6 +1776,17 @@ PackageManagerResolution resolveConfiguredPackages(
         }
       } else {
         collectPackageResources(fs::path(installedPath), filter, false, &resolution);
+      }
+      std::error_code changelogEc;
+      const fs::path changelogPath = fs::path(installedPath) / "CHANGELOG.md";
+      if (resolution.extensionPaths.size() > extensionCountBefore &&
+          fs::is_regular_file(changelogPath, changelogEc)) {
+        PackageChangelogEntry changelog;
+        changelog.key = entry.name.empty() ? entry.identity : entry.name;
+        changelog.name = entry.name.empty() ? item.cfg.source : entry.name;
+        changelog.version = entry.version;
+        changelog.changelogPath = changelogPath.string();
+        resolution.changelogs.push_back(std::move(changelog));
       }
     }
     resolution.packages.push_back(std::move(entry));

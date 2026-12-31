@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cstddef>
 #include <cstdio>
 #include <ctime>
 #include <mutex>
@@ -20,11 +21,25 @@ struct CatalogData {
 };
 
 int64_t parseIso8601Ms(const std::string& text) {
-  if (text.size() < 20) return 0;
-  int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, millis = 0;
-  if (std::sscanf(text.c_str(), "%d-%d-%dT%d:%d:%d.%dZ", &year, &month, &day, &hour,
-                  &minute, &second, &millis) < 7) {
+  int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  if (std::sscanf(text.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour,
+                  &minute, &second) != 6) {
     return 0;
+  }
+  int millis = 0;
+  const std::size_t dot = text.find('.');
+  if (dot != std::string::npos) {
+    int digits = 0;
+    for (std::size_t i = dot + 1; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) {
+      if (digits < 3) {
+        millis = millis * 10 + (text[i] - '0');
+        ++digits;
+      }
+    }
+    while (digits < 3) {
+      millis *= 10;
+      ++digits;
+    }
   }
   // Days from civil (Howard Hinnant's algorithm), UTC without platform timegm.
   const int y = year - (month <= 2 ? 1 : 0);
