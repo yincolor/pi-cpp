@@ -543,8 +543,8 @@ struct McpHost::Connection {
     std::string data;
     if (const Json* value = params->find("data"); value && value->isString()) {
       data = value->asString();
-    } else if (const Json* value = params->find("data")) {
-      data = value->dump();
+    } else if (const Json* rawValue = params->find("data")) {
+      data = rawValue->dump();
     } else {
       data = params->dump();
     }

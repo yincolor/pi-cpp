@@ -1574,8 +1574,8 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     if (walkEc) dir = projectRoot;
     while (true) {
       const fs::path candidate = dir / ".agents" / "skills";
-      std::error_code ec;
-      if (fs::exists(candidate, ec) && !ec) {
+      std::error_code skillEc;
+      if (fs::exists(candidate, skillEc) && !skillEc) {
         const std::string key = pi::runtime::canonicalizeTrustPath(candidate);
         if (userAgentsKey.empty() || key != userAgentsKey) {
           foundAgentsSkills = true;

@@ -139,6 +139,7 @@ def collect_records(binary: list[str], commands: list[dict[str, Any]], cwd: str,
     threading.Thread(target=read_stdout, daemon=True).start()
     expected_ids = {c.get("id") for c in commands if "id" in c}
     has_prompt = any(c.get("type") == "prompt" for c in commands)
+    has_abort = any(c.get("type") == "abort" for c in commands)
     settled_count = 0
     deadline = time.time() + timeout
     try:
@@ -164,7 +165,10 @@ def collect_records(binary: list[str], commands: list[dict[str, Any]], cwd: str,
                 # events flush). Without a prompt, only responses matter.
                 answered = {r.get("id") for r in records if r.get("type") == "response"}
                 if expected_ids and expected_ids.issubset(answered):
-                    if not has_prompt or settled_count > 0:
+                    # Abort scenarios do not necessarily emit agent_settled
+                    # (the prompt may fail before starting a run), so let the
+                    # abort response finish the sequence after a short grace.
+                    if not has_prompt or settled_count > 0 or has_abort:
                         time.sleep(0.2)
                         break
     finally:
@@ -223,6 +227,11 @@ def index_by_type_and_id(records: list[dict[str, Any]], include_all: bool = Fals
     return result
 
 
+def write_json(path: str, value: Any) -> None:
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(value, handle, indent=2)
+
+
 def compare_against_baseline(args: argparse.Namespace) -> int:
     """Compare pi-cpp against a recorded upstream baseline (no pi needed)."""
     with open(args.baseline, "r", encoding="utf-8") as handle:
@@ -240,8 +249,40 @@ def compare_against_baseline(args: argparse.Namespace) -> int:
         return 2
 
     print(f"running pi-cpp: {pi_cpp_bin}")
-    cpp_records, cpp_errors = collect_records([pi_cpp_bin], commands, args.cwd, args.timeout,
-                                             args.extra_arg)
+    # The parity baseline was recorded against a controlled empty agent
+    # profile. Do not inherit the developer's ~/.pi models/settings here:
+    # CI has no default model, so get_state/prompt shapes would otherwise
+    # differ from the recorded upstream baseline.
+    with tempfile.TemporaryDirectory(prefix="pi-cpp-rpc-parity-") as agent_dir:
+        provider = {
+            "name": "Mock",
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "api": "openai-completions",
+            "authScheme": "bearer",
+            "models": [{
+                "id": "mock-model",
+                "name": "Mock Model",
+                "api": "openai-completions",
+                "reasoning": False,
+                "contextWindow": 200000,
+                "maxTokens": 1000,
+                "input": ["text"],
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                "type": "chat",
+            }],
+        }
+        write_json(os.path.join(agent_dir, "models.json"), {"providers": {"mock": provider}})
+        write_json(os.path.join(agent_dir, "auth.json"), {
+            "mock": {"type": "api_key", "key": "test-key"},
+        })
+        write_json(os.path.join(agent_dir, "settings.json"), {
+            "defaultProvider": "mock",
+            "defaultModel": "mock-model",
+            "steeringMode": "one-at-a-time",
+        })
+        cpp_records, cpp_errors = collect_records(
+            [pi_cpp_bin], commands, args.cwd, args.timeout,
+            PI_ISOLATION_ARGS + ["--agent-dir", agent_dir] + args.extra_arg)
     for error in cpp_errors:
         print(f"[pi-cpp] {error}", file=sys.stderr)
     if not cpp_records:

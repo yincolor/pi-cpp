@@ -1099,6 +1099,10 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return
+            if last_user == "EXT_ORDER_BASE":
+                # Keep the first turn open so the pipelined steer is handled
+                # while the run is active on slower CI runners.
+                time.sleep(0.5)
             if "SLOW" in last_user:
                 # Delay the first chunk so the queued commands of the
                 # async-queue fixture are handled before the stream starts.

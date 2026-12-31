@@ -742,8 +742,8 @@ class MistralStreamDecoder final : public StreamDecoder {
         readCached(usage.find("prompt_tokens_details"), "cached_tokens")) {
     } else if (const Json* value = usage.find("num_cached_tokens"); value && value->isNumber()) {
       cached = value->asInt();
-    } else if (const Json* value = usage.find("numCachedTokens"); value && value->isNumber()) {
-      cached = value->asInt();
+    } else if (const Json* cachedValue = usage.find("numCachedTokens"); cachedValue && cachedValue->isNumber()) {
+      cached = cachedValue->asInt();
     }
     cached = std::min(promptTokens, std::max<int64_t>(0, cached));
     message_.usage.input = std::max<int64_t>(0, promptTokens - cached);

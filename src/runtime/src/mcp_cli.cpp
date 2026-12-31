@@ -866,8 +866,8 @@ int runMcpCli(int argc, char** argv) {
       std::string transport = url;
       if (!isHttp) {
         transport = entry.stringOr("command");
-        if (const Json* args = entry.find("args"); args && args->isArray()) {
-          for (const auto& item : args->asArray()) {
+        if (const Json* argList = entry.find("args"); argList && argList->isArray()) {
+          for (const auto& item : argList->asArray()) {
             if (item.isString()) transport += " " + item.asString();
           }
         }
@@ -903,8 +903,8 @@ int runMcpCli(int argc, char** argv) {
       const bool connected = status.isObject() && status.boolOr("connected", false);
       Json tools = Json::array();
       if (status.isObject()) {
-        if (const Json* toolList = status.find("rawTools"); toolList && toolList->isArray()) tools = *toolList;
-        else if (const Json* toolList = status.find("tools"); toolList && toolList->isArray()) tools = *toolList;
+        if (const Json* rawList = status.find("rawTools"); rawList && rawList->isArray()) tools = *rawList;
+        else if (const Json* fallbackList = status.find("tools"); fallbackList && fallbackList->isArray()) tools = *fallbackList;
       }
       Json report = Json::object();
       report.set("name", name);

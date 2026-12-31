@@ -373,27 +373,27 @@ class AnthropicStreamDecoder final : public StreamDecoder {
       if (contentIndex < 0 || contentIndex >= static_cast<int>(message_.content.size())) return;
       ContentBlock& block = message_.content[static_cast<size_t>(contentIndex)];
       if (block.type == ContentType::Text) {
-        StreamEvent event;
-        event.type = StreamEvent::Type::TextEnd;
-        event.contentIndex = contentIndex;
-        event.content = block.text;
-        event.partial = &message_;
-        sink(event);
+        StreamEvent endEvent;
+        endEvent.type = StreamEvent::Type::TextEnd;
+        endEvent.contentIndex = contentIndex;
+        endEvent.content = block.text;
+        endEvent.partial = &message_;
+        sink(endEvent);
       } else if (block.type == ContentType::Thinking) {
-        StreamEvent event;
-        event.type = StreamEvent::Type::ThinkingEnd;
-        event.contentIndex = contentIndex;
-        event.content = block.text;
-        event.partial = &message_;
-        sink(event);
+        StreamEvent endEvent;
+        endEvent.type = StreamEvent::Type::ThinkingEnd;
+        endEvent.contentIndex = contentIndex;
+        endEvent.content = block.text;
+        endEvent.partial = &message_;
+        sink(endEvent);
       } else if (block.type == ContentType::ToolCall) {
         finalizeToolCall(static_cast<size_t>(contentIndex));
-        StreamEvent event;
-        event.type = StreamEvent::Type::ToolCallEnd;
-        event.contentIndex = contentIndex;
-        event.toolCall = &block;
-        event.partial = &message_;
-        sink(event);
+        StreamEvent endEvent;
+        endEvent.type = StreamEvent::Type::ToolCallEnd;
+        endEvent.contentIndex = contentIndex;
+        endEvent.toolCall = &block;
+        endEvent.partial = &message_;
+        sink(endEvent);
       }
     } else if (type == "message_delta") {
       if (const Json* delta = json.find("delta"); delta && delta->isObject()) {

@@ -508,8 +508,8 @@ Json AgentEvent::toJson() const {
     case Type::TurnEnd: {
       if (message) out.set("message", agentMessageToJson(*message));
       Json list = Json::array();
-      for (const auto& result : toolResults) {
-        list.push(agentMessageToJson(AgentMessage::makeToolResult(result)));
+      for (const auto& toolResult : toolResults) {
+        list.push(agentMessageToJson(AgentMessage::makeToolResult(toolResult)));
       }
       out.set("toolResults", std::move(list));
       break;

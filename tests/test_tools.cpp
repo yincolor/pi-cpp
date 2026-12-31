@@ -497,8 +497,8 @@ void testGrepFindLs() {
   const char* oldToolsDir = std::getenv("PI_CPP_TOOLS_DIR");
   const std::string savedToolsDir = oldToolsDir ? oldToolsDir : "";
   const bool hadToolsDir = oldToolsDir != nullptr;
-  testSetEnv("PATH", emptyPath.c_str());
-  testSetEnv("PI_CODING_AGENT_DIR", isolatedAgent.c_str());
+  testSetEnv("PATH", emptyPath.string().c_str());
+  testSetEnv("PI_CODING_AGENT_DIR", isolatedAgent.string().c_str());
   testUnsetEnv("PI_CPP_TOOLS_DIR");
   writeRaw(temp.path / "a.txt", "Hello World\nsecond line\nthird Hello\n");
   writeRaw(temp.path / "sub/b.txt", "hello lower\nHELLO UPPER\n");
@@ -625,7 +625,7 @@ void testNativeSearchBackends() {
   const char* oldToolsDir = std::getenv("PI_CPP_TOOLS_DIR");
   std::string savedToolsDir = oldToolsDir ? oldToolsDir : "";
   bool hadToolsDir = oldToolsDir != nullptr;
-  testSetEnv("PI_CPP_TOOLS_DIR", (agentDir / "bin").c_str());
+  testSetEnv("PI_CPP_TOOLS_DIR", (agentDir / "bin").string().c_str());
 
   auto grepTool = createGrepTool(temp.path);
   auto findTool = createFindTool(temp.path);

@@ -1430,7 +1430,7 @@ bool mcpOAuthAccessToken(const McpOAuthStore& store, const std::string& serverNa
   if (expired && !tokens->stringOr("refresh_token").empty()) {
     std::string refreshed;
     std::string refreshError;
-    if (refreshUnderLock(store, serverName, serverUrl, settings, access, timeoutMs, &refreshed,
+    if (refreshUnderLock(store, serverName, serverUrl, settings, access, static_cast<long>(timeoutMs), &refreshed,
                          &refreshError, false) &&
         !refreshed.empty()) {
       if (token) *token = refreshed;
@@ -1494,7 +1494,7 @@ bool mcpOAuthRefreshAfterUnauthorized(const McpOAuthStore& store, const std::str
   }
   std::string refreshed;
   std::string refreshError;
-  if (!refreshUnderLock(store, serverName, serverUrl, settings, staleToken, timeoutMs, &refreshed,
+  if (!refreshUnderLock(store, serverName, serverUrl, settings, staleToken, static_cast<long>(timeoutMs), &refreshed,
                         &refreshError, true)) {
     if (error) *error = authorizationRequiredMessage(serverName, refreshError);
     return false;

@@ -1172,8 +1172,8 @@ std::string formatDecimal(double value) {
 
 std::string imagePlaceholderText(const Json& block, int width = 0, int height = 0) {
   const std::string mime = block.stringOr("mimeType");
-  if (width <= 0) width = block.intOr("width", 0);
-  if (height <= 0) height = block.intOr("height", 0);
+  if (width <= 0) width = static_cast<int>(block.intOr("width", 0));
+  if (height <= 0) height = static_cast<int>(block.intOr("height", 0));
   std::string text = "[image";
   if (!mime.empty()) text += ": " + mime;
   if (width > 0 && height > 0) {
@@ -2407,9 +2407,9 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       for (const auto& item : diagnostics->asArray()) {
         if (item.isString()) state.keybindingDiagnostics.push_back(item.asString());
       }
-    } else if (const Json* diagnostics = data.find("keybindingDiagnostics");
-               diagnostics && diagnostics->isString()) {
-      state.keybindingDiagnostics = {diagnostics->asString()};
+    } else if (const Json* diagnosticText = data.find("keybindingDiagnostics");
+               diagnosticText && diagnosticText->isString()) {
+      state.keybindingDiagnostics = {diagnosticText->asString()};
     }
   };
 
@@ -4057,10 +4057,10 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
       Json updates = Json::array();
       bool found = false;
       try {
-        const size_t index = static_cast<size_t>(std::stoul(item.value));
+        const size_t optionIndex = static_cast<size_t>(std::stoul(item.value));
         std::lock_guard<std::recursive_mutex> lock(stateMutex);
-        if (index < state.trustOptions.size()) {
-          const Json& option = state.trustOptions[index];
+        if (optionIndex < state.trustOptions.size()) {
+          const Json& option = state.trustOptions[optionIndex];
           trusted = option.boolOr("trusted", false);
           if (const Json* value = option.find("updates"); value && value->isArray()) {
             updates = *value;
@@ -6004,8 +6004,8 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
                           "\x1b\\";
             }
           } else {
-            sequence = "\0337\033]1337;File=inline=1;preserveAspectRatio=1;width=" +
-                       std::to_string(image.width) + ";" + data + "\007\0338";
+            sequence = "\x1b" "7\x1b]1337;File=inline=1;preserveAspectRatio=1;width=" +
+                       std::to_string(image.width) + ";" + data + "\x07\x1b" "8";
           }
           const int slot = nextRawImageSlot++;
           Screen::SetRawEscapeSlot(slot, std::move(sequence));
@@ -6053,9 +6053,9 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         Json params = Json::object();
         params.set("customType", item.customType);
         params.set("message", item.raw.isObject() ? item.raw : Json::object());
-        Json options = Json::object();
-        options.set("expanded", false);
-        params.set("options", options);
+        Json renderOptions = Json::object();
+        renderOptions.set("expanded", false);
+        params.set("options", renderOptions);
         params.set("width", 80);
         hasExtRenderer("render_message", params, cacheKey);
         std::vector<std::string> lines = extensionLinesFromCache(cacheKey);
@@ -6115,9 +6115,9 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           }
           payload.set("result", std::move(result));
         }
-        Json options = Json::object();
-        options.set("expanded", state.toolsExpanded);
-        options.set("isPartial", false);
+        Json renderOptions = Json::object();
+        renderOptions.set("expanded", state.toolsExpanded);
+        renderOptions.set("isPartial", false);
         Json context = Json::object();
         context.set("toolCallId", item.toolCallId);
         context.set("expanded", state.toolsExpanded);
@@ -6126,7 +6126,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
         params.set("toolName", item.toolName);
         params.set("phase", phase);
         params.set("payload", payload);
-        params.set("options", options);
+        params.set("options", renderOptions);
         params.set("context", context);
         params.set("width", 80);
         hasExtRenderer("render_tool", params, cacheKey);

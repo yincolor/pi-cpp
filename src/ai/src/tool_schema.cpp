@@ -1025,8 +1025,8 @@ bool validateInternal(const Json& schema, const Json& value, const Json& root, J
     }
     const Json* additional = schema.find("additionalProperties");
     for (const auto& name : required) {
-      const Json* value = current.find(name);
-      if (!value) {
+      const Json* foundProperty = current.find(name);
+      if (!foundProperty) {
         errors->push_back({joinPath({}, name), "Missing required property"});
         return false;
       }
@@ -1152,8 +1152,8 @@ bool validateInternal(const Json& schema, const Json& value, const Json& root, J
       if (!deps || !deps->isObject()) continue;
       for (const auto& dep : deps->asObject()) {
         if (!dep.second.isArray()) continue;
-        const Json* value = current.find(dep.first);
-        if (!value || value->isNull()) continue;
+        const Json* depValue = current.find(dep.first);
+        if (!depValue || depValue->isNull()) continue;
         for (const auto& requiredName : dep.second.asArray()) {
           if (!requiredName.isString()) continue;
           if (!current.find(requiredName.asString())) {
@@ -1170,8 +1170,8 @@ bool validateInternal(const Json& schema, const Json& value, const Json& root, J
       if (deps && deps->isObject()) {
         for (const auto& dep : deps->asObject()) {
           if (dep.second.isArray()) continue;
-          const Json* value = current.find(dep.first);
-          if (!value || value->isNull()) continue;
+          const Json* dependencyValue = current.find(dep.first);
+          if (!dependencyValue || dependencyValue->isNull()) continue;
           std::vector<ValidationError> depErrors;
           Json ignored;
           if (!validateInternal(dep.second, current, root, &ignored, &depErrors, depth + 1)) {

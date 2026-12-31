@@ -1,5 +1,9 @@
 #include "pi/ai/image.hpp"
 
+#ifdef _MSC_VER
+#pragma warning(disable: 4324 4611)
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <csetjmp>

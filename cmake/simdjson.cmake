@@ -37,7 +37,7 @@ endif()
 add_library(pi_simdjson STATIC
   "${pi_simdjson_external_SOURCE_DIR}/singleheader/simdjson.cpp"
 )
-target_include_directories(pi_simdjson PUBLIC
+target_include_directories(pi_simdjson SYSTEM PUBLIC
   "${pi_simdjson_external_SOURCE_DIR}/singleheader"
 )
 target_compile_options(pi_simdjson PRIVATE

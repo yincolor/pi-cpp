@@ -224,7 +224,7 @@ jobs:
             cmake ninja-build g++ pkg-config \
             libcurl4-openssl-dev libssl-dev zlib1g-dev libzstd-dev \
             libpng-dev libjpeg-dev libwebp-dev \
-            python3 dpkg-dev rpm file
+            python3 nodejs dpkg-dev rpm file
       - name: Resolve package version
         id: version
         run: |

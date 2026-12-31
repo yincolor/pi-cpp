@@ -1708,8 +1708,8 @@ class RpcServer {
         std::string exposure = "direct";
         if (const auto it = piExtExposures.find(name); it != piExtExposures.end()) {
           exposure = it->second;
-        } else if (const auto it = mcpExposures.find(name); it != mcpExposures.end()) {
-          exposure = it->second;
+        } else if (const auto mcpIt = mcpExposures.find(name); mcpIt != mcpExposures.end()) {
+          exposure = mcpIt->second;
         }
         if (exposure == "hidden") {
           continue;
@@ -3876,8 +3876,8 @@ class RpcServer {
         if (const Json* text = params.find("statusText");
             text && text->isString()) {
           event.set("statusText", text->asString());
-        } else if (const Json* text = params.find("text"); text && text->isString()) {
-          event.set("statusText", text->asString());
+        } else if (const Json* fallbackText = params.find("text"); fallbackText && fallbackText->isString()) {
+          event.set("statusText", fallbackText->asString());
         }
         emitLine(event);
       }
@@ -4116,7 +4116,7 @@ class RpcServer {
         data = piExtensions_->renderCustomMessage(
             command.stringOr("customType"), command.find("message") ? *command.find("message") : Json::object(),
             command.find("options") ? *command.find("options") : Json::object(),
-            command.intOr("width", 80));
+            static_cast<int>(command.intOr("width", 80)));
       }
       emitSuccess(id, "render_message", &data);
     } else if (type == "render_entry") {
@@ -4125,7 +4125,7 @@ class RpcServer {
         data = piExtensions_->renderCustomEntry(
             command.stringOr("customType"), command.find("entry") ? *command.find("entry") : Json::object(),
             command.find("options") ? *command.find("options") : Json::object(),
-            command.intOr("width", 80));
+            static_cast<int>(command.intOr("width", 80)));
       }
       emitSuccess(id, "render_entry", &data);
     } else if (type == "render_tool") {
@@ -4136,7 +4136,7 @@ class RpcServer {
             command.find("payload") ? *command.find("payload") : Json::object(),
             command.find("options") ? *command.find("options") : Json::object(),
             command.find("context") ? *command.find("context") : Json::object(),
-            command.intOr("width", 80));
+            static_cast<int>(command.intOr("width", 80)));
       }
       emitSuccess(id, "render_tool", &data);
     } else if (type == "transform_markdown") {
@@ -4808,7 +4808,7 @@ class RpcServer {
           } else if (type == "toolCall" || type == "tool_call" || type == "tool_use") {
             Json args = Json::object();
             if (const Json* value = item.find("arguments"); value) args = *value;
-            else if (const Json* value = item.find("input"); value) args = *value;
+            else if (const Json* inputValue = item.find("input"); inputValue) args = *inputValue;
             if (args.isString()) {
               std::string parseError;
               Json parsed = Json::parse(args.asString(), &parseError);
@@ -5019,15 +5019,15 @@ class RpcServer {
           }
           if (const Json* value = updated->find("temperature"); value && value->isNumber()) {
             request.temperature = value->asDouble();
-          } else if (const Json* value = updated->find("temperature");
-                     value && value->isNull()) {
+          } else if (const Json* nullTemperature = updated->find("temperature");
+                     nullTemperature && nullTemperature->isNull()) {
             request.temperature.reset();
           }
           if (const Json* value = updated->find("reasoningEffort");
               value && value->isString()) {
             request.reasoningEffort = value->asString();
-          } else if (const Json* value = updated->find("reasoningEffort");
-                     value && value->isNull()) {
+          } else if (const Json* nullEffort = updated->find("reasoningEffort");
+                     nullEffort && nullEffort->isNull()) {
             request.reasoningEffort.clear();
           }
           if (const Json* value = updated->find("messages"); value && value->isArray()) {
@@ -5548,7 +5548,7 @@ class RpcServer {
         } else if (type == "toolCall" || type == "tool_call" || type == "tool_use") {
           Json args = Json::object();
           if (const Json* value = item.find("arguments"); value) args = *value;
-          else if (const Json* value = item.find("input"); value) args = *value;
+          else if (const Json* inputValue = item.find("input"); inputValue) args = *inputValue;
           if (args.isString()) {
             std::string parseError;
             Json parsed = Json::parse(args.asString(), &parseError);
@@ -8113,7 +8113,7 @@ class RpcServer {
       }
       merged.set("notices", std::move(notices));
       merged.erase("showCacheMissNotices");
-    } else if (const Json* legacy = merged.find("showCacheMissNotices"); legacy) {
+    } else if (const Json* legacyNotice = merged.find("showCacheMissNotices"); legacyNotice) {
       merged.erase("showCacheMissNotices");
     }
     fs::create_directories(dir, ec);
@@ -9822,25 +9822,25 @@ class RpcServer {
       }
     }
     if (target == "gist" || target == "auto") {
-      detail::ShareSessionResult gist =
+      detail::ShareSessionResult gistResult =
           detail::shareSessionStore(*session_, config_.cwd, output, true);
-      if (gist.ok) {
-        payload.set("path", gist.path);
-        payload.set("url", gist.url);
+      if (gistResult.ok) {
+        payload.set("path", gistResult.path);
+        payload.set("url", gistResult.url);
         payload.set("destination", "gist");
         payload.set("sessionId", session_->sessionId());
         *data = std::move(payload);
         return true;
       }
       if (target == "gist") {
-        if (error) *error = gist.error.empty() ? "Failed to share session" : gist.error;
+        if (error) *error = gistResult.error.empty() ? "Failed to share session" : gistResult.error;
         return false;
       }
       // "auto" without a working GitHub CLI: fall back to a local export.
       detail::ShareSessionResult local =
           detail::shareSessionStore(*session_, config_.cwd, output, false);
       if (!local.ok) {
-        if (error) *error = gist.error.empty() ? "Failed to share session" : gist.error;
+        if (error) *error = local.error.empty() ? "Failed to share session" : local.error;
         return false;
       }
       payload.set("path", local.path);

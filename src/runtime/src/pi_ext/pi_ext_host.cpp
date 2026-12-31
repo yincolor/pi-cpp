@@ -1,3 +1,6 @@
+#ifndef OPENSSL_SUPPRESS_DEPRECATED
+#define OPENSSL_SUPPRESS_DEPRECATED 1
+#endif
 #include "pi_ext_host.hpp"
 #include "pi_ext_codemode_worker.hpp"
 #include "builtin_catalog.hpp"
@@ -105,6 +108,26 @@ using pi::runtime::js::JsRuntime;
 using pi::runtime::js::JsValue;
 
 namespace {
+
+std::string formatIpAddress(const unsigned char* bytes, int len) {
+  if (len == 4) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", bytes[0], bytes[1], bytes[2], bytes[3]);
+    return buf;
+  }
+  if (len == 16) {
+    std::string out;
+    char buf[8];
+    for (int i = 0; i < 8; ++i) {
+      if (i) out += ':';
+      std::snprintf(buf, sizeof(buf), "%02x",
+                     (static_cast<unsigned int>(bytes[i * 2]) << 8) | bytes[i * 2 + 1]);
+      out += buf;
+    }
+    return out;
+  }
+  return {};
+}
 
 std::string getEnvOr(const char* name, const char* fallback = "") {
   const char* value = std::getenv(name);
@@ -1605,14 +1628,14 @@ void PiExtHost::Core::disposeCodemodeJob(int id) {
   }
   if (!job) return;
   if (job->loop) job->loop->requestInterrupt();
-  std::unique_ptr<JsLoop> loop = std::move(job->loop);
+  std::unique_ptr<JsLoop> jobLoop = std::move(job->loop);
   auto* wctx = static_cast<CodemodeWorkerContext*>(job->hostCtx);
   job->hostCtx = nullptr;
-  if (loop) {
-    std::thread([loop = std::move(loop), wctx]() mutable {
-      loop->requestInterrupt();
-      loop->stop();
-      loop.reset();
+  if (jobLoop) {
+    std::thread([workerLoop = std::move(jobLoop), wctx]() mutable {
+      workerLoop->requestInterrupt();
+      workerLoop->stop();
+      workerLoop.reset();
       delete wctx;
     }).detach();
   } else {
@@ -1629,14 +1652,14 @@ void PiExtHost::Core::closeAllCodemodeJobs() {
   for (auto& kv : list) {
     auto job = kv.second;
     if (job->loop) job->loop->requestInterrupt();
-    std::unique_ptr<JsLoop> loop = std::move(job->loop);
+    std::unique_ptr<JsLoop> jobLoop = std::move(job->loop);
     auto* wctx = static_cast<CodemodeWorkerContext*>(job->hostCtx);
     job->hostCtx = nullptr;
-    if (loop) {
-      std::thread([loop = std::move(loop), wctx]() mutable {
-        loop->requestInterrupt();
-        loop->stop();
-        loop.reset();
+    if (jobLoop) {
+      std::thread([workerLoop = std::move(jobLoop), wctx]() mutable {
+        workerLoop->requestInterrupt();
+        workerLoop->stop();
+        workerLoop.reset();
         delete wctx;
       }).detach();
     } else {
@@ -1649,6 +1672,7 @@ void PiExtHost::Core::closeAllChildren() {
   std::lock_guard<std::mutex> lock(childMutex);
   for (auto& kv : childProcesses) {
     auto& st = kv.second;
+    (void)st;
 #ifndef _WIN32
     if (st.stdinFd >= 0) { ::close(st.stdinFd); st.stdinFd = -1; }
     if (st.stdoutFd >= 0) { ::close(st.stdoutFd); st.stdoutFd = -1; }
@@ -1964,9 +1988,9 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
       }
       try {
         handle->loop = std::make_unique<JsLoop>();
-        JsLoop* loop = handle->loop.get();
+        JsLoop* workerLoop = handle->loop.get();
         auto coreShared = shared_from_this();
-        loop->setErrorHandler([handle](const std::string& message) {
+        workerLoop->setErrorHandler([handle](const std::string& message) {
           std::lock_guard<std::mutex> lock(handle->mutex);
           handle->error = message;
           handle->exited = true;
@@ -1980,10 +2004,10 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
           p = fs::weakly_canonical(p, ec);
           if (!ec) absFile = p.generic_string();
         }
-        const std::string cacheDir = this->cacheDir;
+        const std::string workerCacheDir = this->cacheDir;
         WorkerHostContext* hostCtx = nullptr;
-        loop->callSync([&](JsRuntime& rt) {
-          handle->modules = std::make_shared<JsModuleSystem>(rt, processCwd, cacheDir);
+        workerLoop->callSync([&](JsRuntime& rt) {
+          handle->modules = std::make_shared<JsModuleSystem>(rt, processCwd, workerCacheDir);
           registerPiExtVirtualModules(handle->modules->virtualModules());
           installWorkerPiHost(rt, coreShared.get(), handle, &hostCtx);
           rt.eval(piExtBootstrapSource(), "<pi-worker-bootstrap>");
@@ -3335,15 +3359,8 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
           else if (gen->type == GEN_EMAIL) entry = "email:" + entry;
           else entry = "URI:" + entry;
         } else if (gen->type == GEN_IPADD && gen->d.ip && gen->d.ip->data) {
-          char buf[INET6_ADDRSTRLEN] = {0};
-          const int len = gen->d.ip->length;
-          if (len == 4) {
-            inet_ntop(AF_INET, gen->d.ip->data, buf, sizeof(buf));
-            entry = std::string("IP Address:") + buf;
-          } else if (len == 16) {
-            inet_ntop(AF_INET6, gen->d.ip->data, buf, sizeof(buf));
-            entry = std::string("IP Address:") + buf;
-          }
+          const std::string addr = formatIpAddress(gen->d.ip->data, gen->d.ip->length);
+          if (!addr.empty()) entry = "IP Address:" + addr;
         }
         if (!entry.empty()) {
           if (!san.empty()) san += ", ";
@@ -3676,7 +3693,7 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
       else argStrings.insert(argStrings.begin(), file);
       for (auto& item : argStrings) argv.push_back(const_cast<char*>(item.c_str()));
       argv.push_back(nullptr);
-      const std::string cwd = jsonString(params, "cwd", processCwd);
+      const std::string childCwd = jsonString(params, "cwd", processCwd);
       int inPipe[2] = {-1, -1};
       int outPipe[2] = {-1, -1};
       int errPipe[2] = {-1, -1};
@@ -3700,7 +3717,7 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
         ::close(inPipe[0]); ::close(inPipe[1]);
         ::close(outPipe[0]); ::close(outPipe[1]);
         ::close(errPipe[0]); ::close(errPipe[1]);
-        if (!cwd.empty() && chdir(cwd.c_str()) != 0) _exit(127);
+        if (!childCwd.empty() && chdir(childCwd.c_str()) != 0) _exit(127);
         if (const Json* envVal = params.find("env"); envVal && envVal->isObject()) {
           std::vector<std::string> envKeys;
           for (char** entry = ::environ; entry && *entry; ++entry) {
@@ -3878,7 +3895,7 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
       for (auto& item : directArgs) directArgv.push_back(const_cast<char*>(item.c_str()));
       directArgv.push_back(nullptr);
     }
-    const std::string cwd = jsonString(params, "cwd", processCwd);
+    const std::string execCwd = jsonString(params, "cwd", processCwd);
     const std::string input = jsonString(params, "input");
     const int64_t timeoutMs = jsonInt(params, "timeout", 0);
     Json out = Json::object();
@@ -3887,7 +3904,7 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
     out.set("status", static_cast<int64_t>(0));
 #ifdef _WIN32
     std::string full = command;
-    if (!cwd.empty()) full = "cd " + quoteShell(cwd) + " && " + full;
+    if (!execCwd.empty()) full = "cd " + quoteShell(execCwd) + " && " + full;
     full += " 2>&1";
     FILE* pipe = PI_POPEN(full.c_str(), "r");
     if (!pipe) throw std::runtime_error("Failed to spawn shell command");
@@ -3926,8 +3943,8 @@ std::optional<Json> PiExtHost::Core::handleNodeOp(const std::string& op, const J
       close(outPipe[0]); close(outPipe[1]);
       close(errPipe[0]); close(errPipe[1]);
       close(inPipe[0]); close(inPipe[1]);
-      if (!cwd.empty()) {
-        if (chdir(cwd.c_str()) != 0) _exit(127);
+      if (!execCwd.empty()) {
+        if (chdir(execCwd.c_str()) != 0) _exit(127);
       }
       if (const Json* envVal = params.find("env"); envVal && envVal->isObject()) {
         for (const auto& kv : envVal->asObject()) {
@@ -4146,12 +4163,12 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
     return out;
   }
   if (op == "tools.listActive") {
-    const Json snapshot = snapshotCopy();
-    if (const Json* active = snapshot.find("activeToolNames"); active && active->isArray()) {
+    const Json currentSnapshot = snapshotCopy();
+    if (const Json* active = currentSnapshot.find("activeToolNames"); active && active->isArray()) {
       return *active;
     }
     Json out = Json::array();
-    if (const Json* tools = snapshot.find("tools"); tools && tools->isArray()) {
+    if (const Json* tools = currentSnapshot.find("tools"); tools && tools->isArray()) {
       for (const auto& tool : tools->asArray()) {
         if (tool.isObject()) {
           const std::string name = tool.stringOr("name");
@@ -4219,21 +4236,21 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
   }
   if (op == "host.getAgentDir") return Json(agentDir);
   if (op == "host.getSystemPrompt") {
-    const Json snapshot = snapshotCopy();
-    if (const Json* prompt = snapshot.find("systemPrompt"); prompt && prompt->isString()) {
+    const Json currentSnapshot = snapshotCopy();
+    if (const Json* prompt = currentSnapshot.find("systemPrompt"); prompt && prompt->isString()) {
       return *prompt;
     }
     return callBridge("host.getSystemPrompt", params);
   }
   if (op == "host.getContextUsage") {
-    const Json snapshot = snapshotCopy();
-    if (const Json* usage = snapshot.find("contextUsage"); usage) return *usage;
+    const Json currentSnapshot = snapshotCopy();
+    if (const Json* usage = currentSnapshot.find("contextUsage"); usage) return *usage;
     return Json();
   }
   if (op == "session.info" || op == "session.entries" || op == "session.branch" ||
       op == "session.tree" || op == "session.getName") {
-    const Json snapshot = snapshotCopy();
-    const Json* session = snapshot.find("session");
+    const Json currentSnapshot = snapshotCopy();
+    const Json* session = currentSnapshot.find("session");
     if (!session || !session->isObject()) {
       if (op == "session.getName") return Json("");
       return op == "session.info" ? Json::object() : Json::array();
@@ -4252,9 +4269,9 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
     return Json::array();
   }
   if (op == "tools.listAll") {
-    const Json snapshot = snapshotCopy();
-    if (const Json* tools = snapshot.find("allTools"); tools && tools->isArray()) return *tools;
-    if (const Json* tools = snapshot.find("tools")) return *tools;
+    const Json currentSnapshot = snapshotCopy();
+    if (const Json* tools = currentSnapshot.find("allTools"); tools && tools->isArray()) return *tools;
+    if (const Json* tools = currentSnapshot.find("tools")) return *tools;
     return Json::array();
   }
   if (op == "tools.setActive") {
@@ -4295,8 +4312,8 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
   }
   if (op == "flag.get") {
     const std::string name = jsonString(params, "name");
-    const Json snapshot = snapshotCopy();
-    if (const Json* values = snapshot.find("flagValues"); values && values->isObject()) {
+    const Json currentSnapshot = snapshotCopy();
+    if (const Json* values = currentSnapshot.find("flagValues"); values && values->isObject()) {
       if (const Json* value = values->find(name)) return *value;
     }
     std::lock_guard<std::mutex> lock(flagsMutex);
@@ -4445,8 +4462,8 @@ std::optional<Json> PiExtHost::Core::dispatchSync(const std::string& op,
       op == "sdk.streamStart" || op == "sdk.streamPoll" || op == "sdk.streamAbort" ||
       op == "sdk.streamContinue" || op == "sdk.streamDispose") {
     if (op == "settings.get") {
-      const Json snapshot = snapshotCopy();
-      if (const Json* settings = snapshot.find("settings")) return *settings;
+      const Json currentSnapshot = snapshotCopy();
+      if (const Json* settings = currentSnapshot.find("settings")) return *settings;
       return Json::object();
     }
     return callBridge(op, params);
@@ -4919,7 +4936,8 @@ std::vector<PiExtHost::Entry> PiExtHost::discoverEntries(
       const fs::path rootAbs = fs::absolute(fs::path(root), rootEc).lexically_normal();
       if (abs == rootAbs) return true;
       const fs::path rel = abs.lexically_relative(rootAbs);
-      if (!rel.empty() && rel != ".." && rel.native().rfind("..", 0) != 0 && !rel.is_absolute()) {
+      if (!rel.empty() && rel != ".." && rel.generic_string().rfind("..", 0) != 0 &&
+          !rel.is_absolute()) {
         return true;
       }
     }

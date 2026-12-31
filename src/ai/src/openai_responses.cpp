@@ -242,15 +242,15 @@ Json convertInput(const StreamRequest& request, const std::string& instructionRo
           Json item = Json::object();
           if (grammarProp && grammarProp->isString()) {
             const std::string key = grammarProp->asString();
-            std::string input;
+            std::string grammarInput;
             if (const Json* value = block.arguments.find(key); value && value->isString()) {
-              input = value->asString();
+              grammarInput = value->asString();
             }
             item.set("type", "custom_tool_call");
             if (itemId.rfind("ctc_", 0) == 0 && itemId.size() <= 64) item.set("id", itemId);
             item.set("call_id", callId);
             item.set("name", block.toolName);
-            item.set("input", input);
+            item.set("input", grammarInput);
             item.set("status", "completed");
           } else {
             item.set("type", "function_call");

@@ -12,8 +12,15 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <cstdio>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "config.hpp"
 #include "packages_manager.hpp"
@@ -367,7 +374,11 @@ int runConfigCli(int argc, char** argv) {
 
   // Interactive switcher.
   std::cout << "pi-cpp config (" << scope << " scope, " << settingsPath.string() << ")\n";
+#ifdef _WIN32
+  const bool interactive = _isatty(_fileno(stdin)) != 0;
+#else
   const bool interactive = isatty(STDIN_FILENO) != 0;
+#endif
   // Piped input is consumed up front so scripts can drive the switcher.
   std::vector<std::string> pending;
   if (!interactive) {

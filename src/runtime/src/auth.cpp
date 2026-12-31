@@ -117,7 +117,9 @@ bool readAuthObject(const fs::path& path, Json* out, bool* missing, std::string*
 }
 
 void setPrivateFilePermissions(const fs::path& path) {
-#ifndef _WIN32
+#ifdef _WIN32
+  (void)path;
+#else
   std::error_code ec;
   fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write,
                   fs::perm_options::replace, ec);

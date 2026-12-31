@@ -408,8 +408,8 @@ ModelCatalogRefreshResult refreshModelCatalogs(const std::string& agentDirIn,
       catalogRequest.headers.emplace_back("accept", "application/json");
       catalogRequest.headers.emplace_back("User-Agent", userAgent);
       pi::ai::HttpOptions catalogOptions;
-      catalogOptions.connectTimeoutMs = perAttemptTimeout;
-      catalogOptions.timeoutMs = perAttemptTimeout;
+      catalogOptions.connectTimeoutMs = static_cast<long>(perAttemptTimeout);
+      catalogOptions.timeoutMs = static_cast<long>(perAttemptTimeout);
       pi::ai::HttpClient catalogClient;
       pi::ai::HttpResult catalogResponse = catalogClient.get(catalogRequest, catalogOptions);
       if (!catalogResponse.error.empty() && catalogResponse.status == 0) {
@@ -499,8 +499,8 @@ ModelCatalogRefreshResult refreshModelCatalogs(const std::string& agentDirIn,
       request.headers.emplace_back("If-None-Match", etag);
     }
     pi::ai::HttpOptions httpOptions;
-    httpOptions.connectTimeoutMs = perAttemptTimeout;
-    httpOptions.timeoutMs = perAttemptTimeout;
+    httpOptions.connectTimeoutMs = static_cast<long>(perAttemptTimeout);
+    httpOptions.timeoutMs = static_cast<long>(perAttemptTimeout);
     pi::ai::HttpClient client;
     pi::ai::HttpResult response = client.get(request, httpOptions);
     const int64_t checkedAt = nowMs();

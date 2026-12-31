@@ -59,5 +59,12 @@ add_subdirectory(
   "${pi_ftxui_external_BINARY_DIR}"
   EXCLUDE_FROM_ALL
 )
+if(MSVC)
+  foreach(_pi_ftxui_target ftxui-component ftxui-dom ftxui-screen)
+    if(TARGET ${_pi_ftxui_target})
+      target_compile_options(${_pi_ftxui_target} PRIVATE /wd4005)
+    endif()
+  endforeach()
+endif()
 set(PI_CPP_HAVE_FTXUI TRUE)
 message(STATUS "FTXUI TUI sources enabled (Phase 5)")

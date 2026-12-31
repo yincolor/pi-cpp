@@ -462,6 +462,7 @@ ProcessResult runCommand(const std::vector<std::string>& command, const fs::path
   }
 #ifdef _WIN32
   (void)env;
+  (void)timeoutMs;
   std::string line;
   if (!cwd.empty()) {
     line += "cd /d \"" + cwd.string() + "\" && ";
