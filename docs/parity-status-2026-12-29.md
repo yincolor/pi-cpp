@@ -1,5 +1,13 @@
 # pi-cpp 对齐状态与剩余清单（2026-12-29）
 
+> **实施记录（2027-01-01，durable/chord/telemetry 范围定案）**：按用户确认实施 B/A/A：
+> `@earendil-works/chord`（含旧别名 `@mariozechner/chord` 及全部公开子路径）注册为 QuickJS
+> 占位虚拟模块，导入抛 `ERR_PI_UNSUPPORTED`（带 `api`/`packageName`/`hint` 与
+> `--extension-runtime node` 提示），不实现跨进程对象运行时；`pi-durable` 保持现有虚拟导出/存储 shim，
+> `pi-telemetry` 保持虚拟导出 shim。`pi:unsupported` 新增 `UNSUPPORTED_PACKAGES`。定向验证：
+> `ctest --test-dir build-san -R '^pi_ext$' --output-on-failure -j1` 1/1 通过（2027-01-01）；
+> GitHub Actions CI 全绿已由用户确认。详见 §4.4、§5 与 `docs/node-compat.md` §2/§5。
+
 > **复核记录（2026-12-29 晚）**：按当前代码与测试重新核对，不沿用旧清单结论。结论：
 > `S1`–`S3`、`T1`、`T3`（主路径）已生效，复核方式见 §2 末尾；剩余 P1/P2 项全部经代码/命令
 > 重新确认仍存在；新增 4 项复核发现（`T4`–`T6`、`E7`），见 §4.3、§4.7 与 §4.8。
@@ -250,6 +258,8 @@ pi-cpp 按键显式读取，未知键**静默忽略**（[config.cpp](src/runtime
 | `X10` | `--extension-runtime node` 在 Windows 构建不可用（各入口直接抛 `Node extension backend is not supported on Windows builds`）；需 Node ≥ 22.15 | [node_backend.cpp](src/runtime/src/pi_ext/node_backend.cpp#L774)（及 L919/L985/L1035） | P2 | M |
 | `X11` | **已完成（见 §2/§4.12）**：`enum`（数值/字符串/混合成员、`const enum`、常量折叠）与运行时 `namespace`（嵌套、点号形式、导出成员上提与引用重写）已按 `tsc` 形状生成代码；decorator 与 JSX **仍保持显式诊断后回退 Node**（范围决定：不做） | — | — | — |
 | `X12` | 已完成（见 §2） | — | — | — |
+
+**Chord 占位（2027-01-01，已完成）**：`@earendil-works/chord`（含 `@mariozechner/chord` 别名）的全部公开子路径注册为 QuickJS 占位虚拟模块，导入即抛 `ERR_PI_UNSUPPORTED`（携带 `api`/`packageName`/`hint`，提示 `--extension-runtime node`）；`pi:unsupported` 新增 `UNSUPPORTED_PACKAGES`。`pi-durable` 维持现有虚拟导出/存储 shim，`pi-telemetry` 维持虚拟导出 shim；不新增原生持久化/遥测引擎。见 `docs/node-compat.md` §2/§5。
 
 ### 4.5 `A` Agent 与 SDK
 
@@ -762,6 +772,11 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
 - **`E2`/`E6` 无真实凭据**：用户当前不提供真实 provider key 与 MCP OAuth 凭据，真实账号/服务验收仍待外部条件；
   阶段 1 已完成 `--dry-run` 流程、CI 输入与自动化断言，真实网络请求不在本轮可验收范围。
 
+2027-01-01 用户确认追加：
+
+- **`@earendil-works/chord`（含旧别名 `@mariozechner/chord`）跨进程对象运行时明确不实现**：仅注册占位虚拟模块，导入即抛 `ERR_PI_UNSUPPORTED` 并提示 `--extension-runtime node`；需要它的扩展走系统 Node 后端。
+- **`pi-durable`/`pi-telemetry` 不原生化**：前者维持现有虚拟导出/存储 shim（宿主仅 session 文件级恢复），后者维持虚拟导出 shim（会话统计由 `stats`/`usage` 提供），不新增原生持久化引擎或 metrics 存储。
+
 ---
 
 ## 6. 后续分批计划
@@ -854,5 +869,5 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
    `T6`/`S10`、`X8` 剩余 ALPN/`diffieHellman(serialized)`/worker `MessagePort` 转移；`X8` 的 fork 真 IPC、
    共享内存/完整 transferable、Cloudflare 沙箱等明确不做/Node 兜底
 2. 批次 F 收尾：`E3` Linux Kitty/xterm 本地实机验收已完成并记录；`E4` Windows CI portable + 便携 ZIP 与 Debian 打包已实际通过；剩余 macOS/Windows Terminal 明确暂缓，`E2`/`E6` 外部真实账号/服务验收待外部条件
-3. 下一步修复/增强计划：按 `ToDo.md` 后续批次推进长尾兼容与真实环境验收
+3. 下一步修复/增强计划：chord/durable/telemetry 范围已定案（2027-01-01，见顶部/§5）；当前无未闭环 P1 代码差距，按 `ToDo.md` 与用户实际扩展需求推进长尾兼容/真实环境验收；模型目录按需加载维持暂缓，重启前需用户确认范围
 4. 明确不做：§5 列出的项目（含 2026-12-29 追加的 `T4` 上传服务、`X11` decorator/JSX）；`A6` 的 provider composer 按上游实际不存在；`A5` 保持撤回（§3）

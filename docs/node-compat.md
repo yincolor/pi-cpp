@@ -49,13 +49,15 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 | `node:vm` | createContext/isContext/runInThisContext/runInNewContext/runInContext/compileFunction/Script（基于 eval/new Function，非完整隔离 realm） |
 | `node:console` | 导出 log/info/debug/warn/error/dir/trace/assert/time/timeLog/timeEnd/count/countReset/group/groupEnd/table 与 `Console` 类（自定义 stdout/stderr、time/count/group） |
 | `node:test` | 最小测试 API：test/it/describe/suite、before/after/beforeEach/afterEach、mock（fn/method/reset/restoreAll/timers）、run() 异步事件流与 completed；无完整子进程隔离/快照/报告器 |
-| `pi:unsupported` | `ERR_PI_UNSUPPORTED`、`IMPLEMENTED_MODULES`、`UNSUPPORTED_MODULES`、`UNSUPPORTED_APIS`、`DIFFERENCES`、`unsupportedError()`、`assertSupported()` |
+| `pi:unsupported` | `ERR_PI_UNSUPPORTED`、`IMPLEMENTED_MODULES`、`UNSUPPORTED_MODULES`、`UNSUPPORTED_APIS`、`DIFFERENCES`、`UNSUPPORTED_PACKAGES`、`unsupportedError()`、`assertSupported()` |
 
 ## 2. 明确不支持（导入即抛 `ERR_PI_UNSUPPORTED`）
 
 `cluster`、`dgram`、`http2`、`repl`、`wasi`。
 
 这些模块名（含 `node:` 与无前缀）注册为虚拟模块，求值即抛出带 `ERR_PI_UNSUPPORTED` 的异常。
+
+`@earendil-works/chord`（含旧别名 `@mariozechner/chord`）的全部公开子路径（root、`/context`、`/delta`、`/json`、`/watch`、`/output`、`/sqlite/*`、`/telemetry-*`、`/http`、`/files`、`/workers`、`/compression`、`/plugins/*`、`/web`、`/surfaces`、`/react`、`/tui/*`、`/sync`、`/package.json`）也注册为占位虚拟模块；导入即抛 `ERR_PI_UNSUPPORTED`，错误对象带 `api`、`packageName` 与 `hint`（提示 `--extension-runtime node`），不再报模糊的 `Cannot find module`。pi-cpp 不实现 chord 跨进程对象运行时；`pi-durable` 保持现有虚拟导出/存储 shim，`pi-telemetry` 保持虚拟导出 shim。
 `process.binding`/`process.dlopen`/`process.exit` 同样抛
 `ERR_PI_UNSUPPORTED`。`node:process` 还导出 `cwd`/`chdir`/`nextTick`/`hrtime`/`env`/`argv`/
 `platform`/`arch`/`version`/`pid`/`stdout`/`stderr`/`on`/`once` 等命名导出。Windows 上 `node`
@@ -105,8 +107,7 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
   TextEncoder/Decoder 流式、StringDecoder、querystring、events、URL/URLSearchParams、crypto、
   zlib、perf_hooks、stream/consumers/PassThrough、Web ReadableStream、fs promises/truncate、
   child_process 分离 stdout/stderr、assert/util types/module/constants/timers/promises/fetch
-  全局、`pi:unsupported` 表、`node:dgram` 等未支持模块与 `process.dlopen` 的
-  `ERR_PI_UNSUPPORTED`；shim 测试覆盖 `node:http`/`https`/`tls`（含 ALPN、`diffieHellman(serialized)`）/`worker_threads`/`dns` 等导出。
+  全局、`pi:unsupported` 表（含 `UNSUPPORTED_PACKAGES`）、`node:dgram` 等未支持模块、`process.dlopen` 以及 `@earendil-works/chord` 根/子路径/旧别名的 `ERR_PI_UNSUPPORTED` 诊断；shim 测试覆盖 `node:http`/`https`/`tls`（含 ALPN、`diffieHellman(serialized)`）/`worker_threads`/`dns` 等导出。
 - `tests/rpc_test.py::test_pi_ext_net_worker`：端到端验证 HTTP 服务端 POST 回显/header、keep-alive 连续请求、
   chunked POST、HTTPS 自签服务端、TCP 回显、`net.connect` 自连、worker 消息往返与转移 `MessagePort`。
 - `tests/fixtures/node-compat/`：从 pi-rust `crates/pi-js/tests` 的 `node_buffer.rs` /
@@ -126,7 +127,7 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 `path.matchesGlob` 已接入原版 minimatch 11.0.27（Vendored 到 `third_party/node-js/` 并随二进制嵌入，
 保留 MIT/BlueOak 许可文件）。仍待做：`dgram`/`cluster`/
 `http2`/`repl`/`wasi`、`WebAssembly`（QuickJS 无解释器）、Windows
-socket、`SharedArrayBuffer`/完整 transferable 等 worker 长尾语义（HTTP chunked/keep-alive 已补齐）。需要这些能力时建议使用
+socket、`SharedArrayBuffer`/完整 transferable 等 worker 长尾语义（HTTP chunked/keep-alive 已补齐）。`@earendil-works/chord` 跨进程对象运行时明确不实现（导入占位模块抛 `ERR_PI_UNSUPPORTED`），`pi-durable`/`pi-telemetry` 保持现有 shim；需要这些能力时建议使用
 `--extension-runtime node`。
 
 
@@ -205,3 +206,7 @@ SharedArrayBuffer 复用同一套 bootstrap 与宿主 Core 实现。
 补充说明：`node:vm` 已提供 createContext/runInNewContext 等常用面（基于 eval/new Function，
 非完整隔离 realm）；worker 线程 IPC 语义由系统 Node 后端兜底。若未来真实扩展出现对这些
 长尾的依赖，先以扩展使用数据驱动补齐，再更新本表。
+
+**Chord 边界（2027-01-01 定案）**：`@earendil-works/chord`（含旧别名）是跨进程对象运行时，
+QuickJS 不实现，仅提供显式 `ERR_PI_UNSUPPORTED` 占位模块（见 §2/§5）；`pi-durable`/`pi-telemetry`
+维持现有 shim，不做原生持久化/遥测引擎。

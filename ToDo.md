@@ -8,6 +8,17 @@
 > 全量 ctest 通过。
 
 
+## 最新状态（2027-01-01：chord 占位诊断落地 + durable/telemetry 范围定案）
+
+- **已完成（本轮，2027-01-01）**：按用户确认落实扩展兼容定案：
+  - `@earendil-works/chord`（含旧别名 `@mariozechner/chord`）全部公开子路径注册为 QuickJS 占位虚拟模块，导入即抛出 `ERR_PI_UNSUPPORTED`（带 `api`/`packageName`/`hint` 与 `--extension-runtime node` 回退提示），不再报模糊的 `Cannot find module`；不实现 chord 跨进程对象运行时。
+  - `pi-durable` 保持现有虚拟导出/存储 shim（不做原生持久化引擎）；`pi-telemetry` 保持虚拟导出 shim（`stats`/`usage` 已覆盖会话统计）。
+  - `pi:unsupported` 新增 `UNSUPPORTED_PACKAGES`，`UNSUPPORTED_APIS`/`DIFFERENCES` 同步补充 chord 边界说明。
+  - 定向验证：`cmake --build build-san --target pi-cpp-test-pi-ext` 成功；`ctest --test-dir build-san -R '^pi_ext$' --output-on-failure -j1` **1/1 通过**（6.28s）。GitHub Actions CI 已全部成功（用户确认）。
+- **已完成（上一轮）**：CI 首跑确认（用户确认 GitHub Actions CI 全部成功）；8 项新增测试与 sanitizer/coverage/benchmark job 纳入 CI。
+- **仍暂缓**：待办二 模型目录按需加载（收益递减，需接受 `ModelRegistry` 指针稳定性改造后重启）；真实 provider/OAuth/MCP 实机验收；marketplace/远程自更新/Homebrew/npm；macOS CI/安装包、Windows 原生扩展运行时。
+- **下一步计划**：先让本次 chord 占位改动经过 CI 复核；随后确认是否有真实扩展依赖 chord/durable/telemetry，若出现真实使用再按实际导出做最小兼容桥接；否则维持当前边界，按用户需求推进长尾兼容或外部环境验收（详见 `docs/parity-status-2026-12-29.md` §6）。
+
 ## 最新状态（2027-01-01：内存重构收口 + 死锁修复 + crash-log + SDK 导出 + 测试扩容；后续待办见下）
 
 > 详细实施记录见 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md) 顶部
@@ -21,27 +32,16 @@
   ctest（协议 22 条 + 端到端 OAuth）；smoke_pi_examples 补 UI 应答（修复 project-trust 示例挂起）；
   测试扩至 23 项（新增 catalog/config 单测、evals 行为套件）；CI 新增 sanitizer/coverage/benchmark
   三个 job。
-- **待办一：CI 首跑确认**。8 项新测试与 3 个新 CI job 的**本地等价运行已全部通过**（2027-01-01：
-  ctest 8/8；UBSan portable 15/15 零 runtime error；coverage 插桩构建+测试 21/22 仅已知 pi_ext
-  SSL 环境项，lcov 汇总步骤待 CI——本地未装；benchmark Release 基线 version 0.036s/17.1MB、
-  list_models 0.085s/24.4MB、rpc_startup 0.068s）。剩余为真实 GitHub Actions runner 首跑：
-  ASan 运行（本地沙箱地址空间受限无法验证）与 lcov 汇总。push 后如失败按 job 日志修正。
+- **待办一：CI 首跑确认**——**已完成（用户确认 GitHub Actions CI 全部成功）**。8 项新测试与 3 个新 CI job 的本地等价运行此前已全部通过（2027-01-01：ctest 8/8；UBSan portable 15/15 零 runtime error；coverage 插桩构建+测试 21/22 仅已知 pi_ext SSL 环境项；benchmark Release 基线 version 0.036s/17.1MB、list_models 0.085s/24.4MB、rpc_startup 0.068s）；后续由 CI 日志持续守门。
 - **待办二（原 #10）：模型目录按需加载**——**重估后暂缓**。收益递减（紧凑目录常驻约 5.8MB、启动
   约 0.15s；按需化再省约 5MB/50-100ms），而 `ModelRegistry` 裸指针语义需改造（波及 list-models/
   默认选择/扩展 catalog/凭据解析/reload），中高复杂度。恢复执行前需确认：完整惰性 vs 仅建立
   分片解析入口（`parseProviderEntry` 已存在），并接受指针稳定性改造范围。
-- **待办三（原 #12）：durable/chord/telemetry 范围决策**——**用户决定暂不做**。待确认问题清单
-  （恢复处理时逐项选择）：
-  1. 总体定位：A 仅扩展兼容（现状）／B 按需原生化／C 全面原生化（不建议）。
-  2. chord 处理：当前 0 支持、依赖它的扩展加载失败；A 保持不做并写入明确不做清单／**B（推荐）
-     最小占位虚拟模块（显式抛错+诊断，半天内）**／C 实现子集（不建议，上游 93k 行）。
-  3. durable 原生引擎：A 不做（shim 维持，宿主仅 session 文件级恢复）／B 最小 C++ durable
-     （session+SQLite 的 persist-before-emit + 重试）／C 完整 harness（不建议）。
-  4. telemetry：**A（推荐）维持虚拟导出 shim**（`stats`/`usage` 已覆盖会话统计）／B 轻量 C++
-     metrics 落盘。
-  5. 终态验收：A 类以"文档声明 + audit CI 守门"为终态是否可接受；B 类用 mock 集成测试 + 新增
-     单测验收（不涉真实接口）。
-  6. 是否有实际使用/计划的扩展包清单，用于针对性本地安装/加载回归。
+- **待办三（原 #12）：durable/chord/telemetry 范围决策**——**已完成（2027-01-01）**，按用户确认实施 B/A/A：
+  - `@earendil-works/chord`（含旧别名 `@mariozechner/chord` 及全部公开子路径）注册 QuickJS 占位虚拟模块，导入抛 `ERR_PI_UNSUPPORTED`（带 `api`/`packageName`/`hint` 与 `--extension-runtime node` 提示）；不实现跨进程对象运行时。
+  - `pi-durable` 保持现有虚拟导出/存储 shim（不做原生持久化引擎）；`pi-telemetry` 保持虚拟导出 shim（`stats`/`usage` 已覆盖会话统计）。
+  - 后续如出现真实扩展依赖 chord/durable/telemetry，再按实际使用导出评估最小兼容桥接。
+- **明确不做（2027-01-01 扩展兼容定案）**：`@earendil-works/chord` 完整跨进程对象运行时（仅保留占位抛错诊断）；durable 原生持久化引擎与 telemetry 原生 metrics 引擎（维持 shim）。
 - **明确不做（本轮用户决定）**：#11 lint/格式工具链（不引入 clang-format/clang-tidy）；既有
   `aws_auth.cpp` 的 `%02lld` 截断告警与 `md4c` 两处 `-Wpedantic` 告警（全量重编暴露的历史问题）
   保持现状。

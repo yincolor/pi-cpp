@@ -384,7 +384,7 @@ import * as piTelemetry from "@earendil-works/pi-telemetry";
 import * as piTelemetryRender from "@earendil-works/pi-telemetry/render";
 import { CombinedAutocompleteProvider } from "@earendil-works/pi-tui";
 import pkgJsonAi from "@earendil-works/pi-ai/package.json";
-import { ERR_PI_UNSUPPORTED, UNSUPPORTED_MODULES, UNSUPPORTED_APIS, DIFFERENCES, unsupportedError } from "pi:unsupported";
+import { ERR_PI_UNSUPPORTED, UNSUPPORTED_MODULES, UNSUPPORTED_PACKAGES, UNSUPPORTED_APIS, DIFFERENCES, unsupportedError } from "pi:unsupported";
 
 export default function m3Extension(pi) {
   pi.registerFlag("m3-str-flag", { type: "string" });
@@ -2236,8 +2236,22 @@ ITBV3SrMb4McJPoY68FyAKKETKZWkfU9xshpUdEH3MHdn7Xd2bwaPgU=
       let dlopenCode = "";
       try { process.dlopen("x.node"); } catch (e) { dlopenCode = e.code; }
       out.tables = [ERR_PI_UNSUPPORTED, UNSUPPORTED_MODULES.includes("dgram"),
+        UNSUPPORTED_PACKAGES.includes("@earendil-works/chord"),
         UNSUPPORTED_APIS.length > 0, DIFFERENCES.length > 0,
         unsupportedError("x").code, unsupportedCode, dlopenCode];
+      const chordErrors = [];
+      for (const spec of ["@earendil-works/chord", "@earendil-works/chord/context",
+        "@earendil-works/chord/sqlite/node", "@mariozechner/chord"]) {
+        try {
+          await import(spec);
+          chordErrors.push("no-error");
+        } catch (e) {
+          chordErrors.push([e.code, e.api, e.packageName,
+            String(e.message).includes("cross-process object runtime"),
+            String(e.hint).includes("--extension-runtime node")].join("|"));
+        }
+      }
+      out.chord = chordErrors;
       const regReadable = new stream.Readable();
       regReadable.setEncoding("utf8");
       const regChunks = [];
@@ -2655,11 +2669,18 @@ ITBV3SrMb4McJPoY68FyAKKETKZWkfU9xshpUdEH3MHdn7Xd2bwaPgU=
               "m3 path.win32 implementation");
         const auto& tables = parsed.at("tables").asArray();
         check(tables[0].asString() == "ERR_PI_UNSUPPORTED" && tables[1].asBool() &&
-                  tables[2].asBool() && tables[3].asBool() &&
-                  tables[4].asString() == "ERR_PI_UNSUPPORTED" &&
+                  tables[2].asBool() && tables[3].asBool() && tables[4].asBool() &&
                   tables[5].asString() == "ERR_PI_UNSUPPORTED" &&
-                  tables[6].asString() == "ERR_PI_UNSUPPORTED",
+                  tables[6].asString() == "ERR_PI_UNSUPPORTED" &&
+                  tables[7].asString() == "ERR_PI_UNSUPPORTED",
               "m3 unsupported tables + ERR_PI_UNSUPPORTED for unsupported module/API");
+        const auto& chord = parsed.at("chord").asArray();
+        check(chord.size() == 4 &&
+                  chord[0].asString() == "ERR_PI_UNSUPPORTED|@earendil-works/chord|@earendil-works/chord|true|true" &&
+                  chord[1].asString() == "ERR_PI_UNSUPPORTED|@earendil-works/chord/context|@earendil-works/chord|true|true" &&
+                  chord[2].asString() == "ERR_PI_UNSUPPORTED|@earendil-works/chord/sqlite/node|@earendil-works/chord|true|true" &&
+                  chord[3].asString() == "ERR_PI_UNSUPPORTED|@earendil-works/chord|@earendil-works/chord|true|true",
+              "chord placeholder virtual modules throw explicit ERR_PI_UNSUPPORTED diagnostics");
       }
     }
   }

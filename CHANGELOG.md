@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- QuickJS extension compatibility: `@earendil-works/chord` (and legacy `@mariozechner/chord` alias) public subpaths now resolve to placeholder virtual modules that throw `ERR_PI_UNSUPPORTED` with structured `api`/`packageName`/`hint` diagnostics pointing to `--extension-runtime node`; `pi:unsupported` exports `UNSUPPORTED_PACKAGES` and documents the chord boundary.
+
+### Changed
+
+- Kept `pi-durable`/`pi-telemetry` virtual-export shims (no native durable engine or telemetry metrics store); documented chord as intentionally unsupported in QuickJS.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

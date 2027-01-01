@@ -14,11 +14,14 @@ export const UNSUPPORTED_MODULES = [
   "sqlite", "wasi",
 ];
 
+export const UNSUPPORTED_PACKAGES = ["@earendil-works/chord"];
+
 export const UNSUPPORTED_APIS = [
   "process.binding, process.dlopen (native .node addons), process.setUncaughtExceptionCaptureCallback",
   "process.exit throws ERR_PI_UNSUPPORTED (extension worker cannot terminate the host); process.kill is a no-op stub",
   "child_process.fork, child_process stdio socket/IPC handles, and options.detached/shell are not implemented; async spawn/exec run synchronously before emitting events",
   "dgram, cluster, http2, sqlite, repl, wasi",
+  "@earendil-works/chord (cross-process object runtime and all subpaths) is not implemented; imports throw ERR_PI_UNSUPPORTED with diagnostics",
   "crypto: only hash (sha1/sha256/sha512/md5 via OpenSSL), HMAC, PBKDF2, randomBytes/randomUUID/randomFillSync, timingSafeEqual; no ciphers, key generation, X509, WebCrypto",
   "zlib: only gzip/gunzip/deflate/inflate/raw/unzip sync (zlib backend); no brotli, async streams, or dictionary options",
   "fs: common sync/promise operations only; no open/read/write fd APIs, watchers, streams, glob, rm recursive edge-case fidelity, or Windows-specific modes",
@@ -38,6 +41,7 @@ export const DIFFERENCES = [
   "util.inspect is a minimal JSON/string formatter; parseArgs/MIME/errors proxy helpers are not implemented",
   "zlib compressed byte output can differ from Node's zlib implementation; roundtrip compatibility is preserved",
   "unsupported modules throw ERR_PI_UNSUPPORTED on import; unsupported APIs throw ERR_PI_UNSUPPORTED with the API name",
+  "@earendil-works/chord imports throw ERR_PI_UNSUPPORTED on import; use --extension-runtime node or avoid chord-dependent extensions",
 ];
 
 export function unsupportedError(api) {
@@ -54,6 +58,7 @@ export default {
   ERR_PI_UNSUPPORTED,
   IMPLEMENTED_MODULES,
   UNSUPPORTED_MODULES,
+  UNSUPPORTED_PACKAGES,
   UNSUPPORTED_APIS,
   DIFFERENCES,
   unsupportedError,

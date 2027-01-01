@@ -24441,6 +24441,32 @@ void registerPiExtVirtualModules(js::VirtualModules& modules) {
   modules.addSource("@earendil-works/pi-schema/formats", kPiSchemaFormats);
   modules.addSource("@earendil-works/pi-telemetry", kPiTelemetry);
   modules.addSource("@earendil-works/pi-telemetry/render", kPiTelemetryRender);
+  // Chord is an upstream cross-process object runtime that pi-cpp does not
+  // implement. Register every public export as a placeholder virtual module
+  // so chord-dependent extensions fail with an explicit ERR_PI_UNSUPPORTED
+  // diagnostic (instead of an opaque module-resolution error) and point users
+  // at the Node extension backend fallback.
+  static const char* const kChordSubpaths[] = {
+      "", "/context", "/delta", "/json", "/watch", "/output", "/sqlite",
+      "/sqlite/node", "/sqlite/cloudflare", "/telemetry-sqlite",
+      "/telemetry-sqlite/node", "/telemetry-ingest", "/http", "/files",
+      "/workers", "/compression", "/plugins", "/plugins/runtime", "/web",
+      "/surfaces", "/react", "/tui", "/tui/launcher", "/sync",
+      "/package.json"};
+  for (const char* subpath : kChordSubpaths) {
+    const std::string specifier = std::string("@earendil-works/chord") + subpath;
+    std::string source = std::string("const err = new Error(\"") + specifier +
+        " is not supported in pi-cpp QuickJS extensions: @earendil-works/chord "
+        "(cross-process object runtime) is not implemented; use "
+        "--extension-runtime node or avoid chord-dependent extensions\");\n"
+        "err.code = \"ERR_PI_UNSUPPORTED\";\n"
+        "err.api = \"" + specifier + "\";\n"
+        "err.packageName = \"@earendil-works/chord\";\n"
+        "err.hint = \"Use --extension-runtime node or avoid chord-dependent extensions.\";\n"
+        "throw err;\n";
+    modules.addSource(specifier, source);
+    modules.addAlias(std::string("@mariozechner/chord") + subpath, specifier);
+  }
   modules.addSource("@earendil-works/pi-mcp/config-schema", kPiMcpConfigSchema);
   modules.addSource("@earendil-works/pi-mcp/oauth", kPiMcpOAuth);
   modules.addSource("@earendil-works/pi-mcp/testing", kPiMcpTesting);

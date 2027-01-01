@@ -3579,3 +3579,10 @@
 - **验证**：本地 `cmake --build build` 成功；`ctest --test-dir build --output-on-failure -j$(nproc)` **15/15 通过**（`rpc` 157.56s）；Debian 12 容器（含 nodejs）`pi_ext`、`rpc`（159.14s）通过；`git diff --check` 通过；GitHub Actions CI 全绿由用户确认。
 - **文档同步**：`docs/parity-status-2026-12-29.md`（顶部、E4/E6 行、§4.21、§6）、`docs/gap-analysis.md`、`docs/acceptance-runbook.md`、`docs/ci.md`、`GAPS.md`、`ToDo.md`、`Done.md`。
 - **仍延后/边界**：真实外部 provider/MCP/OAuth 账号验收；Windows 原生扩展运行时边界；macOS/Windows Terminal 实机验收暂缓；marketplace 与远程自更新/Homebrew/npm 分发按用户要求暂不做；fork 真 IPC、worker SharedArrayBuffer/完整 transferable 等保持 Node 兜底/不做。
+
+## 2027-01-01 — chord 占位诊断 + durable/telemetry 范围定案
+
+- 按用户确认实施扩展兼容终态：`@earendil-works/chord`（含旧别名 `@mariozechner/chord`）全部公开子路径注册为 QuickJS 占位虚拟模块，导入抛 `ERR_PI_UNSUPPORTED`（带 `api`/`packageName`/`hint` 与 `--extension-runtime node` 提示）；`pi:unsupported` 增加 `UNSUPPORTED_PACKAGES`；`pi-durable`/`pi-telemetry` 保持现有 shim。
+- 测试：`tests/test_pi_ext_host.cpp` 新增 chord 根/子路径/旧别名诊断断言；`cmake --build build-san --target pi-cpp-test-pi-ext` 成功；`ctest --test-dir build-san -R '^pi_ext$' --output-on-failure -j1` 1/1 通过（6.28s）。
+- 文档同步：`ToDo.md`、`README.md`、`docs/node-compat.md`、`docs/parity-status-2026-12-29.md`、`CHANGELOG.md`、`Done.md`。
+- GitHub Actions CI 全绿由用户确认。
