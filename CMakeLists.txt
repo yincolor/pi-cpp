@@ -569,37 +569,62 @@ target_compile_options(pi-cpp PRIVATE
 if(PI_CPP_BUILD_TESTS)
   enable_testing()
 
+  find_package(Python3 COMPONENTS Interpreter)
+
+  # CTest 3.25's --output-on-failure prints a failed test's output before
+  # applying output-size truncation, so cap it at the test boundary instead.
+  set(PI_CPP_TEST_OUTPUT_LIMIT 8192 CACHE STRING
+      "Maximum combined output bytes emitted per test")
+  set(PI_CPP_TEST_TIMEOUT 300 CACHE STRING
+      "Default per-test timeout in seconds (0 disables)")
+  function(pi_cpp_add_test)
+    cmake_parse_arguments(ARG "" "NAME" "COMMAND" ${ARGN})
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME ${ARG_NAME}
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_capped_test.py
+                --limit ${PI_CPP_TEST_OUTPUT_LIMIT}
+                --
+                ${ARG_COMMAND})
+    else()
+      add_test(NAME ${ARG_NAME} COMMAND ${ARG_COMMAND})
+    endif()
+    if(PI_CPP_TEST_TIMEOUT GREATER 0)
+      set_tests_properties(${ARG_NAME} PROPERTIES TIMEOUT ${PI_CPP_TEST_TIMEOUT})
+    endif()
+  endfunction()
+
   add_executable(pi-cpp-test-sse tests/test_sse.cpp)
   target_link_libraries(pi-cpp-test-sse PRIVATE pi-cpp-ai)
-  add_test(NAME sse COMMAND pi-cpp-test-sse)
+  pi_cpp_add_test(NAME sse COMMAND $<TARGET_FILE:pi-cpp-test-sse>)
 
   add_executable(pi-cpp-test-js-module tests/test_js_module.cpp)
   target_link_libraries(pi-cpp-test-js-module PRIVATE pi-cpp-js)
-  add_test(NAME js_module COMMAND pi-cpp-test-js-module)
+  pi_cpp_add_test(NAME js_module COMMAND $<TARGET_FILE:pi-cpp-test-js-module>)
 
   add_executable(pi-cpp-test-js-loop tests/test_js_loop.cpp)
   target_link_libraries(pi-cpp-test-js-loop PRIVATE pi-cpp-js)
-  add_test(NAME js_loop COMMAND pi-cpp-test-js-loop)
+  pi_cpp_add_test(NAME js_loop COMMAND $<TARGET_FILE:pi-cpp-test-js-loop>)
 
   add_executable(pi-cpp-test-ts-strip tests/test_ts_strip.cpp)
   target_link_libraries(pi-cpp-test-ts-strip PRIVATE pi-ts-strip)
-  add_test(NAME ts_strip COMMAND pi-cpp-test-ts-strip
+  pi_cpp_add_test(NAME ts_strip COMMAND $<TARGET_FILE:pi-cpp-test-ts-strip>
                ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ts-strip
                ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ts-strip-codegen)
 
   add_executable(pi-cpp-test-keybindings tests/test_keybindings.cpp)
   target_include_directories(pi-cpp-test-keybindings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
   target_link_libraries(pi-cpp-test-keybindings PRIVATE pi-cpp-runtime)
-  add_test(NAME keybindings COMMAND pi-cpp-test-keybindings)
+  pi_cpp_add_test(NAME keybindings COMMAND $<TARGET_FILE:pi-cpp-test-keybindings>)
 
   add_executable(pi-cpp-test-pi-ext tests/test_pi_ext_host.cpp)
   target_include_directories(pi-cpp-test-pi-ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
   target_link_libraries(pi-cpp-test-pi-ext PRIVATE pi-cpp-runtime)
-  add_test(NAME pi_ext COMMAND pi-cpp-test-pi-ext ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/node-compat)
+  pi_cpp_add_test(NAME pi_ext COMMAND $<TARGET_FILE:pi-cpp-test-pi-ext> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/node-compat)
 
   add_executable(pi-cpp-test-js tests/test_js_runtime.cpp)
   target_link_libraries(pi-cpp-test-js PRIVATE pi-cpp-js)
-  add_test(NAME js_runtime COMMAND pi-cpp-test-js)
+  pi_cpp_add_test(NAME js_runtime COMMAND $<TARGET_FILE:pi-cpp-test-js>)
 
   add_executable(pi-cpp-test-core tests/test_core.cpp)
   target_link_libraries(pi-cpp-test-core PRIVATE pi-cpp-ai pi-cpp-agent pi-cpp-tools pi-cpp-session pi-cpp-runtime pi_asio)
@@ -609,21 +634,21 @@ if(PI_CPP_BUILD_TESTS)
   add_executable(pi-cpp-test-catalog tests/test_catalog.cpp)
   target_link_libraries(pi-cpp-test-catalog PRIVATE pi-cpp-runtime pi-cpp-ai)
   target_include_directories(pi-cpp-test-catalog PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
-  add_test(NAME catalog COMMAND pi-cpp-test-catalog)
+  pi_cpp_add_test(NAME catalog COMMAND $<TARGET_FILE:pi-cpp-test-catalog>)
 
   add_executable(pi-cpp-test-config tests/test_config.cpp)
   target_link_libraries(pi-cpp-test-config PRIVATE pi-cpp-runtime pi-cpp-ai pi-cpp-agent pi-cpp-tools pi-cpp-session pi_asio)
   target_include_directories(pi-cpp-test-config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
-  add_test(NAME config COMMAND pi-cpp-test-config)
+  pi_cpp_add_test(NAME config COMMAND $<TARGET_FILE:pi-cpp-test-config>)
 
-  add_test(NAME core COMMAND pi-cpp-test-core)
+  pi_cpp_add_test(NAME core COMMAND $<TARGET_FILE:pi-cpp-test-core>)
 
   add_executable(pi-cpp-test-ai-client tests/test_ai_client.cpp)
   target_link_libraries(pi-cpp-test-ai-client PRIVATE pi-cpp-ai)
 
   add_executable(pi-cpp-test-agent tests/test_agent.cpp)
   target_link_libraries(pi-cpp-test-agent PRIVATE pi-cpp-agent)
-  add_test(NAME agent COMMAND pi-cpp-test-agent)
+  pi_cpp_add_test(NAME agent COMMAND $<TARGET_FILE:pi-cpp-test-agent>)
 
   add_executable(pi-cpp-test-agent-http tests/test_agent_http.cpp)
   target_link_libraries(pi-cpp-test-agent-http PRIVATE pi-cpp-agent)
@@ -633,45 +658,44 @@ if(PI_CPP_BUILD_TESTS)
   if(PI_CPP_BUNDLED_TOOL_OUTPUTS)
     add_dependencies(pi-cpp-test-tools pi-cpp-bundled-tools)
   endif()
-  add_test(NAME tools COMMAND pi-cpp-test-tools)
+  pi_cpp_add_test(NAME tools COMMAND $<TARGET_FILE:pi-cpp-test-tools>)
 
   add_executable(pi-cpp-test-session tests/test_session.cpp)
   target_link_libraries(pi-cpp-test-session PRIVATE pi-cpp-session)
-  add_test(NAME session COMMAND pi-cpp-test-session)
+  pi_cpp_add_test(NAME session COMMAND $<TARGET_FILE:pi-cpp-test-session>)
 
   set_tests_properties(sse js_module js_loop ts_strip keybindings js_runtime agent session core catalog config
     PROPERTIES LABELS "portable")
 
-  find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
-    add_test(NAME ai_mock_sse
+    pi_cpp_add_test(NAME ai_mock_sse
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mock_http_test.py
               $<TARGET_FILE:pi-cpp-test-ai-client>
               $<TARGET_FILE:pi-cpp-test-agent-http>)
     set_tests_properties(ai_mock_sse PROPERTIES LABELS "portable"
       ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
-    add_test(NAME rpc
+    pi_cpp_add_test(NAME rpc
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/rpc_test.py
               $<TARGET_FILE:pi-cpp>)
     # Requires a usable /dev/pts (PTY); excluded locally via `ctest -LE pty`
     # in containers where /dev is overlaid.
     set_tests_properties(rpc PROPERTIES LABELS "pty")
-    add_test(NAME rpc_conformance
+    pi_cpp_add_test(NAME rpc_conformance
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/rpc_conformance.py
               --binary $<TARGET_FILE:pi-cpp>)
     # Upstream pi RPC parity gate. Runs against the recorded upstream baseline so
     # it needs no network and no upstream `pi` executable.
-    add_test(NAME rpc_upstream_parity
+    pi_cpp_add_test(NAME rpc_upstream_parity
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/compare_rpc.py
               --baseline ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rpc-baseline/default.json
               --pi-cpp-bin $<TARGET_FILE:pi-cpp>)
     set_tests_properties(rpc_upstream_parity PROPERTIES LABELS "portable")
-    add_test(NAME evals
+    pi_cpp_add_test(NAME evals
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/evals_test.py
               $<TARGET_FILE:pi-cpp>)
     set_tests_properties(evals PROPERTIES LABELS "portable" TIMEOUT 180
       ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
-    add_test(NAME models_refresh
+    pi_cpp_add_test(NAME models_refresh
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models_refresh_test.py
               $<TARGET_FILE:pi-cpp>)
     set_tests_properties(models_refresh PROPERTIES LABELS "portable"
@@ -679,7 +703,7 @@ if(PI_CPP_BUILD_TESTS)
     # Local-only regression gates: they scan/load the vendored upstream source
     # tree (tmp/, not present in CI checkouts) and are registered conditionally.
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/coding-agent/examples/extensions)
-      add_test(NAME smoke_pi_examples
+      pi_cpp_add_test(NAME smoke_pi_examples
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/smoke_pi_examples.py
                 --pi-cpp $<TARGET_FILE:pi-cpp>
                 --examples-dir ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/coding-agent/examples/extensions
@@ -688,7 +712,7 @@ if(PI_CPP_BUILD_TESTS)
         ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
     endif()
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0)
-      add_test(NAME audit_pi_ext_exports
+      pi_cpp_add_test(NAME audit_pi_ext_exports
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_pi_ext_exports.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/agent
                 ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/ai/src
@@ -708,7 +732,7 @@ if(PI_CPP_BUILD_TESTS)
 
   find_program(NODE_EXECUTABLE NAMES node nodejs)
   if(NODE_EXECUTABLE)
-    add_test(NAME mock_remote_mcp_protocol
+    pi_cpp_add_test(NAME mock_remote_mcp_protocol
       COMMAND ${NODE_EXECUTABLE} --test
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/mock-remote-mcp/test/protocol.test.js)
     set_tests_properties(mock_remote_mcp_protocol PROPERTIES LABELS "mock_remote_mcp")
@@ -716,7 +740,7 @@ if(PI_CPP_BUILD_TESTS)
     message(STATUS "Node.js not found; skipping mock-remote-mcp protocol test")
   endif()
   if(Python3_Interpreter_FOUND AND NODE_EXECUTABLE AND UNIX)
-    add_test(NAME mock_remote_mcp
+    pi_cpp_add_test(NAME mock_remote_mcp
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mock_remote_mcp_test.py
               --binary $<TARGET_FILE:pi-cpp>
               --node ${NODE_EXECUTABLE})

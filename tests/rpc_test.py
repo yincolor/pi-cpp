@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import http.server
 import json
 import os
@@ -15,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import zlib
@@ -3533,6 +3535,8 @@ class MockServer:
 
 
 class RpcProc:
+    STDERR_TAIL_LIMIT = 64 * 1024
+
     def __init__(self, binary: str, agent_dir: str, cwd: str, no_session: bool = True,
                  extra_args: list[str] | None = None, env: dict[str, str] | None = None) -> None:
         command = [binary, "--mode", "rpc", "--agent-dir", agent_dir]
@@ -3551,6 +3555,36 @@ class RpcProc:
         )
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self.buffer = b""
+        self._stderr_tail = bytearray()
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread: threading.Thread | None = None
+        if self.proc.stderr is not None:
+            self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+            self._stderr_thread.start()
+
+    def _drain_stderr(self) -> None:
+        """Drain stderr continuously to avoid blocking pi-cpp on a full pipe."""
+        stderr = self.proc.stderr
+        if stderr is None:
+            return
+        try:
+            fd = stderr.fileno()
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    return
+                with self._stderr_lock:
+                    self._stderr_tail.extend(chunk)
+                    if len(self._stderr_tail) > self.STDERR_TAIL_LIMIT:
+                        del self._stderr_tail[:-self.STDERR_TAIL_LIMIT]
+        except (OSError, ValueError):
+            return
+
+    def stderr_text(self) -> str:
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=2.0)
+        with self._stderr_lock:
+            return bytes(self._stderr_tail).decode("utf-8", errors="replace")
 
     def send_raw(self, data: bytes) -> None:
         self.proc.stdin.write(data)
@@ -3629,6 +3663,8 @@ class RpcProc:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait(timeout=2)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=2.0)
 
 
 def write_config(agent_dir: str, port: int, context_window: int = 200000,
@@ -9855,7 +9891,7 @@ def test_project_trust_gating(binary: str, server: MockServer) -> None:
         check("trust_ext_tool" not in tools, f"untrusted project extension exposed: {tools!r}")
     finally:
         rpc.close()
-    stderr_text = rpc.proc.stderr.read().decode("utf-8", errors="replace") if rpc.proc.stderr else ""
+    stderr_text = rpc.stderr_text()
     check("ignored because project is not trusted" in stderr_text,
           f"trust diagnostics missing in stderr: {stderr_text!r}")
     for marker in (".pi/skills", ".pi/extensions", ".pi/prompts", ".agents/skills"):
@@ -11856,6 +11892,8 @@ def test_changelog_and_settings(binary: str, server: MockServer) -> None:
                 with open(settings_path, "w", encoding="utf-8") as handle:
                     json.dump({**base_settings, **settings}, handle)
             master, slave = pty.openpty()
+            # Use a tall terminal so long embedded changelogs are fully visible.
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 120, 120, 0, 0))
             env = dict(os.environ, TERM="xterm-256color")
             proc = subprocess.Popen(
                 [binary, "--agent-dir", agent_dir, "--no-session", "--no-mcp"] +
@@ -13566,10 +13604,10 @@ def write_phase3_config(agent_dir: str, port: int) -> None:
         json.dump(settings, handle)
 
 
-def response_for(rpc: RpcProc, obj: dict[str, Any]) -> dict[str, Any]:
+def response_for(rpc: RpcProc, obj: dict[str, Any], timeout: float = 8.0) -> dict[str, Any]:
     rid = str(obj.get("id", ""))
     rpc.send(obj)
-    response, _ = rpc.wait_response(rid)
+    response, _ = rpc.wait_response(rid, timeout=timeout)
     return response
 
 
@@ -15330,10 +15368,13 @@ export default function (pi) {
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=False,
                       extra_args=["--approve"] + extra_args)
         try:
+            # The first request may wait for a fresh Node extension runtime to boot.
+            # NodeBackend allows 60s for that, plus margin for QuickJS fallback.
             r = response_for(rpc, {"id": "m2c1", "type": "render_message",
                                    "customType": "m2c_msg",
                                    "message": {"customType": "m2c_msg", "content": "hi"},
-                                   "options": {"expanded": True}, "width": 77})
+                                   "options": {"expanded": True}, "width": 77},
+                             timeout=65.0)
             data = r.get("data", {})
             check(data.get("found") is True, f"m2c render_message found {r!r}")
             check(data.get("lines") == ["MSG:m2c_msg:true:77"],
@@ -15555,7 +15596,8 @@ export default function (pi) {
             rpc = RpcProc(binary, agent_dir, work_dir, no_session=False,
                           extra_args=["--approve"])
             try:
-                r = response_for(rpc, {"id": "fb1", "type": "get_commands"})
+                # First request waits for a fresh Node runtime (and possible fallback).
+                r = response_for(rpc, {"id": "fb1", "type": "get_commands"}, timeout=65.0)
                 names = [c.get("name") for c in r.get("data", {}).get("commands", [])]
                 check("fbprobe" in names, f"auto fallback command listed: {names!r}")
                 rpc.send({"id": "fb2", "type": "prompt", "message": "/fbprobe"})
@@ -15577,7 +15619,7 @@ export default function (pi) {
                 check(notify == "fb:function", f"auto fallback notify {notify!r}")
             finally:
                 rpc.close()
-            err = rpc.proc.stderr.read().decode("utf-8", errors="replace")
+            err = rpc.stderr_text()
             check("QuickJS extension load failed; using system Node fallback." in err,
                   f"auto fallback stderr {err!r}")
 
@@ -15602,7 +15644,7 @@ export default function (pi) {
             check("fbprobe" not in names, f"missing node fallback command absent: {names!r}")
         finally:
             rpc_missing.close()
-        err = rpc_missing.proc.stderr.read().decode("utf-8", errors="replace")
+        err = rpc_missing.stderr_text()
         check("system Node fallback failed" in err and "node:http2" in err,
               f"missing node fallback stderr {err!r}")
     finally:
