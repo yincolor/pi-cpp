@@ -36,6 +36,11 @@ class WebSocketClient {
 
   bool sendText(const std::string& text, std::string* error);
 
+  // Updates the per-operation cancellation callback. Cached connections are
+  // reused across requests, so callers must install a callback that stays
+  // valid for the duration of the current lease and clear it on release.
+  void setCancelCallback(HttpCancelCallback callback);
+
   enum class RecvResult { Message, Cancelled, Closed, Error };
   // Waits for one complete text/binary message. Returns Message on success.
   // On Closed/Error, `error` contains a human readable description.

@@ -3,7 +3,9 @@
 #include "pi/runtime/runtime.hpp"
 
 #include <fcntl.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -214,6 +216,17 @@ std::string collectStackAddresses() {
   return out;
 }
 
+// Async-signal-safe helper hiding the POSIX/MSVC descriptor write differences.
+void signalSafeWrite(int fd, const char* data, size_t size) {
+  if (fd < 0) return;
+#ifdef _WIN32
+  (void)::_write(fd, data, static_cast<unsigned int>(size));
+#else
+  ssize_t ignored = ::write(fd, data, size);
+  (void)ignored;
+#endif
+}
+
 // Async-signal-safe: renders a minimal JSON record into a stack buffer and
 // appends it to the pre-opened fd. Only backtrace (address capture) and
 // write() are used.
@@ -221,8 +234,7 @@ void writeSignalRecord(const char* kind) {
   if (g_signal.fd < 0) return;
   if (g_inSignalHandler) {
     static const char kNested[] = "\n{\"nested\":true}";
-    ssize_t ignored = ::write(g_signal.fd, kNested, sizeof(kNested) - 1);
-    (void)ignored;
+    signalSafeWrite(g_signal.fd, kNested, sizeof(kNested) - 1);
     return;
   }
   g_inSignalHandler = 1;
@@ -246,8 +258,7 @@ void writeSignalRecord(const char* kind) {
   if (used < static_cast<int>(sizeof(buffer)) - static_cast<int>(strlen(g_signal.meta)) - 8) {
     used += std::snprintf(buffer + used, sizeof(buffer) - static_cast<size_t>(used), "\",%s}\n",
                           g_signal.meta);
-    ssize_t ignored = ::write(g_signal.fd, buffer, static_cast<size_t>(used));
-    (void)ignored;
+    signalSafeWrite(g_signal.fd, buffer, static_cast<size_t>(used));
   }
   g_inSignalHandler = 0;
 }

@@ -267,8 +267,8 @@ std::string randomBase64Url(size_t bytes) {
 
 bool base64UrlDecode(const std::string& input, std::vector<uint8_t>* out) {
   out->clear();
-  int accumulated = 0;
-  int bits = 0;
+  uint32_t accumulated = 0;
+  uint32_t bits = 0;
   for (char c : input) {
     if (std::isspace(static_cast<unsigned char>(c))) continue;
     if (c == '=') break;
@@ -279,11 +279,12 @@ bool base64UrlDecode(const std::string& input, std::vector<uint8_t>* out) {
     else if (c == '-' || c == '+') value = 62;
     else if (c == '_' || c == '/') value = 63;
     else return false;
-    accumulated = (accumulated << 6) | value;
+    accumulated = (accumulated << 6) | static_cast<uint32_t>(value);
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
-      out->push_back(static_cast<uint8_t>((accumulated >> bits) & 0xff));
+      out->push_back(static_cast<uint8_t>((accumulated >> bits) & 0xffu));
+      accumulated &= (1u << bits) - 1u;
     }
   }
   return true;

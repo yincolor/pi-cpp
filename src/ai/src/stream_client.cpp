@@ -269,6 +269,7 @@ struct WsLease {
 };
 
 void releaseWsLease(WsLease& lease, bool keep) {
+  if (lease.socket) lease.socket->setCancelCallback(HttpCancelCallback{});
   if (lease.socket && !keep) {
     lease.socket->close();
   }
@@ -416,6 +417,7 @@ WsOutcome runCodexWebSocket(const ProviderConfig& provider, const Model& model,
       outcome.fallback = true;
       return outcome;
     }
+    lease.socket->setCancelCallback(httpOptions.isCancelled);
 
     Json sendBody = fullBody;
     if (useCached && lease.entry && lease.entry->hasContinuation) {

@@ -203,28 +203,9 @@ target_compile_definitions(pi-cpp-ai PRIVATE
   PI_CPP_HAS_LIBJPEG=1
 )
 target_include_directories(pi-cpp-ai PRIVATE ${PI_ZSTD_INCLUDE_DIR})
-# Vendored archives and bare-path system libraries become imported targets so
-# the export set references resolvable names; the package config recreates
-# them on the consumer side (vendored archives are installed alongside the
-# SDK libraries).
-add_library(pi_cpp_extern::simdjson STATIC IMPORTED)
-set_target_properties(pi_cpp_extern::simdjson PROPERTIES
-  IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/libpi_simdjson.a"
-  INTERFACE_INCLUDE_DIRECTORIES "${pi_simdjson_external_SOURCE_DIR}/singleheader")
-add_library(pi_cpp_extern::asio STATIC IMPORTED)
-set_target_properties(pi_cpp_extern::asio PROPERTIES
-  IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/libpi_asio.a"
-  INTERFACE_INCLUDE_DIRECTORIES "${pi_asio_external_SOURCE_DIR}/include")
-add_library(pi_cpp_extern::reproc STATIC IMPORTED)
-set_target_properties(pi_cpp_extern::reproc PROPERTIES
-  IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/third_party/reproc/reproc/lib/libreproc.a"
-  INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/reproc/reproc/include")
-add_library(pi_cpp_extern::reprocpp STATIC IMPORTED)
-set_target_properties(pi_cpp_extern::reprocpp PROPERTIES
-  IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/third_party/reproc/reproc++/lib/libreproc++.a"
-  INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/reproc/reproc++/include")
-# IMPORTED targets carry no build-order edges: keep the vendored archives
-# built before any consumer links them (fresh build trees depend on this).
+# Build trees link the actual vendored targets (multi-platform, multi-config
+# aware). The installed export refers to imported targets recreated by the
+# package config on the consumer side.
 add_dependencies(pi-cpp-ai pi_simdjson pi_asio reproc reproc++)
 if(PI_ZSTD_LIBRARY AND NOT TARGET pi_cpp_extern::zstd)
   add_library(pi_cpp_extern::zstd UNKNOWN IMPORTED)
@@ -235,8 +216,12 @@ if(NOT TARGET pi_cpp_extern::webp)
   add_library(pi_cpp_extern::webp UNKNOWN IMPORTED)
 endif()
 target_link_libraries(pi-cpp-ai
-  PUBLIC pi_cpp_extern::simdjson pi_cpp_extern::asio
-         pi_cpp_extern::reprocpp pi_cpp_extern::reproc
+  PUBLIC $<BUILD_INTERFACE:pi_simdjson> $<BUILD_INTERFACE:pi_asio>
+         $<BUILD_INTERFACE:reproc++> $<BUILD_INTERFACE:reproc>
+         $<INSTALL_INTERFACE:pi_cpp_extern::simdjson>
+         $<INSTALL_INTERFACE:pi_cpp_extern::asio>
+         $<INSTALL_INTERFACE:pi_cpp_extern::reprocpp>
+         $<INSTALL_INTERFACE:pi_cpp_extern::reproc>
          CURL::libcurl Threads::Threads
   pi_cpp_extern::zstd PNG::PNG JPEG::JPEG
 )
@@ -334,7 +319,10 @@ target_include_directories(pi-cpp-tools
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/tools/include>
          $<INSTALL_INTERFACE:include>)
 target_link_libraries(pi-cpp-tools
-  PUBLIC pi-cpp-agent pi_cpp_extern::reprocpp pi_cpp_extern::reproc)
+  PUBLIC pi-cpp-agent
+         $<BUILD_INTERFACE:reproc++> $<BUILD_INTERFACE:reproc>
+         $<INSTALL_INTERFACE:pi_cpp_extern::reprocpp>
+         $<INSTALL_INTERFACE:pi_cpp_extern::reproc>)
 add_dependencies(pi-cpp-tools reproc reproc++)
 
 add_library(pi-cpp-session STATIC
@@ -437,12 +425,8 @@ install(TARGETS pi-cpp-ai pi-cpp-agent pi-cpp-tools pi-cpp-session
 install(TARGETS pi-cpp-runtime
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(FILES
-  ${CMAKE_BINARY_DIR}/libpi_simdjson.a
-  ${CMAKE_BINARY_DIR}/libpi_asio.a
-  ${CMAKE_BINARY_DIR}/third_party/reproc/reproc/lib/libreproc.a
-  ${CMAKE_BINARY_DIR}/third_party/reproc/reproc++/lib/libreproc++.a
-  DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(TARGETS pi_simdjson pi_asio reproc reproc++
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 foreach(_layer ai agent tools session runtime)
   install(DIRECTORY src/${_layer}/include/
           DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}

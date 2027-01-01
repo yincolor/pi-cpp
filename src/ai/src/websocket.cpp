@@ -182,6 +182,10 @@ bool WebSocketClient::sendText(const std::string& text, std::string* error) {
   return true;
 }
 
+void WebSocketClient::setCancelCallback(HttpCancelCallback callback) {
+  if (impl_) impl_->isCancelled = std::move(callback);
+}
+
 WebSocketClient::RecvResult WebSocketClient::recvText(std::string* message, std::string* error,
                                                       bool* timedOut) {
   if (timedOut) *timedOut = false;
@@ -290,6 +294,7 @@ bool WebSocketClient::sendText(const std::string&, std::string* error) {
   if (error) *error = "libcurl WebSocket support is unavailable";
   return false;
 }
+void WebSocketClient::setCancelCallback(HttpCancelCallback) {}
 WebSocketClient::RecvResult WebSocketClient::recvText(std::string*, std::string* error, bool*) {
   if (error) *error = "libcurl WebSocket support is unavailable";
   return RecvResult::Error;
