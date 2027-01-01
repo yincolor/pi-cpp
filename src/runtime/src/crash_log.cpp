@@ -192,7 +192,11 @@ SignalState g_signal;
 
 std::atomic<bool> g_handlersInstalled{false};
 
+#ifdef _WIN32
+volatile sig_atomic_t g_inSignalHandler = 0;
+#else
 volatile std::sig_atomic_t g_inSignalHandler = 0;
+#endif
 
 void appendRecordDirect(const CrashRecord& record, const std::string& path) {
   auto records = readCrashLog(path);
