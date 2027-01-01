@@ -38,6 +38,9 @@ std::string trimCopy(const std::string& value) {
 bool isBlank(const std::string& value) { return trimCopy(value).empty(); }
 
 bool modelSupportsImages(const Model& model) {
+  for (const auto& item : model.input) {
+    if (item == "image") return true;
+  }
   if (const Json* input = model.raw.find("input"); input && input->isArray()) {
     for (const auto& item : input->asArray()) {
       if (item.isString() && item.asString() == "image") return true;
@@ -799,8 +802,32 @@ PreparedRequest MistralConversationsAdapter::buildRequest(const ProviderConfig& 
     return value;
   };
   Json modelHeaderMap = Json::object();
-  for (const auto& header : model.headers) {
-    modelHeaderMap.set(header.first, resolveHeader(header.first, header.second));
+  const Json* rawModelHeaders = model.raw.isObject() ? model.raw.find("headers") : nullptr;
+  if (rawModelHeaders && rawModelHeaders->isObject()) {
+    for (const auto& kv : rawModelHeaders->asObject()) {
+      if (kv.second.isNull()) {
+        modelHeaderMap.set(kv.first, Json());
+      } else if (kv.second.isString()) {
+        modelHeaderMap.set(kv.first, resolveHeader(kv.first, kv.second.asString()));
+      }
+    }
+    for (const auto& header : model.headers) {
+      bool present = false;
+      const std::string lower = toLowerAscii(header.first);
+      for (const auto& kv : rawModelHeaders->asObject()) {
+        if (toLowerAscii(kv.first) == lower) {
+          present = true;
+          break;
+        }
+      }
+      if (!present) {
+        modelHeaderMap.set(header.first, resolveHeader(header.first, header.second));
+      }
+    }
+  } else {
+    for (const auto& header : model.headers) {
+      modelHeaderMap.set(header.first, resolveHeader(header.first, header.second));
+    }
   }
   applyHeaderMap(prepared.headers, &modelHeaderMap, &overridden);
   // Provider headers (resolved config values) overlay defaults/model headers.

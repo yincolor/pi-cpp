@@ -27,6 +27,7 @@
 
 #include "config.hpp"
 #include "keybindings.hpp"
+#include "pi/runtime/crash_log.hpp"
 #include "pi_ext/pi_ext_host.hpp"
 #include "auth_cli.hpp"
 #include "file_args.hpp"
@@ -525,10 +526,19 @@ class RpcServer {
     }
     rebuildPromptHistory();
     refreshPiExtSnapshot();
-    emitProjectTrustEvent();
+    // Order matters: `project_trust` handlers may await UI dialogs
+    // (ctx.ui.select) that only the command loop can answer, while every
+    // synchronous dispatch below (session_start hook, resource discovery)
+    // parks the command loop until the extension loop is free. If the trust
+    // event were posted before them, its pending UI dialog would deadlock
+    // against those dispatches. Post the trust event after all startup
+    // synchronous dispatches, once the command loop is about to go live
+    // (shutdown's uiShuttingDown_ plus the event await timeout remain the
+    // fallbacks for unanswered dialogs).
     emitSessionLifecycle("session_start", "startup");
     extendResourcesFromExtensions("startup");
     refreshPiExtSnapshot();
+    emitProjectTrustEvent();
     cacheWarmingMode_ = config_.cacheWarming;
     startCacheWarmingThread();
   }
@@ -2177,8 +2187,8 @@ class RpcServer {
         }
         newModel.provider = newProvider->id;
         if (newModel.baseUrl.empty()) newModel.baseUrl = newProvider->baseUrl;
-        agent_->setModel(*newProvider, newModel);
-        config_.provider = *newProvider;
+        agent_->setModel(pi::ai::copyProviderMetadata(*newProvider), newModel);
+        config_.provider = pi::ai::copyProviderMetadata(*newProvider);
         config_.model = newModel;
         config_.hasModel = true;
       }
@@ -2242,8 +2252,10 @@ class RpcServer {
         sessionSystemPersisted_ = true;
       }
       refreshPiExtSnapshot();
-      emitProjectTrustEvent();
       emitSessionLifecycle("session_start", "reload");
+      // Same ordering rule as startup: the trust event can await UI dialogs,
+      // so it must come after every synchronous extension dispatch above.
+      emitProjectTrustEvent();
     }
     (void)previousConfig;
     return true;
@@ -11005,6 +11017,16 @@ int runListModelsCli(const detail::CliOptions& options) {
 }  // namespace
 
 int runCli(int argc, char** argv) {
+  // Upstream parity: install top-level crash handlers and surface an
+  // un-notified crash from the previous run before any mode starts.
+  installCrashHandlers();
+  {
+    pi::runtime::CrashRecord previousCrash;
+    if (takeUnnotifiedCrash(&previousCrash)) {
+      std::cerr << "pi-cpp: previous run crashed (" << previousCrash.kind
+                << "): " << previousCrash.message << "\n";
+    }
+  }
   // `--offline` is taken in every mode before anything can start a network
   // operation (upstream main() does the same): it is the PI_OFFLINE switch plus
   // the version-check opt-out.

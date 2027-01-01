@@ -91,23 +91,9 @@ Json usageToJson(const Usage& usage) {
 
 namespace {
 
-void setIfMissing(Json& object, const char* key, Json value) {
-  if (!object.has(key)) object.set(key, std::move(value));
-}
-
 Json arrayOfStrings(const std::vector<std::string>& values) {
   Json out = Json::array();
   for (const auto& value : values) out.push(std::string(value));
-  return out;
-}
-
-Json costToJson(const ModelCost& cost) {
-  Json out = Json::object();
-  out.set("input", cost.input);
-  out.set("output", cost.output);
-  out.set("cacheRead", cost.cacheRead);
-  out.set("cacheWrite", cost.cacheWrite);
-  if (cost.imageOutput) out.set("imageOutput", *cost.imageOutput);
   return out;
 }
 
@@ -155,20 +141,39 @@ Model parseModel(const Json& entry, const std::string& providerId,
       model.cost.imageOutput = imageOutput->asDouble();
     }
   }
-  Json raw = entry;
-  setIfMissing(raw, "id", Json(model.id));
-  setIfMissing(raw, "name", Json(model.name));
-  setIfMissing(raw, "type", Json(model.type));
-  setIfMissing(raw, "provider", Json(model.provider));
-  if (!raw.has("api") && !model.api.empty()) raw.set("api", model.api);
-  if (!raw.has("baseUrl") && !model.baseUrl.empty()) raw.set("baseUrl", model.baseUrl);
-  setIfMissing(raw, "reasoning", Json(model.reasoning));
-  setIfMissing(raw, "input", arrayOfStrings(model.input));
-  if (!raw.has("output") && model.type == "image") raw.set("output", arrayOfStrings(model.output));
-  if (!raw.has("cost")) raw.set("cost", costToJson(model.cost));
-  setIfMissing(raw, "contextWindow", Json(model.contextWindow));
-  setIfMissing(raw, "maxTokens", Json(model.maxTokens));
+  Json raw = Json::object();
+  if (entry.isObject()) {
+    for (const auto& kv : entry.asObject()) {
+      const std::string& key = kv.first;
+      if (key == "id" || key == "name" || key == "api" || key == "provider" ||
+          key == "type" || key == "reasoning" || key == "contextWindow" ||
+          key == "maxTokens" || key == "input") {
+        continue;
+      }
+      if (key == "cost") {
+        if (kv.second.isObject()) {
+          Json extra = Json::object();
+          for (const auto& costKv : kv.second.asObject()) {
+            if (costKv.first == "input" || costKv.first == "output" ||
+                costKv.first == "cacheRead" || costKv.first == "cacheWrite" ||
+                costKv.first == "imageOutput") {
+              continue;
+            }
+            extra.set(costKv.first, costKv.second);
+          }
+          if (!extra.asObject().empty()) raw.set("cost", std::move(extra));
+        }
+        continue;
+      }
+      raw.set(key, kv.second);
+    }
+  }
+  if (!raw.has("baseUrl") && !model.baseUrl.empty()) raw.set("baseUrl", Json(model.baseUrl));
+  if (!raw.has("output") && model.type == "image") {
+    raw.set("output", arrayOfStrings(model.output));
+  }
   model.raw = std::move(raw);
+  model.rawCompact = true;
   return model;
 }
 
@@ -247,6 +252,85 @@ Model modelFromJsonEntry(const Json& entry, const std::string& providerId,
                          const std::string& defaultApi,
                          const std::string& defaultBaseUrl) {
   return parseModel(entry, providerId, defaultApi, defaultBaseUrl);
+}
+
+Json modelToFullJson(const Model& model) {
+  if (!model.rawCompact && model.raw.isObject()) {
+    Json out = model.raw;
+    auto ensure = [&](const char* key, Json value) {
+      if (!out.has(key)) out.set(key, std::move(value));
+    };
+    ensure("id", Json(model.id));
+    ensure("name", Json(model.name.empty() ? model.id : model.name));
+    ensure("api", Json(model.api));
+    if (!out.has("baseUrl") && !model.baseUrl.empty()) out.set("baseUrl", Json(model.baseUrl));
+    ensure("provider", Json(model.provider));
+    ensure("reasoning", Json(model.reasoning));
+    ensure("input", arrayOfStrings(model.input));
+    if (!out.has("cost")) {
+      Json cost = Json::object();
+      cost.set("input", model.cost.input);
+      cost.set("output", model.cost.output);
+      cost.set("cacheRead", model.cost.cacheRead);
+      cost.set("cacheWrite", model.cost.cacheWrite);
+      if (model.cost.imageOutput) cost.set("imageOutput", *model.cost.imageOutput);
+      out.set("cost", std::move(cost));
+    }
+    ensure("contextWindow", Json(model.contextWindow));
+    ensure("maxTokens", Json(model.maxTokens));
+    ensure("type", Json(model.type.empty() ? "chat" : model.type));
+    return out;
+  }
+  Json out = Json::object();
+  out.set("id", Json(model.id));
+  out.set("name", Json(model.name.empty() ? model.id : model.name));
+  out.set("api", Json(model.api));
+  out.set("provider", Json(model.provider));
+  if (!model.baseUrl.empty()) out.set("baseUrl", Json(model.baseUrl));
+  out.set("input", arrayOfStrings(model.input));
+  Json cost = Json::object();
+  cost.set("input", model.cost.input);
+  cost.set("output", model.cost.output);
+  cost.set("cacheRead", model.cost.cacheRead);
+  cost.set("cacheWrite", model.cost.cacheWrite);
+  if (model.cost.imageOutput) cost.set("imageOutput", *model.cost.imageOutput);
+  if (model.raw.isObject()) {
+    if (const Json* extraCost = model.raw.find("cost"); extraCost && extraCost->isObject()) {
+      for (const auto& kv : extraCost->asObject()) {
+        if (!cost.has(kv.first)) cost.set(kv.first, kv.second);
+      }
+    }
+  }
+  out.set("cost", std::move(cost));
+  out.set("type", Json(model.type.empty() ? "chat" : model.type));
+  out.set("contextWindow", Json(model.contextWindow));
+  out.set("reasoning", Json(model.reasoning));
+  out.set("maxTokens", Json(model.maxTokens));
+  if (model.raw.isObject()) {
+    for (const auto& kv : model.raw.asObject()) {
+      if (kv.first == "cost" || kv.first == "baseUrl") continue;
+      out.set(kv.first, kv.second);
+    }
+  }
+  if (!out.has("baseUrl") && !model.baseUrl.empty()) out.set("baseUrl", Json(model.baseUrl));
+  return out;
+}
+
+ProviderConfig copyProviderMetadata(const ProviderConfig& provider) {
+  ProviderConfig out;
+  out.id = provider.id;
+  out.name = provider.name;
+  out.baseUrl = provider.baseUrl;
+  out.api = provider.api;
+  out.apiKey = provider.apiKey;
+  out.apiKeyUncached = provider.apiKeyUncached;
+  out.authScheme = provider.authScheme;
+  out.headers = provider.headers;
+  out.env = provider.env;
+  out.suppressedHeaders = provider.suppressedHeaders;
+  out.builtin = provider.builtin;
+  out.available = provider.available;
+  return out;
 }
 
 ProviderConfig providerFromJson(const std::string& id, const Json& entry) {
@@ -347,14 +431,14 @@ void ModelRegistry::applyModelsJsonProvider(const std::string& id, const Json& e
   if (hasBaseUrl && !radiusOAuth) {
     for (auto& model : provider.models) {
       model.baseUrl = provider.baseUrl;
-      Json raw = model.raw;
+      Json raw = model.rawCompact ? modelToFullJson(model) : model.raw;
       raw.set("baseUrl", provider.baseUrl);
       model = parseModel(raw, id, provider.api, provider.baseUrl);
     }
   }
   if (providerCompat.isObject()) {
     for (auto& model : provider.models) {
-      Json raw = model.raw;
+      Json raw = model.rawCompact ? modelToFullJson(model) : model.raw;
       const Json* existing = raw.find("compat");
       raw.set("compat", mergeProviderCompat(existing ? *existing : Json(), providerCompat));
       model = parseModel(raw, id, provider.api, provider.baseUrl);
@@ -440,7 +524,7 @@ void ModelRegistry::applyModelsJsonProvider(const std::string& id, const Json& e
     if (!map) continue;
     const Json* overrideEntry = map->find(model.id);
     if (!overrideEntry || !overrideEntry->isObject()) continue;
-    Json merged = model.raw;
+    Json merged = model.rawCompact ? modelToFullJson(model) : model.raw;
     for (const auto& kv : overrideEntry->asObject()) {
       if (kv.first == "cost" || kv.first == "inputLimits" || kv.first == "compat" ||
           kv.first == "thinkingLevelMap" || kv.first == "promptCache" ||
@@ -471,8 +555,13 @@ void ModelRegistry::applyModelsJsonProvider(const std::string& id, const Json& e
 }
 
 void ModelRegistry::addProvider(ProviderConfig provider) {
+  addSharedProvider(std::make_shared<const ProviderConfig>(std::move(provider)));
+}
+
+void ModelRegistry::addSharedProvider(std::shared_ptr<const ProviderConfig> provider) {
+  if (!provider) return;
   for (auto& existing : providers_) {
-    if (existing.id == provider.id) {
+    if (existing && existing->id == provider->id) {
       existing = std::move(provider);
       return;
     }
@@ -486,15 +575,16 @@ bool ModelRegistry::hasProvider(const std::string& id) const {
 
 const ProviderConfig* ModelRegistry::findProvider(const std::string& id) const {
   for (const auto& provider : providers_) {
-    if (provider.id == id) return &provider;
+    if (provider && provider->id == id) return provider.get();
   }
   return nullptr;
 }
 
 const ProviderConfig* ModelRegistry::findProviderForModel(const std::string& modelId) const {
   for (const auto& provider : providers_) {
-    for (const auto& model : provider.models) {
-      if (model.id == modelId) return &provider;
+    if (!provider) continue;
+    for (const auto& model : provider->models) {
+      if (model.id == modelId) return provider.get();
     }
   }
   return nullptr;
@@ -528,7 +618,8 @@ std::vector<const Model*> ModelRegistry::modelsForProvider(const std::string& pr
 std::vector<const Model*> ModelRegistry::chatModels() const {
   std::vector<const Model*> result;
   for (const auto& provider : providers_) {
-    for (const auto& model : provider.models) {
+    if (!provider) continue;
+    for (const auto& model : provider->models) {
       if (model.type == "chat") result.push_back(&model);
     }
   }
@@ -538,7 +629,8 @@ std::vector<const Model*> ModelRegistry::chatModels() const {
 std::vector<const Model*> ModelRegistry::allModels() const {
   std::vector<const Model*> result;
   for (const auto& provider : providers_) {
-    for (const auto& model : provider.models) {
+    if (!provider) continue;
+    for (const auto& model : provider->models) {
       result.push_back(&model);
     }
   }
@@ -548,7 +640,7 @@ std::vector<const Model*> ModelRegistry::allModels() const {
 std::vector<std::string> ModelRegistry::providerIds() const {
   std::vector<std::string> ids;
   for (const auto& provider : providers_) {
-    ids.push_back(provider.id);
+    if (provider) ids.push_back(provider->id);
   }
   return ids;
 }

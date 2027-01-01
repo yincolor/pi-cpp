@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -11,6 +12,7 @@
 #include "pi/agent/agent.hpp"
 #include "pi/ai/pi_ai.hpp"
 #include "pi/runtime/auth.hpp"
+#include "pi/runtime/crash_log.hpp"
 #include "pi/runtime/runtime.hpp"
 #include "pi/session/session.hpp"
 #include "pi/tools/tools.hpp"
@@ -264,6 +266,67 @@ void testModelCatalogAndOverrides(bool* ok) {
   fs::current_path(previousCwd, ec);
   testSetEnv("HOME", previousHome.c_str());
   fs::remove_all(temp, ec);
+}
+
+
+static void testCrashLogRoundTrip(bool* ok) {
+  namespace fs = std::filesystem;
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const fs::path temp = fs::temp_directory_path() /
+                        ("pi-cpp-crash-test-" + std::to_string(stamp));
+  std::error_code ec;
+  fs::create_directories(temp, ec);
+  const std::string path = (temp / "crashes.json").string();
+
+  pi::runtime::CrashRecord record;
+  record.timestamp = "2027-01-01T00:00:00Z";
+  record.version = "test";
+  record.kind = "uncaught_exception";
+  record.message = "boom \"quoted\" \\ escape\nnewline";
+  record.cwd = temp.string();
+  pi::runtime::appendCrashRecord(record, path);
+
+  auto records = pi::runtime::readCrashLog(path);
+  bool local = records.size() == 1 && records[0].message == record.message &&
+               records[0].kind == "uncaught_exception" && !records[0].notified &&
+               records[0].timestamp == "2027-01-01T00:00:00Z";
+
+  pi::runtime::CrashRecord taken;
+  local = local && pi::runtime::takeUnnotifiedCrash(&taken, path);
+  local = local && taken.notified && taken.message == record.message;
+  local = local && !pi::runtime::takeUnnotifiedCrash(&taken, path);
+  records = pi::runtime::readCrashLog(path);
+  local = local && records.size() == 1 && records[0].notified;
+
+  // Trim to the newest 5 records and drop entries older than 7 days.
+  for (int i = 0; i < 8; ++i) {
+    pi::runtime::CrashRecord extra;
+    char ts[32];
+    std::snprintf(ts, sizeof(ts), "2027-01-01T00:%02d:00Z", i);
+    extra.timestamp = ts;
+    extra.version = "test";
+    extra.kind = "signal:SIGSEGV";
+    extra.message = "crash-" + std::to_string(i);
+    pi::runtime::appendCrashRecord(extra, path);
+  }
+  records = pi::runtime::readCrashLog(path);
+  local = local && records.size() == 5;
+  local = local && records.front().message == "crash-3" &&
+          records.back().message == "crash-7";
+
+  pi::runtime::CrashRecord expired;
+  expired.timestamp = "2020-01-01T00:00:00Z";
+  expired.version = "test";
+  expired.kind = "uncaught_exception";
+  expired.message = "ancient";
+  pi::runtime::appendCrashRecord(expired, path);
+  records = pi::runtime::readCrashLog(path);
+  local = local && records.size() == 5 && records.front().message != "ancient";
+
+  pi::runtime::clearCrashLog(path);
+  local = local && pi::runtime::readCrashLog(path).empty();
+  fs::remove_all(temp, ec);
+  *ok = *ok && local;
 }
 
 int main() {
@@ -754,6 +817,7 @@ int main() {
 
   testSettingsKeysParsing(&ok);
   testModelCatalogAndOverrides(&ok);
+  testCrashLogRoundTrip(&ok);
 
   if (ok) {
     std::cout << "core layer/asio tests passed\n";

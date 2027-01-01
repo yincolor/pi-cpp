@@ -10,6 +10,12 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 option(PI_CPP_BUILD_TESTS "Build pi-cpp tests" ON)
+# Sanitizer build (GCC/Clang): -DPI_CPP_SANITIZE=address,undefined
+set(PI_CPP_SANITIZE "" CACHE STRING "Enable sanitizers (e.g. address,undefined)")
+if(PI_CPP_SANITIZE AND NOT MSVC)
+  add_compile_options(-fsanitize=${PI_CPP_SANITIZE} -fno-omit-frame-pointer -g1)
+  add_link_options(-fsanitize=${PI_CPP_SANITIZE})
+endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Debug CACHE STRING "" FORCE)
@@ -187,7 +193,9 @@ add_library(pi-cpp-ai STATIC
   src/ai/src/zstd.cpp
   src/ai/src/identity.cpp
 )
-target_include_directories(pi-cpp-ai PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/ai/include)
+target_include_directories(pi-cpp-ai
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/ai/include>
+         $<INSTALL_INTERFACE:include>)
 target_compile_definitions(pi-cpp-ai PRIVATE
   PI_CPP_HAS_OPENSSL=1
   PI_CPP_HAS_ZSTD=1
@@ -195,9 +203,42 @@ target_compile_definitions(pi-cpp-ai PRIVATE
   PI_CPP_HAS_LIBJPEG=1
 )
 target_include_directories(pi-cpp-ai PRIVATE ${PI_ZSTD_INCLUDE_DIR})
+# Vendored archives and bare-path system libraries become imported targets so
+# the export set references resolvable names; the package config recreates
+# them on the consumer side (vendored archives are installed alongside the
+# SDK libraries).
+add_library(pi_cpp_extern::simdjson STATIC IMPORTED)
+set_target_properties(pi_cpp_extern::simdjson PROPERTIES
+  IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/libpi_simdjson.a"
+  INTERFACE_INCLUDE_DIRECTORIES "${pi_simdjson_external_SOURCE_DIR}/singleheader")
+add_library(pi_cpp_extern::asio STATIC IMPORTED)
+set_target_properties(pi_cpp_extern::asio PROPERTIES
+  IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/libpi_asio.a"
+  INTERFACE_INCLUDE_DIRECTORIES "${pi_asio_external_SOURCE_DIR}/include")
+add_library(pi_cpp_extern::reproc STATIC IMPORTED)
+set_target_properties(pi_cpp_extern::reproc PROPERTIES
+  IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/third_party/reproc/reproc/lib/libreproc.a"
+  INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/reproc/reproc/include")
+add_library(pi_cpp_extern::reprocpp STATIC IMPORTED)
+set_target_properties(pi_cpp_extern::reprocpp PROPERTIES
+  IMPORTED_LOCATION "${CMAKE_BINARY_DIR}/third_party/reproc/reproc++/lib/libreproc++.a"
+  INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/reproc/reproc++/include")
+# IMPORTED targets carry no build-order edges: keep the vendored archives
+# built before any consumer links them (fresh build trees depend on this).
+add_dependencies(pi-cpp-ai pi_simdjson pi_asio reproc reproc++)
+if(PI_ZSTD_LIBRARY AND NOT TARGET pi_cpp_extern::zstd)
+  add_library(pi_cpp_extern::zstd UNKNOWN IMPORTED)
+  set_target_properties(pi_cpp_extern::zstd PROPERTIES
+    IMPORTED_LOCATION "${PI_ZSTD_LIBRARY}")
+endif()
+if(NOT TARGET pi_cpp_extern::webp)
+  add_library(pi_cpp_extern::webp UNKNOWN IMPORTED)
+endif()
 target_link_libraries(pi-cpp-ai
-  PUBLIC pi_simdjson pi_asio reproc reproc++ CURL::libcurl Threads::Threads
-  ${PI_ZSTD_LIBRARY} PNG::PNG JPEG::JPEG
+  PUBLIC pi_cpp_extern::simdjson pi_cpp_extern::asio
+         pi_cpp_extern::reprocpp pi_cpp_extern::reproc
+         CURL::libcurl Threads::Threads
+  pi_cpp_extern::zstd PNG::PNG JPEG::JPEG
 )
 target_link_libraries(pi-cpp-ai PRIVATE OpenSSL::Crypto)
 find_path(PI_WEBP_INCLUDE_DIR webp/decode.h)
@@ -205,7 +246,9 @@ find_library(PI_WEBP_LIBRARY NAMES webp)
 if(PI_WEBP_INCLUDE_DIR AND PI_WEBP_LIBRARY)
   target_compile_definitions(pi-cpp-ai PRIVATE PI_CPP_HAS_LIBWEBP=1)
   target_include_directories(pi-cpp-ai PRIVATE ${PI_WEBP_INCLUDE_DIR})
-  target_link_libraries(pi-cpp-ai PUBLIC ${PI_WEBP_LIBRARY})
+  set_target_properties(pi_cpp_extern::webp PROPERTIES
+    IMPORTED_LOCATION "${PI_WEBP_LIBRARY}")
+  target_link_libraries(pi-cpp-ai PUBLIC pi_cpp_extern::webp)
 endif()
 
 # Generate the embedded changelog/version header from the packaged CHANGELOG.md.
@@ -272,7 +315,9 @@ add_library(pi-cpp-agent STATIC
   src/agent/src/nested_tool_calls.cpp
   src/agent/src/agent.cpp
 )
-target_include_directories(pi-cpp-agent PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/agent/include)
+target_include_directories(pi-cpp-agent
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/agent/include>
+         $<INSTALL_INTERFACE:include>)
 target_link_libraries(pi-cpp-agent PUBLIC pi-cpp-ai)
 
 add_library(pi-cpp-tools STATIC
@@ -285,8 +330,12 @@ add_library(pi-cpp-tools STATIC
   src/tools/src/bash_command.cpp
   src/tools/src/search.cpp
 )
-target_include_directories(pi-cpp-tools PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/tools/include)
-target_link_libraries(pi-cpp-tools PUBLIC pi-cpp-agent reproc reproc++)
+target_include_directories(pi-cpp-tools
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/tools/include>
+         $<INSTALL_INTERFACE:include>)
+target_link_libraries(pi-cpp-tools
+  PUBLIC pi-cpp-agent pi_cpp_extern::reprocpp pi_cpp_extern::reproc)
+add_dependencies(pi-cpp-tools reproc reproc++)
 
 add_library(pi-cpp-session STATIC
   src/session/src/session.cpp
@@ -296,7 +345,9 @@ add_library(pi-cpp-session STATIC
   src/session/src/prompt_templates.cpp
   src/session/src/prompt_history.cpp
 )
-target_include_directories(pi-cpp-session PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/session/include)
+target_include_directories(pi-cpp-session
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/session/include>
+         $<INSTALL_INTERFACE:include>)
 target_link_libraries(pi-cpp-session PUBLIC pi-cpp-agent)
 
 # ---------------------------------------------------------------------------
@@ -310,6 +361,7 @@ else()
 endif()
 
 add_library(pi-cpp-runtime STATIC
+  src/runtime/src/crash_log.cpp
   src/runtime/src/auth.cpp
   src/runtime/src/oauth_flows.cpp
   src/runtime/src/auth_cli.cpp
@@ -344,7 +396,10 @@ add_library(pi-cpp-runtime STATIC
   third_party/md4c/src/md4c.c
   third_party/md4c/src/entity.c
 )
-target_include_directories(pi-cpp-runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src ${CMAKE_BINARY_DIR})
+target_include_directories(pi-cpp-runtime
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include>
+         $<INSTALL_INTERFACE:include>
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src ${CMAKE_BINARY_DIR})
 add_dependencies(pi-cpp-runtime pi-cpp-changelog-header)
 target_link_libraries(pi-cpp-runtime PUBLIC pi-cpp-session pi-cpp-tools pi-cpp-js pi-cpp-ai)
 target_link_libraries(pi-cpp-runtime PRIVATE pi_sqlite3)
@@ -369,6 +424,100 @@ add_custom_command(TARGET pi-cpp POST_BUILD
   COMMENT "Copying pi-cpp binary to pi-cpp-runtime alias"
 )
 install(TARGETS pi-cpp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# --- C++ SDK install/export (docs/sdk.md five-layer face) ------------------
+# Public headers, static libraries and a find_package(pi-cpp) config for
+# out-of-tree consumers. Vendored (FetchContent) dependencies are
+# BUILD_INTERFACE-only: consumers link the system libraries below directly
+# (see pi-cpp.pc).
+install(TARGETS pi-cpp-ai pi-cpp-agent pi-cpp-tools pi-cpp-session
+        EXPORT pi-cpp-targets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(TARGETS pi-cpp-runtime
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES
+  ${CMAKE_BINARY_DIR}/libpi_simdjson.a
+  ${CMAKE_BINARY_DIR}/libpi_asio.a
+  ${CMAKE_BINARY_DIR}/third_party/reproc/reproc/lib/libreproc.a
+  ${CMAKE_BINARY_DIR}/third_party/reproc/reproc++/lib/libreproc++.a
+  DESTINATION ${CMAKE_INSTALL_LIBDIR})
+foreach(_layer ai agent tools session runtime)
+  install(DIRECTORY src/${_layer}/include/
+          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+          FILES_MATCHING PATTERN "*.hpp")
+endforeach()
+install(EXPORT pi-cpp-targets
+        FILE pi-cpp-targets.cmake
+        NAMESPACE pi-cpp::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/pi-cpp)
+include(CMakePackageConfigHelpers)
+write_basic_package_version_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/pi-cpp-config-version.cmake
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/pi-cpp-config.cmake.in [[
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+find_dependency(CURL)
+find_dependency(OpenSSL)
+find_dependency(PNG QUIET)
+find_dependency(JPEG QUIET)
+# Recreate the imported targets referenced by the exported libraries.
+find_library(PI_CPP_ZSTD_LIBRARY NAMES zstd)
+if(PI_CPP_ZSTD_LIBRARY AND NOT TARGET pi_cpp_extern::zstd)
+  add_library(pi_cpp_extern::zstd UNKNOWN IMPORTED)
+  set_target_properties(pi_cpp_extern::zstd PROPERTIES
+    IMPORTED_LOCATION "${PI_CPP_ZSTD_LIBRARY}")
+endif()
+find_library(PI_CPP_WEBP_LIBRARY NAMES webp)
+if(PI_CPP_WEBP_LIBRARY AND NOT TARGET pi_cpp_extern::webp)
+  add_library(pi_cpp_extern::webp UNKNOWN IMPORTED)
+  set_target_properties(pi_cpp_extern::webp PROPERTIES
+    IMPORTED_LOCATION "${PI_CPP_WEBP_LIBRARY}")
+endif()
+foreach(_vendored simdjson asio)
+  find_library(PI_CPP_${_vendored}_LIBRARY NAMES pi_${_vendored}
+               PATHS "${PACKAGE_PREFIX_DIR}/lib" NO_DEFAULT_PATH)
+  if(PI_CPP_${_vendored}_LIBRARY AND NOT TARGET pi_cpp_extern::${_vendored})
+    add_library(pi_cpp_extern::${_vendored} STATIC IMPORTED)
+    set_target_properties(pi_cpp_extern::${_vendored} PROPERTIES
+      IMPORTED_LOCATION "${PI_CPP_${_vendored}_LIBRARY}")
+  endif()
+endforeach()
+foreach(_vendored reproc reprocpp)
+  set(_libname "reproc")
+  if(_vendored STREQUAL "reprocpp")
+    set(_libname "reproc++")
+  endif()
+  find_library(PI_CPP_${_vendored}_LIBRARY NAMES ${_libname}
+               PATHS "${PACKAGE_PREFIX_DIR}/lib" NO_DEFAULT_PATH)
+  if(PI_CPP_${_vendored}_LIBRARY AND NOT TARGET pi_cpp_extern::${_vendored})
+    add_library(pi_cpp_extern::${_vendored} STATIC IMPORTED)
+    set_target_properties(pi_cpp_extern::${_vendored} PROPERTIES
+      IMPORTED_LOCATION "${PI_CPP_${_vendored}_LIBRARY}")
+  endif()
+endforeach()
+include("${CMAKE_CURRENT_LIST_DIR}/pi-cpp-targets.cmake")
+check_required_components(pi-cpp)
+]])
+configure_package_config_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/pi-cpp-config.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/pi-cpp-config.cmake
+  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/pi-cpp)
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/pi-cpp-config.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/pi-cpp-config-version.cmake
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/pi-cpp)
+# pkg-config face for non-CMake consumers: transitive system link flags for
+# the SDK libraries (vendored deps are static-linked into the archives).
+set(PI_CPP_PC_REQUIRES "libcurl libpng libjpeg zlib")
+set(PI_CPP_PC_LIBS_PRIVATE "-lzstd -lwebp -lssl -lcrypto -ldl -lpthread")
+configure_file(scripts/pi-cpp.pc.in ${CMAKE_CURRENT_BINARY_DIR}/pi-cpp.pc @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/pi-cpp.pc
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 if(PI_CPP_BUNDLED_FD)
   install(PROGRAMS "${PI_CPP_BUNDLED_FD}" DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/pi-cpp/bin")
 endif()
@@ -457,6 +606,16 @@ if(PI_CPP_BUILD_TESTS)
   if(PI_CPP_BUNDLED_TOOL_OUTPUTS)
     add_dependencies(pi-cpp-test-core pi-cpp-bundled-tools)
   endif()
+  add_executable(pi-cpp-test-catalog tests/test_catalog.cpp)
+  target_link_libraries(pi-cpp-test-catalog PRIVATE pi-cpp-runtime pi-cpp-ai)
+  target_include_directories(pi-cpp-test-catalog PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
+  add_test(NAME catalog COMMAND pi-cpp-test-catalog)
+
+  add_executable(pi-cpp-test-config tests/test_config.cpp)
+  target_link_libraries(pi-cpp-test-config PRIVATE pi-cpp-runtime pi-cpp-ai pi-cpp-agent pi-cpp-tools pi-cpp-session pi_asio)
+  target_include_directories(pi-cpp-test-config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
+  add_test(NAME config COMMAND pi-cpp-test-config)
+
   add_test(NAME core COMMAND pi-cpp-test-core)
 
   add_executable(pi-cpp-test-ai-client tests/test_ai_client.cpp)
@@ -480,7 +639,7 @@ if(PI_CPP_BUILD_TESTS)
   target_link_libraries(pi-cpp-test-session PRIVATE pi-cpp-session)
   add_test(NAME session COMMAND pi-cpp-test-session)
 
-  set_tests_properties(sse js_module js_loop ts_strip keybindings js_runtime agent session core
+  set_tests_properties(sse js_module js_loop ts_strip keybindings js_runtime agent session core catalog config
     PROPERTIES LABELS "portable")
 
   find_package(Python3 COMPONENTS Interpreter)
@@ -489,10 +648,14 @@ if(PI_CPP_BUILD_TESTS)
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mock_http_test.py
               $<TARGET_FILE:pi-cpp-test-ai-client>
               $<TARGET_FILE:pi-cpp-test-agent-http>)
-    set_tests_properties(ai_mock_sse PROPERTIES LABELS "portable")
+    set_tests_properties(ai_mock_sse PROPERTIES LABELS "portable"
+      ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
     add_test(NAME rpc
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/rpc_test.py
               $<TARGET_FILE:pi-cpp>)
+    # Requires a usable /dev/pts (PTY); excluded locally via `ctest -LE pty`
+    # in containers where /dev is overlaid.
+    set_tests_properties(rpc PROPERTIES LABELS "pty")
     add_test(NAME rpc_conformance
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/rpc_conformance.py
               --binary $<TARGET_FILE:pi-cpp>)
@@ -503,8 +666,64 @@ if(PI_CPP_BUILD_TESTS)
               --baseline ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rpc-baseline/default.json
               --pi-cpp-bin $<TARGET_FILE:pi-cpp>)
     set_tests_properties(rpc_upstream_parity PROPERTIES LABELS "portable")
+    add_test(NAME evals
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/evals_test.py
+              $<TARGET_FILE:pi-cpp>)
+    set_tests_properties(evals PROPERTIES LABELS "portable" TIMEOUT 180
+      ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
+    add_test(NAME models_refresh
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models_refresh_test.py
+              $<TARGET_FILE:pi-cpp>)
+    set_tests_properties(models_refresh PROPERTIES LABELS "portable"
+      ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
+    # Local-only regression gates: they scan/load the vendored upstream source
+    # tree (tmp/, not present in CI checkouts) and are registered conditionally.
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/coding-agent/examples/extensions)
+      add_test(NAME smoke_pi_examples
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/smoke_pi_examples.py
+                --pi-cpp $<TARGET_FILE:pi-cpp>
+                --examples-dir ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/coding-agent/examples/extensions
+                --runtime quickjs)
+      set_tests_properties(smoke_pi_examples PROPERTIES LABELS "examples" TIMEOUT 300
+        ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
+    endif()
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0)
+      add_test(NAME audit_pi_ext_exports
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_pi_ext_exports.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/agent
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/ai/src
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/coding-agent/src
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/tui/src
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/mcp/src
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/codemode/src
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/schema/src
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/durable/src
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/telemetry/src
+                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/env/src)
+      set_tests_properties(audit_pi_ext_exports PROPERTIES LABELS "ext_audit" TIMEOUT 180)
+    endif()
   else()
     message(WARNING "Python3 not found; skipping mock SSE integration test")
+  endif()
+
+  find_program(NODE_EXECUTABLE NAMES node nodejs)
+  if(NODE_EXECUTABLE)
+    add_test(NAME mock_remote_mcp_protocol
+      COMMAND ${NODE_EXECUTABLE} --test
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/mock-remote-mcp/test/protocol.test.js)
+    set_tests_properties(mock_remote_mcp_protocol PROPERTIES LABELS "mock_remote_mcp")
+  else()
+    message(STATUS "Node.js not found; skipping mock-remote-mcp protocol test")
+  endif()
+  if(Python3_Interpreter_FOUND AND NODE_EXECUTABLE AND UNIX)
+    add_test(NAME mock_remote_mcp
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mock_remote_mcp_test.py
+              --binary $<TARGET_FILE:pi-cpp>
+              --node ${NODE_EXECUTABLE})
+    set_tests_properties(mock_remote_mcp PROPERTIES LABELS "mock_remote_mcp" TIMEOUT 120
+      ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
+  elseif(Python3_Interpreter_FOUND AND NOT NODE_EXECUTABLE)
+    message(STATUS "Node.js not found; skipping mock-remote-mcp integration test")
   endif()
 endif()
 

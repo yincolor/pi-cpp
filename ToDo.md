@@ -3,9 +3,52 @@
 > Goal 见 `Goal.md`；完成历史见 `Done.md`（追加-only）。
 > **对齐状态与剩余差距的唯一现行来源是 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md)**；
 > 本文件只是会话交接快照，可能滞后于该文档。
-> 基线：构建无告警；`ctest --test-dir build --output-on-failure` **15/15**（sse/js_module/js_loop/ts_strip/keybindings/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc/rpc_conformance/rpc_upstream_parity）；`compare_rpc.py --baseline` 0 diff（离线）。
+> 基线（2027-01-01 更新）：构建无告警；`ctest` **23 项**（CI 注册 21 项：`smoke_pi_examples`/`audit_pi_ext_exports` 仅本地注册）（新增 catalog/config/evals/models_refresh/smoke_pi_examples/audit_pi_ext_exports/mock_remote_mcp_protocol/mock_remote_mcp；当前容器排除 PTY 的 `rpc` 后 21/22，`pi_ext` 为容器 SSL 证书环境受限）；`compare_rpc.py --baseline` 0 diff（离线）。
 > 已知 flaky（已修复）：`rpc_conformance` 的 `06_async_queue_cancel_recovery` 夹具时序竞争已通过轮询等待 + try/except 加固，
 > 全量 ctest 通过。
+
+
+## 最新状态（2027-01-01：内存重构收口 + 死锁修复 + crash-log + SDK 导出 + 测试扩容；后续待办见下）
+
+> 详细实施记录见 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md) 顶部
+> 「2027-01-01」两条实施记录；文档已同步（README/ci/install/sdk/auth/extension-events/
+> ecosystem-cli/node-compat/gap-analysis/CHANGELOG）。
+
+- **已完成**（本轮）：内存重构三阶段收口（RPC 空闲 48.8→26.1MB、list-models 峰值 40→25.7MB，
+  行为不变）；RPC `project_trust` 启动死锁修复（事件移至同步 `session_start` dispatch 之后）；
+  崩溃记录（`crash_log` + `/bug` 打包）；C++ SDK 可安装导出（find_package/pi-cpp.pc/CMakePresets，
+  树外消费已验收）；模型级 `headers` 的 `null` 删除语义；mock-remote-mcp 提取至 `tests/` 并接入
+  ctest（协议 22 条 + 端到端 OAuth）；smoke_pi_examples 补 UI 应答（修复 project-trust 示例挂起）；
+  测试扩至 23 项（新增 catalog/config 单测、evals 行为套件）；CI 新增 sanitizer/coverage/benchmark
+  三个 job。
+- **待办一：CI 首跑确认**。8 项新测试与 3 个新 CI job 的**本地等价运行已全部通过**（2027-01-01：
+  ctest 8/8；UBSan portable 15/15 零 runtime error；coverage 插桩构建+测试 21/22 仅已知 pi_ext
+  SSL 环境项，lcov 汇总步骤待 CI——本地未装；benchmark Release 基线 version 0.036s/17.1MB、
+  list_models 0.085s/24.4MB、rpc_startup 0.068s）。剩余为真实 GitHub Actions runner 首跑：
+  ASan 运行（本地沙箱地址空间受限无法验证）与 lcov 汇总。push 后如失败按 job 日志修正。
+- **待办二（原 #10）：模型目录按需加载**——**重估后暂缓**。收益递减（紧凑目录常驻约 5.8MB、启动
+  约 0.15s；按需化再省约 5MB/50-100ms），而 `ModelRegistry` 裸指针语义需改造（波及 list-models/
+  默认选择/扩展 catalog/凭据解析/reload），中高复杂度。恢复执行前需确认：完整惰性 vs 仅建立
+  分片解析入口（`parseProviderEntry` 已存在），并接受指针稳定性改造范围。
+- **待办三（原 #12）：durable/chord/telemetry 范围决策**——**用户决定暂不做**。待确认问题清单
+  （恢复处理时逐项选择）：
+  1. 总体定位：A 仅扩展兼容（现状）／B 按需原生化／C 全面原生化（不建议）。
+  2. chord 处理：当前 0 支持、依赖它的扩展加载失败；A 保持不做并写入明确不做清单／**B（推荐）
+     最小占位虚拟模块（显式抛错+诊断，半天内）**／C 实现子集（不建议，上游 93k 行）。
+  3. durable 原生引擎：A 不做（shim 维持，宿主仅 session 文件级恢复）／B 最小 C++ durable
+     （session+SQLite 的 persist-before-emit + 重试）／C 完整 harness（不建议）。
+  4. telemetry：**A（推荐）维持虚拟导出 shim**（`stats`/`usage` 已覆盖会话统计）／B 轻量 C++
+     metrics 落盘。
+  5. 终态验收：A 类以"文档声明 + audit CI 守门"为终态是否可接受；B 类用 mock 集成测试 + 新增
+     单测验收（不涉真实接口）。
+  6. 是否有实际使用/计划的扩展包清单，用于针对性本地安装/加载回归。
+- **明确不做（本轮用户决定）**：#11 lint/格式工具链（不引入 clang-format/clang-tidy）；既有
+  `aws_auth.cpp` 的 `%02lld` 截断告警与 `md4c` 两处 `-Wpedantic` 告警（全量重编暴露的历史问题）
+  保持现状。
+- **继续暂缓（不变）**：真实 provider/OAuth/MCP/外部服务实机验收（用户无 API key）；marketplace、
+  远程自更新、Homebrew/npm 分发；macOS CI/安装包；Windows 原生扩展运行时。
+- **环境限制注记**：本地容器 `/dev` 被 tmpfs 覆盖（`rpc` 的 PTY 用例不可用，`ctest -LE pty`）；
+  `pi_ext` 需正常证书环境；代理环境下 CTest 已内置 `NO_PROXY=127.0.0.1,localhost`。
 
 ## 最新状态（2026-12-31 最终收口：CI 全绿 + mock-remote-mcp 验收）
 

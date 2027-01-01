@@ -2536,8 +2536,8 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
   }
 
   // Models: shipped built-in catalog, cached remote catalogs, then models.json.
-  for (const auto& provider : builtinCatalogProviders()) {
-    config.registry.addProvider(provider);
+  for (const auto& provider : builtinCatalogSharedProviders()) {
+    config.registry.addSharedProvider(provider);
   }
   if (fs::path storePath = findFile("models-store.json"); !storePath.empty()) {
     loadModelsStore(storePath, config.registry);
@@ -2735,7 +2735,6 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
 
   for (const auto& id : config.registry.providerIds()) {
     if (const ProviderConfig* provider = config.registry.findProvider(id)) {
-      ProviderConfig resolved = *provider;
       pi::runtime::ResolveOptions resolveOptions;
       resolveOptions.providerKnown = true;
       resolveOptions.configuredApiKey = provider->apiKey;
@@ -2744,41 +2743,81 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
       const pi::runtime::ResolvedCredential credential = pi::runtime::resolveProviderCredential(
           id, authStore, pi::runtime::builtinOAuthFlows(), resolveOptions);
       if (credential.status == pi::runtime::CredentialStatus::Ready) {
-        resolved.available = true;
-        if (credential.isCommand) {
-          resolved.apiKey = provider->apiKey;
-          resolved.apiKeyUncached = true;
-        } else {
-          resolved.apiKey = credential.value;
-          resolved.apiKeyUncached = false;
+        const std::string nextApiKey =
+            credential.isCommand ? provider->apiKey : credential.value;
+        bool changed = !provider->available || provider->apiKey != nextApiKey ||
+                       provider->apiKeyUncached != credential.isCommand;
+        if (!changed && !credential.baseUrl.empty() &&
+            provider->baseUrl != credential.baseUrl) {
+          changed = true;
         }
-        if (!credential.baseUrl.empty()) resolved.baseUrl = credential.baseUrl;
-        if (!credential.authScheme.empty()) resolved.authScheme = credential.authScheme;
-        for (const auto& entry : credential.env) {
-          if (!entry.second.empty()) resolved.env[entry.first] = entry.second;
+        if (!changed && !credential.authScheme.empty() &&
+            provider->authScheme != credential.authScheme) {
+          changed = true;
         }
-        resolved.suppressedHeaders = credential.suppressedHeaders;
-        for (const auto& header : credential.headers) {
-          bool replaced = false;
-          for (auto& existing : resolved.headers) {
-            if (existing.first == header.first) {
-              existing.second = header.second;
-              replaced = true;
+        if (!changed) {
+          for (const auto& entry : credential.env) {
+            if (entry.second.empty()) continue;
+            const auto existing = provider->env.find(entry.first);
+            if (existing == provider->env.end() || existing->second != entry.second) {
+              changed = true;
               break;
             }
           }
-          if (!replaced) resolved.headers.push_back(header);
+        }
+        if (!changed && provider->suppressedHeaders != credential.suppressedHeaders) {
+          changed = true;
+        }
+        if (!changed) {
+          for (const auto& header : credential.headers) {
+            const auto existing = std::find_if(
+                provider->headers.begin(), provider->headers.end(),
+                [&](const auto& item) { return item.first == header.first; });
+            if (existing == provider->headers.end() || existing->second != header.second) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (changed) {
+          ProviderConfig resolved = *provider;
+          resolved.available = true;
+          resolved.apiKey = nextApiKey;
+          resolved.apiKeyUncached = credential.isCommand;
+          if (!credential.baseUrl.empty()) resolved.baseUrl = credential.baseUrl;
+          if (!credential.authScheme.empty()) resolved.authScheme = credential.authScheme;
+          for (const auto& entry : credential.env) {
+            if (!entry.second.empty()) resolved.env[entry.first] = entry.second;
+          }
+          resolved.suppressedHeaders = credential.suppressedHeaders;
+          for (const auto& header : credential.headers) {
+            bool replaced = false;
+            for (auto& existing : resolved.headers) {
+              if (existing.first == header.first) {
+                existing.second = header.second;
+                replaced = true;
+                break;
+              }
+            }
+            if (!replaced) resolved.headers.push_back(header);
+          }
+          config.registry.addProvider(std::move(resolved));
         }
       } else if (credential.status == pi::runtime::CredentialStatus::Invalid) {
-        resolved.apiKey.clear();
         config.authErrors[id] = credential.error.empty()
                                     ? "Authentication credentials for provider \"" + id +
                                           "\" are invalid"
                                     : credential.error;
-      } else {
+        if (!provider->apiKey.empty()) {
+          ProviderConfig resolved = *provider;
+          resolved.apiKey.clear();
+          config.registry.addProvider(std::move(resolved));
+        }
+      } else if (!provider->apiKey.empty()) {
+        ProviderConfig resolved = *provider;
         resolved.apiKey.clear();
+        config.registry.addProvider(std::move(resolved));
       }
-      config.registry.addProvider(std::move(resolved));
     }
   }
 
@@ -2886,7 +2925,7 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     config.model = *selected;
     config.hasModel = true;
     if (const ProviderConfig* provider = config.registry.findProvider(config.model.provider)) {
-      config.provider = *provider;
+      config.provider = pi::ai::copyProviderMetadata(*provider);
     } else {
       config.provider.id = config.model.provider;
       config.provider.api = config.model.api;
@@ -2925,7 +2964,9 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
 }
 
 Json modelToJson(const Model& model) {
-  Json out = model.raw.isObject() ? model.raw : defaultModelJson(model);
+  Json out = model.rawCompact
+                ? pi::ai::modelToFullJson(model)
+                : (model.raw.isObject() ? model.raw : defaultModelJson(model));
   auto ensure = [&](const char* key, Json value) {
     if (!out.has(key)) out.set(key, std::move(value));
   };

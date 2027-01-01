@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <ctime>
 #include <mutex>
+#include <string_view>
 
 namespace pi::runtime::detail {
 
@@ -60,43 +61,264 @@ std::string defaultAuthScheme(const std::string& id, const std::string& api) {
   return "bearer";
 }
 
-CatalogData loadCatalog() {
-  CatalogData data;
-  std::string parseError;
-  pi::ai::Json root = pi::ai::Json::parse(kBuiltinCatalogJson, &parseError);
-  if (!parseError.empty() || !root.isObject()) return data;
-  data.generatedAtMs = parseIso8601Ms(root.stringOr("generatedAt"));
-  const pi::ai::Json* providers = root.find("providers");
-  if (!providers || !providers->isObject()) return data;
-  for (const auto& kv : providers->asObject()) {
-    if (!kv.second.isObject()) continue;
-    const std::string id = kv.first;
-    pi::ai::ProviderConfig provider;
-    provider.id = id;
-    provider.name = kv.second.stringOr("name", id);
-    provider.baseUrl = kv.second.stringOr("baseUrl");
-    provider.builtin = true;
-    provider.available = false;
-    provider.authScheme = defaultAuthScheme(id, "");
-    const std::string defaultModel = kv.second.stringOr("defaultModel");
-    if (!defaultModel.empty()) data.defaults[id] = defaultModel;
-    if (const pi::ai::Json* models = kv.second.find("models");
-        models && models->isArray()) {
-      for (const auto& entry : models->asArray()) {
-        if (!entry.isObject()) continue;
-        pi::ai::Model model = pi::ai::modelFromJsonEntry(
-            entry, id, provider.api, provider.baseUrl);
-        if (model.id.empty()) continue;
-        if (provider.api.empty() && model.type == "chat") provider.api = model.api;
-        if (provider.api.empty()) provider.api = model.api;
-        if (provider.authScheme.empty()) provider.authScheme = defaultAuthScheme(id, provider.api);
-        provider.models.push_back(std::move(model));
+void parseProviderEntry(const std::string& id, const pi::ai::Json& entry, CatalogData& data) {
+  if (!entry.isObject()) return;
+  pi::ai::ProviderConfig provider;
+  provider.id = id;
+  provider.name = entry.stringOr("name", id);
+  provider.baseUrl = entry.stringOr("baseUrl");
+  provider.builtin = true;
+  provider.available = false;
+  provider.authScheme = defaultAuthScheme(id, "");
+  const std::string defaultModel = entry.stringOr("defaultModel");
+  if (!defaultModel.empty()) data.defaults[id] = defaultModel;
+  if (const pi::ai::Json* models = entry.find("models"); models && models->isArray()) {
+    for (const auto& modelEntry : models->asArray()) {
+      if (!modelEntry.isObject()) continue;
+      pi::ai::Model model = pi::ai::modelFromJsonEntry(
+          modelEntry, id, provider.api, provider.baseUrl);
+      if (model.id.empty()) continue;
+      if (provider.api.empty() && model.type == "chat") provider.api = model.api;
+      if (provider.api.empty()) provider.api = model.api;
+      if (provider.authScheme.empty()) provider.authScheme = defaultAuthScheme(id, provider.api);
+      provider.models.push_back(std::move(model));
+    }
+  }
+  if (provider.authScheme.empty()) provider.authScheme = defaultAuthScheme(id, provider.api);
+  if (provider.api.empty() && !provider.models.empty()) provider.api = provider.models.front().api;
+  data.providers.push_back(std::move(provider));
+}
+
+void skipJsonWhitespace(const char*& p, const char* end) {
+  while (p < end) {
+    const char c = *p;
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+      ++p;
+    } else {
+      break;
+    }
+  }
+}
+
+bool scanJsonString(const char*& p, const char* end, std::string* out) {
+  if (p >= end || *p != '"') return false;
+  ++p;
+  while (p < end) {
+    const char c = *p++;
+    if (c == '"') return true;
+    if (c == '\\') {
+      if (p >= end) return false;
+      const char esc = *p++;
+      if (!out) {
+        if (esc == 'u') {
+          if (p + 4 > end) return false;
+          p += 4;
+        }
+        continue;
+      }
+      switch (esc) {
+        case '"': out->push_back('"'); break;
+        case '\\': out->push_back('\\'); break;
+        case '/': out->push_back('/'); break;
+        case 'b': out->push_back('\b'); break;
+        case 'f': out->push_back('\f'); break;
+        case 'n': out->push_back('\n'); break;
+        case 'r': out->push_back('\r'); break;
+        case 't': out->push_back('\t'); break;
+        case 'u': {
+          if (p + 4 > end) return false;
+          unsigned codepoint = 0;
+          for (int i = 0; i < 4; ++i) {
+            const char h = p[i];
+            codepoint <<= 4;
+            if (h >= '0' && h <= '9') codepoint |= static_cast<unsigned>(h - '0');
+            else if (h >= 'a' && h <= 'f') codepoint |= static_cast<unsigned>(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') codepoint |= static_cast<unsigned>(h - 'A' + 10);
+            else return false;
+          }
+          p += 4;
+          if (codepoint < 0x80) {
+            out->push_back(static_cast<char>(codepoint));
+          } else if (codepoint < 0x800) {
+            out->push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+            out->push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+          } else {
+            out->push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
+            out->push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+            out->push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+          }
+          break;
+        }
+        default: out->push_back(esc); break;
+      }
+    } else if (out) {
+      out->push_back(c);
+    }
+  }
+  return false;
+}
+
+bool scanJsonValue(const char*& p, const char* end) {
+  if (p >= end) return false;
+  const char c = *p;
+  if (c == '"') return scanJsonString(p, end, nullptr);
+  if (c == '{') {
+    ++p;
+    skipJsonWhitespace(p, end);
+    if (p < end && *p == '}') {
+      ++p;
+      return true;
+    }
+    while (p < end) {
+      skipJsonWhitespace(p, end);
+      if (!scanJsonString(p, end, nullptr)) return false;
+      skipJsonWhitespace(p, end);
+      if (p >= end || *p != ':') return false;
+      ++p;
+      skipJsonWhitespace(p, end);
+      if (!scanJsonValue(p, end)) return false;
+      skipJsonWhitespace(p, end);
+      if (p >= end) return false;
+      if (*p == ',') {
+        ++p;
+        continue;
+      }
+      if (*p == '}') {
+        ++p;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+  if (c == '[') {
+    ++p;
+    skipJsonWhitespace(p, end);
+    if (p < end && *p == ']') {
+      ++p;
+      return true;
+    }
+    while (p < end) {
+      skipJsonWhitespace(p, end);
+      if (!scanJsonValue(p, end)) return false;
+      skipJsonWhitespace(p, end);
+      if (p >= end) return false;
+      if (*p == ',') {
+        ++p;
+        continue;
+      }
+      if (*p == ']') {
+        ++p;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+  const char* start = p;
+  while (p < end) {
+    const char ch = *p;
+    if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\n' || ch == '\r' ||
+        ch == '\t') {
+      break;
+    }
+    ++p;
+  }
+  return p > start;
+}
+
+bool parseCatalogProviders(const char*& p, const char* end, CatalogData& data) {
+  skipJsonWhitespace(p, end);
+  if (p >= end || *p != '{') return false;
+  ++p;
+  skipJsonWhitespace(p, end);
+  if (p < end && *p == '}') {
+    ++p;
+    return true;
+  }
+  while (p < end) {
+    skipJsonWhitespace(p, end);
+    std::string id;
+    if (!scanJsonString(p, end, &id)) return false;
+    skipJsonWhitespace(p, end);
+    if (p >= end || *p != ':') return false;
+    ++p;
+    skipJsonWhitespace(p, end);
+    const char* valueStart = p;
+    if (!scanJsonValue(p, end)) return false;
+    const size_t valueSize = static_cast<size_t>(p - valueStart);
+    if (valueSize > 0) {
+      std::string parseError;
+      const pi::ai::Json entry =
+          pi::ai::Json::parse(std::string_view(valueStart, valueSize), &parseError);
+      if (parseError.empty() && entry.isObject()) {
+        parseProviderEntry(id, entry, data);
       }
     }
-    if (provider.authScheme.empty()) provider.authScheme = defaultAuthScheme(id, provider.api);
-    if (provider.api.empty() && !provider.models.empty()) provider.api = provider.models.front().api;
-    data.providers.push_back(std::move(provider));
+    skipJsonWhitespace(p, end);
+    if (p >= end) return false;
+    if (*p == ',') {
+      ++p;
+      continue;
+    }
+    if (*p == '}') {
+      ++p;
+      return true;
+    }
+    return false;
   }
+  return false;
+}
+
+CatalogData loadCatalog() {
+  CatalogData data;
+  const char* begin = kBuiltinCatalogJson;
+  const char* const end = begin + sizeof(kBuiltinCatalogJson) - 1;
+  const char* p = begin;
+  skipJsonWhitespace(p, end);
+  if (p >= end || *p != '{') return CatalogData{};
+  ++p;
+  skipJsonWhitespace(p, end);
+  if (p < end && *p == '}') return data;
+  std::string generatedAt;
+  bool sawProviders = false;
+  bool ok = false;
+  while (p < end) {
+    skipJsonWhitespace(p, end);
+    std::string key;
+    if (!scanJsonString(p, end, &key)) break;
+    skipJsonWhitespace(p, end);
+    if (p >= end || *p != ':') break;
+    ++p;
+    skipJsonWhitespace(p, end);
+    if (key == "providers") {
+      if (!parseCatalogProviders(p, end, data)) break;
+      sawProviders = true;
+    } else {
+      const char* valueStart = p;
+      if (!scanJsonValue(p, end)) break;
+      const size_t valueSize = static_cast<size_t>(p - valueStart);
+      if (key == "generatedAt" && valueSize > 0) {
+        std::string parseError;
+        const pi::ai::Json value =
+            pi::ai::Json::parse(std::string_view(valueStart, valueSize), &parseError);
+        if (parseError.empty() && value.isString()) generatedAt = value.asString();
+      }
+    }
+    skipJsonWhitespace(p, end);
+    if (p >= end) break;
+    if (*p == ',') {
+      ++p;
+      continue;
+    }
+    if (*p == '}') {
+      ok = true;
+      break;
+    }
+    break;
+  }
+  if (!ok || !sawProviders) return CatalogData{};
+  data.generatedAtMs = parseIso8601Ms(generatedAt);
   return data;
 }
 
@@ -111,6 +333,20 @@ int64_t builtinCatalogGeneratedAtMs() { return catalog().generatedAtMs; }
 
 const std::vector<pi::ai::ProviderConfig>& builtinCatalogProviders() {
   return catalog().providers;
+}
+
+const std::vector<std::shared_ptr<const pi::ai::ProviderConfig>>&
+builtinCatalogSharedProviders() {
+  const auto& providers = catalog().providers;
+  static const std::vector<std::shared_ptr<const pi::ai::ProviderConfig>> shared = [&] {
+    std::vector<std::shared_ptr<const pi::ai::ProviderConfig>> out;
+    out.reserve(providers.size());
+    for (const auto& provider : providers) {
+      out.emplace_back(&provider, [](const pi::ai::ProviderConfig*) {});
+    }
+    return out;
+  }();
+  return shared;
 }
 
 const pi::ai::ProviderConfig* findBuiltinCatalogProvider(const std::string& id) {
@@ -138,29 +374,13 @@ const pi::ai::Json& builtinCatalogSnapshot() {
       if (defaultIt != data.defaults.end()) entry.set("defaultModel", defaultIt->second);
       pi::ai::Json models = pi::ai::Json::array();
       for (const auto& model : provider.models) {
-        if (model.raw.isObject()) {
-          models.push(model.raw);
-          continue;
+        pi::ai::Json item = pi::ai::modelToFullJson(model);
+        if (item.stringOr("provider").empty()) {
+          item.set("provider", provider.id);
         }
-        pi::ai::Json item = pi::ai::Json::object();
-        item.set("id", model.id);
-        item.set("name", model.name.empty() ? model.id : model.name);
-        item.set("api", model.api);
-        item.set("provider", model.provider.empty() ? provider.id : model.provider);
-        item.set("baseUrl", model.baseUrl.empty() ? provider.baseUrl : model.baseUrl);
-        item.set("reasoning", model.reasoning);
-        item.set("contextWindow", model.contextWindow);
-        item.set("maxTokens", model.maxTokens);
-        item.set("type", model.type);
-        pi::ai::Json input = pi::ai::Json::array();
-        for (const auto& part : model.input) input.push(pi::ai::Json(part));
-        item.set("input", std::move(input));
-        pi::ai::Json cost = pi::ai::Json::object();
-        cost.set("input", model.cost.input);
-        cost.set("output", model.cost.output);
-        cost.set("cacheRead", model.cost.cacheRead);
-        cost.set("cacheWrite", model.cost.cacheWrite);
-        item.set("cost", std::move(cost));
+        if (item.stringOr("baseUrl").empty() && !provider.baseUrl.empty()) {
+          item.set("baseUrl", provider.baseUrl);
+        }
         models.push(std::move(item));
       }
       entry.set("models", std::move(models));

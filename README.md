@@ -4,7 +4,7 @@ pi-cpp 是 [pi coding agent](https://github.com/badlogic/pi-mono) 的 **C++17 �
 
 它不是包装脚本或简单 CLI 前端：AI 适配器、Agent 循环、工具执行、会话持久化、QuickJS 扩展运行时、MCP 客户端和 TUI 均以 C++ 实现，核心库也可以单独嵌入其他 C++ 项目。
 
-当前状态（2026-12-31）：本地 `ctest` **15/15** 通过，GitHub Actions CI 全部通过（Linux 全量、Windows MSVC portable + 便携 ZIP、Debian 12 全量与 deb/rpm/tar 打包）；Linux 真实 Kitty/xterm 终端验收通过，本地远程 MCP/OAuth 验收通过。仍待外部条件或明确暂缓的项目见[已知限制](#已知限制与边界)。
+当前状态（2027-01-01）：本地 `ctest` **23 项**（当前环境排除 PTY 的 `rpc` 后 22 项、21/22，`pi_ext` 因容器 SSL 证书环境受限）；GitHub Actions CI 于 2026-12-31 对 15 项测试基线全部通过（Linux 全量、Windows MSVC portable + 便携 ZIP、Debian 12 全量与 deb/rpm/tar 打包）。此后新增 8 项测试（catalog/config/evals/models_refresh/mock_remote_mcp×2/audit_pi_ext_exports/smoke_pi_examples）与 sanitizer/coverage/benchmark 三个 job，待 CI 首跑确认；Linux 真实 Kitty/xterm 终端验收通过，本地远程 MCP/OAuth 验收通过。仍待外部条件或明确暂缓的项目见[已知限制](#已知限制与边界)。
 
 ## 核心特性
 
@@ -20,7 +20,7 @@ pi-cpp 是 [pi coding agent](https://github.com/badlogic/pi-mono) 的 **C++17 �
 
 - 多协议适配器：OpenAI Completions/Responses、Codex、Anthropic、Google GenAI/Vertex/Interactions、Azure Responses、Amazon Bedrock ConverseStream、Mistral、Cloudflare、llama.cpp 等。
 - 流式解码、thinking/reasoning、tool calls、usage/cost 统计、prompt caching、strict tools、自动重试与错误分类。
-- 内嵌模型目录、模型刷新（`update models`）、`models.json` 覆盖与账户个性化目录。
+- 内嵌模型目录（44 provider / 1964 模型，按 provider 分批解析、紧凑兼容字段存储，`ModelRegistry` 共享只读 provider 并在修改时写时复制）、模型刷新（`update models`）、`models.json` 覆盖与账户个性化目录。
 - 凭据：API key、环境变量、`!command`、`auth.json`、OAuth 登录/刷新（10 个内置 flow）与 `auth` CLI。
 - 请求级 `onPayload` 与 `debug=1` 调试能力（用于 `pi-messages` 等集成）。
 
@@ -94,6 +94,8 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure -j$(nproc)
 ```
 
+> `CMakeLists.txt` 未指定 `CMAKE_BUILD_TYPE` 时默认使用 Debug（包含完整调试信息）；发布/分发请显式使用 Release，必要时 `strip` 调试符号以减小二进制体积。
+
 首次配置完成后可离线复用：
 
 ```bash
@@ -162,7 +164,8 @@ docs/                        各模块行为、协议与验收文档
 
 ## 测试与验收
 
-- 完整回归：`ctest --test-dir build --output-on-failure -j$(nproc)`，当前 **15/15** 通过。
+- 完整回归：`ctest --test-dir build --output-on-failure -j$(nproc)`，共 **23 项**（core/catalog/config/agent/tools/session/sse/js_*/keybindings/ts_strip/pi_ext/js_runtime/ai_mock_sse/evals/models_refresh/smoke_pi_examples/audit_pi_ext_exports/rpc/rpc_conformance/rpc_upstream_parity/mock_remote_mcp_protocol/mock_remote_mcp）；其中 `smoke_pi_examples`/`audit_pi_ext_exports` 依赖本地 `tmp/` 上游源码条件注册，CI 环境注册 21 项。
+- 开发构建可直接使用 `CMakePresets.json`（`cmake --preset dev|release|ci`）。
 - RPC/PTY 集成：`python3 tests/rpc_test.py build/pi-cpp`。
 - 离线 RPC 基线对比：`python3 scripts/compare_rpc.py --baseline tests/fixtures/rpc-baseline/default.json --pi-cpp-bin ./build/pi-cpp`。
 - CI 矩阵与跨平台说明：[`docs/ci.md`](docs/ci.md)。

@@ -1,0 +1,25 @@
+{
+  "_comment": "样例文件：全局或临时 agent-dir 的 mcp.json。端口请替换为本机 http_port.txt / http_ports.txt 中的实际端口。",
+  "mcpServers": {
+    "mock-remote": {
+      "type": "http",
+      "url": "http://127.0.0.1:18080/mcp",
+      "timeout": 30,
+      "exposure": "direct"
+    },
+    "mock-remote-https": {
+      "type": "http",
+      "url": "https://127.0.0.1:18081/mcp",
+      "timeout": 30,
+      "exposure": "direct"
+    },
+    "mock-static": {
+      "type": "http",
+      "url": "http://127.0.0.1:18080/mcp",
+      "headers": {
+        "Authorization": "Bearer static-test-token"
+      },
+      "exposure": "direct"
+    }
+  }
+}

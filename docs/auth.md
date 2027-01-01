@@ -335,8 +335,8 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
   否则报 `No API key for provider: <provider>`。
 - 请求头：默认 `content-type: application/json`、`accept: text/event-stream`、
   `authorization: Bearer <key>`，`user-agent` 由统一 `identity` 生成（可被 provider/request headers
-  覆盖）；随后 overlay model.raw `headers`
-  （支持 null 删除/字符串覆盖）、provider headers（环境模板解析）与 request extraHeaders。
+  覆盖）；随后 overlay 模型级 `Model.headers`（支持 `null` 删除同名默认/已有头、字符串覆盖）、provider headers
+  （环境模板解析）与 request extraHeaders。
   开启 prompt caching 且未显式覆盖 `x-affinity` 时添加 `x-affinity: <sessionId>`。
 - 请求体：`model`、`stream: true`、`messages`、`tools`（`function.strict` 当前固定 false）、
   `temperature`、`max_tokens`（request.maxTokens 或 model.maxTokens）、`prompt_cache_key`
@@ -685,17 +685,25 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
 
 - **内置目录**：`src/runtime/src/builtin_catalog_data.inc` 由 `scripts/generate_builtin_catalog.py`
   从 pi-ai 1.11.0 模型数据生成（44 provider / 1964 模型，含 chat/image/classifier 与 compat、
-  thinkingLevelMap、inputLimits、cost tiers 等字段）；`builtin_catalog.cpp` 转为 `ProviderConfig`
-  并在启动时注册，只有凭据解析成功（env/auth.json/models.json apiKey/OAuth）或 models.json 显式
-  配置的内置 provider 才进入可用模型列表。未配置凭据的 provider 仍可通过显式 `--provider/--model`
-  选择（配合 `--api-key`）。
+  thinkingLevelMap、inputLimits、cost tiers 等字段）。`builtin_catalog.cpp` 在首次访问时按顶层
+  provider 分片解析内嵌 JSON（逐 provider 构建并释放临时对象，避免一次性整份目录 DOM），转换为
+  `ProviderConfig`；`Model.raw` 以紧凑形式只保留类型化字段之外的兼容扩展字段
+  （`compat`、`thinkingLevelMap`、`promptCache`、`inputLimits`、`samplingParams`、`headers`、
+  `baseUrl`、非标准 `cost` 字段及未知键等），需要完整模型 JSON 时通过 `modelToFullJson()` 重建。
+  `loadConfig` 将这些只读 provider 以共享条目注册到 `ModelRegistry`（`addSharedProvider`）；
+  registry 复制共享 provider，仅在凭据解析结果或 models.json/扩展覆盖实际改变某个 provider 时
+  复制该 provider（写时复制）。只有凭据解析成功（env/auth.json/models.json apiKey/OAuth）或
+  models.json 显式配置的内置 provider 才进入可用模型列表。未配置凭据的 provider 仍可通过显式
+  `--provider/--model` 选择（配合 `--api-key`）。
 - **models.json 叠加**：
   - provider 级 `name`/`baseUrl`/`api`/`apiKey`/`authScheme`/`authHeader`/`headers`/`compat` 覆盖
     内置 provider；`baseUrl` 应用于其全部模型（`oauth: "radius"` 除外），`compat` 与模型自身 compat
     深度合并；
   - `models` 中的自定义条目按 type/id 替换或追加，缺省 api/baseUrl 依次从同 id/同 api 模型与 provider
     继承，默认 input `["text"]`、聊天下 contextWindow 128000/maxTokens 16384、cost 0；
-  - `modelOverrides`（chat）、`imageModelOverrides`、`classifierModelOverrides` 最后应用，支持
+  - `modelOverrides`（chat）、`imageModelOverrides`、`classifierModelOverrides` 最后应用；合并前先
+    通过 `modelToFullJson()` 还原完整模型 JSON（保证 partial cost/compat/thinkingLevelMap 等合并
+    保留目录原值），解析后重新生成紧凑 raw。支持
     `name`、`input`、`inputLimits`（images.resize 深度合并）、`cost` 部分字段、`headers`、
     `reasoning`、`thinkingLevelMap`、`promptCache`、`contextWindow`、`maxTokens`、`samplingParams`、
     `samplingParamsByThinkingLevel`、`compat`（嵌套对象合并）、image `output` 与 classifier
@@ -734,6 +742,8 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
     `auth print-api-key` 也会无缓存执行并输出结果
   - provider/model headers 在每个请求构建时无缓存解析；解析失败抛错并附带 header 名
 - Header 覆盖顺序：适配器默认 headers（含统一 `identity` User-Agent/attribution）→ provider `headers` → model `headers` → request extraHeaders；
+  模型级 `headers` 值为 `null` 时删除同名（大小写不敏感）已有 header（对齐上游 `ProviderHeaders`/Mistral `applyMistralHeaderOverrides` 的 null suppression 语义；
+  上游 `models.json` schema 只声明字符串，但运行时 header 合并支持 `null`），字符串值覆盖；
   Cloudflare/Copilot 等由认证流程注入的 headers 通过同一覆盖机制生效
 - 兼容性：`models.json` 自定义 provider/model 的 `baseUrl`、`api`、`apiKey`、`headers`、
   `type`/`input`/`output`、model `headers` 均已支持；provider `env` 供 Cloudflare/llama.cpp 等模板使用

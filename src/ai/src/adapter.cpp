@@ -69,12 +69,47 @@ void appendProviderHeaders(const ProviderConfig& provider, const StreamRequest& 
     }
     return value;
   };
+  auto removeHeader = [&](const std::string& name) {
+    const std::string lower = toLowerAscii(name);
+    headers.erase(std::remove_if(headers.begin(), headers.end(),
+                                 [&](const auto& existing) {
+                                   return toLowerAscii(existing.first) == lower;
+                                 }),
+                  headers.end());
+  };
   for (const auto& header : provider.headers) {
     setHeader(header.first, resolveHeaderValue(header.first, header.second));
   }
   if (model) {
-    for (const auto& header : model->headers) {
-      setHeader(header.first, resolveHeaderValue(header.first, header.second));
+    // Model-level headers may contain null values to suppress an existing
+    // default/identity/auth header (matching upstream ProviderHeaders).
+    const Json* rawHeaders =
+        model->raw.isObject() ? model->raw.find("headers") : nullptr;
+    if (rawHeaders && rawHeaders->isObject()) {
+      for (const auto& kv : rawHeaders->asObject()) {
+        if (kv.second.isNull()) {
+          removeHeader(kv.first);
+        } else if (kv.second.isString()) {
+          setHeader(kv.first, resolveHeaderValue(kv.first, kv.second.asString()));
+        }
+      }
+      for (const auto& header : model->headers) {
+        bool present = false;
+        const std::string lower = toLowerAscii(header.first);
+        for (const auto& kv : rawHeaders->asObject()) {
+          if (toLowerAscii(kv.first) == lower) {
+            present = true;
+            break;
+          }
+        }
+        if (!present) {
+          setHeader(header.first, resolveHeaderValue(header.first, header.second));
+        }
+      }
+    } else {
+      for (const auto& header : model->headers) {
+        setHeader(header.first, resolveHeaderValue(header.first, header.second));
+      }
     }
   }
   for (const auto& header : request.extraHeaders) {

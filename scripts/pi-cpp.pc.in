@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: pi-cpp
+Description: pi-cpp C++ SDK (ai/agent/tools/session/runtime layers)
+Version: @PROJECT_VERSION@
+Requires: @PI_CPP_PC_REQUIRES@
+Libs: -L${libdir} -lpi-cpp-runtime -lpi-cpp-session -lpi-cpp-tools -lpi-cpp-agent -lpi-cpp-ai -lpi_simdjson -lpi_asio -lreproc++ -lreproc @PI_CPP_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

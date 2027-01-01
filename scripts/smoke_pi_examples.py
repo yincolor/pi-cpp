@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 def main() -> int:
@@ -59,16 +60,72 @@ def main() -> int:
             stderr=subprocess.PIPE,
             text=True,
         )
-        out, err = process.communicate('{"id":"1","type":"get_commands"}\n', timeout=120)
+
+        # RPC clients must answer `extension_ui_request` dialogs (e.g. the
+        # project-trust example calls ctx.ui.select). Respond "cancelled" so the
+        # extension sees a neutral answer; the built-in flow then decides via
+        # --approve. Once the get_commands response arrives, close stdin: the
+        # server takes EOF and shutdown unblocks any late pending UI dialog.
         commands = 0
-        for line in out.splitlines():
+        got_commands = threading.Event()
+        ui_lock = threading.Lock()
+        stderr_lines: list[str] = []
+
+        def send(obj: dict) -> None:
+            try:
+                process.stdin.write(json.dumps(obj) + "\n")
+                process.stdin.flush()
+            except (BrokenPipeError, ValueError, OSError):
+                pass
+
+        def on_stdout(line: str) -> None:
             try:
                 record = json.loads(line)
             except json.JSONDecodeError:
-                continue
-            if record.get("type") == "response" and record.get("command") == "get_commands":
-                commands = len(record.get("data", {}).get("commands", []))
-                break
+                return
+            rtype = record.get("type")
+            if rtype == "extension_ui_request":
+                with ui_lock:
+                    response = {"type": "extension_ui_response",
+                                "id": record.get("id"), "cancelled": True}
+                    if record.get("method") == "confirm":
+                        response["confirmed"] = False
+                    send(response)
+            elif rtype == "response" and record.get("command") == "get_commands":
+                nonlocal commands
+                data = record.get("data") or {}
+                command_list = data.get("commands") or []
+                commands = len(command_list) if isinstance(command_list, list) else 0
+                got_commands.set()
+
+        def read_stream(stream, sink) -> None:
+            for line in stream:
+                sink.append(line)
+                if stream is process.stdout:
+                    on_stdout(line)
+
+        out_lines: list[str] = []
+        out_thread = threading.Thread(target=read_stream,
+                                      args=(process.stdout, out_lines), daemon=True)
+        err_thread = threading.Thread(target=read_stream,
+                                      args=(process.stderr, stderr_lines), daemon=True)
+        out_thread.start()
+        err_thread.start()
+        send({"id": "1", "type": "get_commands"})
+        if not got_commands.wait(timeout=120):
+            print("smoke_pi_examples: no get_commands response within 120s", file=sys.stderr)
+        try:
+            process.stdin.close()
+        except (BrokenPipeError, ValueError, OSError):
+            pass
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        out_thread.join(timeout=5)
+        err_thread.join(timeout=5)
+        err = "".join(stderr_lines)
         load_failures = [
             line for line in err.splitlines() if "failed to load extension" in line
         ]

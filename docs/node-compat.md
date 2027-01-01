@@ -189,3 +189,19 @@ SharedArrayBuffer 复用同一套 bootstrap 与宿主 Core 实现。
   `sharp` 可选原生平台依赖仍会在 `sharp` 导入处失败（需安装 optional deps/原生后端）。
 - Node 自身对 `.ts`/无 `type` package.json 的告警会写入 stderr（转发自 worker），不影响协议。
 - Node 子进程管道写入已忽略 SIGPIPE，Node 启动失败不会导致宿主崩溃。
+
+
+## 9. Stub 分类与决策（audit_pi_ext_exports）
+
+`scripts/audit_pi_ext_exports.py`（已接入 ctest，测试名 `audit_pi_ext_exports`）持续校验
+导入面 0 missing。当前 17 个 stub 全部为有意行为，分三类：
+
+| 类别 | 条目 | 决策 |
+| --- | --- | --- |
+| 宿主接管（8） | `pi-mcp` McpClient.connect/request、StdioTransport、StreamableHttpTransport、`pi-mcp/oauth` 5 项 | MCP 连接与 OAuth 统一由宿主 MCP 管理器提供，扩展不应自建连接；stub 明确抛错指向宿主能力 |
+| 明确范围外（5） | codemode 的 Cloudflare Durable Object/WASM/远程沙箱 4 项、`InteractiveMode`（行式 TUI 决策） | 保持不做（见 `docs/gap-analysis.md` 明确不做清单） |
+| 长尾部分实现（2+1） | `child_process.fork`（非 IPC，`send` 显式 `ERR_PI_UNSUPPORTED`）、`node:inspector` Session.post | 按真实扩展使用频率决定；当前上游 799 文件扫描无扩展依赖这些能力，保持 stub + 显式诊断，不臆造实现 |
+
+补充说明：`node:vm` 已提供 createContext/runInNewContext 等常用面（基于 eval/new Function，
+非完整隔离 realm）；worker 线程 IPC 语义由系统 Node 后端兜底。若未来真实扩展出现对这些
+长尾的依赖，先以扩展使用数据驱动补齐，再更新本表。

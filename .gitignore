@@ -1,9 +1,11 @@
 # Read-only reference material and user-provided sources
 tmp/
 
-# Build outputs
-build/
+# Build outputs (build/, plus preset/script trees: build-release/, build-asan/,
+# build-coverage/, build-ci/, ...)
+build*/
 cmake-build-*/
+bench.json
 
 # Python virtual environment for schema/acceptance scripting
 .venv/

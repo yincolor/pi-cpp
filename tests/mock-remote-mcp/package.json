@@ -1,0 +1,18 @@
+{
+  "name": "mock-remote-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "零依赖远程 MCP + OAuth 2.1 本地模拟靶场，用于验证 pi-cpp 远程 MCP 客户端链路",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "start:http": "node src/server.js --no-tls",
+    "start:auto": "node src/server.js --auto-approve",
+    "test": "node --test test/*.test.js",
+    "smoke": "bash scripts/smoke.sh",
+    "reset": "curl -s -X POST http://127.0.0.1:$(cat http_port.txt)/_test/revoke_all"
+  }
+}

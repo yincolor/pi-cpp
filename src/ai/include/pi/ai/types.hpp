@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -59,7 +60,12 @@ struct Model {
   std::vector<std::string> output = {"text"};
   std::vector<std::pair<std::string, std::string>> headers;
   ModelCost cost;
-  Json raw;  // original models.json entry, for future compat fields
+  // Compatibility extensions not represented by typed fields (compat,
+  // thinkingLevelMap, promptCache, inputLimits, samplingParams, headers,
+  // non-standard cost fields, unknown keys). When rawCompact is true, raw is
+  // this compact form and modelToFullJson() reconstructs the full model JSON.
+  Json raw;
+  bool rawCompact = false;
 };
 
 // Auth header scheme. "bearer" => Authorization: Bearer <key>;
@@ -197,6 +203,10 @@ class ModelRegistry {
   bool loadFromFile(const std::string& path, std::string* error = nullptr);
 
   void addProvider(ProviderConfig provider);
+  // Add an immutable shared provider entry. Copies of the registry share the
+  // underlying ProviderConfig; mutating APIs replace entries instead of
+  // modifying shared objects in place.
+  void addSharedProvider(std::shared_ptr<const ProviderConfig> provider);
   // Apply a pi models.json provider entry on top of the current provider:
   // provider defaults, custom model upserts, and modelOverrides*(overrides).
   void applyModelsJsonProvider(const std::string& id, const Json& entry,
@@ -218,13 +228,23 @@ class ModelRegistry {
   static std::string resolveEnvTemplate(const std::string& value);
 
  private:
-  std::vector<ProviderConfig> providers_;
+  std::vector<std::shared_ptr<const ProviderConfig>> providers_;
 };
 
 // Parse one model/catalog JSON object into the typed Model representation.
 Model modelFromJsonEntry(const Json& entry, const std::string& providerId,
                          const std::string& defaultApi = "",
                          const std::string& defaultBaseUrl = "");
+
+// Reconstruct the canonical full model JSON object (typed fields + compact raw
+// compatibility extensions + defaults).
+Json modelToFullJson(const Model& model);
+
+// Copy provider-level connection/auth metadata without copying the model
+// catalog. Used for the active provider runtime snapshot (streaming code does
+// not consume provider.models) and to avoid cloning potentially large model
+// lists on every registry entry update.
+ProviderConfig copyProviderMetadata(const ProviderConfig& provider);
 // Recursively merge JSON objects (arrays/scalars replaced by overlay).
 Json mergeJsonObjects(const Json& base, const Json& overlay);
 

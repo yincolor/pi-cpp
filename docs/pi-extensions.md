@@ -342,7 +342,8 @@ Agent/RPC），拦截型钩子通过同步桥接往返。已接入：
 - `@earendil-works/pi-ai`（及别名）：`Type`、`StringEnum`、`uuidv7`/`uuidv4`/`randomUUID`、
   内容判断辅助，宿主桥接的 `stream`/`streamSimple`/`complete`/`completeSimple`；`/compat` 提供
   `completeSimple`/`normalizeContext`/system prompt 辅助，`/oauth` 空模块。
-  `/providers/all` 从宿主内置目录（`builtin_catalog_data.inc`，44 provider / 1964 模型）提供
+  `/providers/all` 从宿主内置目录（`builtin_catalog_data.inc`，44 provider / 1964 模型；宿主按
+  provider 分片解析、以紧凑兼容字段保存并以 `modelToFullJson()` 重建完整模型条目）提供
   `getBuiltinModel(s)`/`getBuiltinImageModel(s)`/`getBuiltinClassifierModel(s)`/`getAllBuiltinModels`/
   `getBuiltinProviders`/`getBuiltinModelDataGeneratedAt` 以及 `builtinModels(options)`（函数，返回
   已注册 43 个 provider 的 registry）与 `builtinProviders()`；每个 `providers/<id>` 工厂模块与

@@ -1,0 +1,31 @@
+{
+  "_comment": "样例文件：pi-cpp 侧 <agent-dir>/mcp-auth.json 的参考结构。字段名以 pi-cpp 实际实现为准，请按此样例修改。所有值均为本地模拟值，不含真实凭据。",
+  "mock-remote": {
+    "server": "mock-remote",
+    "type": "http",
+    "resource": "http://127.0.0.1:18080/mcp",
+    "authorizationServer": "http://127.0.0.1:18080",
+    "clientId": "mock-client-a1b2c3d4e5f6",
+    "clientSecret": null,
+    "tokenEndpointAuthMethod": "none",
+    "redirectUri": "http://127.0.0.1:54321/callback",
+    "scope": "mcp:read mcp:write",
+    "codeVerifier": "本地生成的PKCE-verifier-43-128字符-仅示例",
+    "accessToken": "mock-access-0123456789abcdef",
+    "refreshToken": "mock-refresh-fedcba9876543210",
+    "tokenType": "Bearer",
+    "expiresAt": "2026-12-31T12:00:00.000Z",
+    "updatedAt": "2026-12-31T11:00:00.000Z"
+  },
+  "mock-static": {
+    "server": "mock-static",
+    "type": "http",
+    "resource": "http://127.0.0.1:18080/mcp",
+    "headers": {
+      "Authorization": "Bearer static-test-token"
+    },
+    "scope": null,
+    "accessToken": null,
+    "refreshToken": null
+  }
+}

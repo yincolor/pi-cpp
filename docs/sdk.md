@@ -33,6 +33,19 @@ CMake 目标名与库名一致（`pi-cpp-ai` 等），`target_include_directorie
 target_link_libraries(my_app PRIVATE pi-cpp-agent pi-cpp-tools pi-cpp-session)
 ```
 
+**树外消费**：`cmake --install` 导出五层公开头、`ai/agent/tools/session` 四个静态库
+（runtime 层是应用面，静态库随应用分发、不进入导出集）、CMake package config
+（`find_package(pi-cpp)` → `pi-cpp::pi-cpp-ai/agent/tools/session`）与 pkg-config
+（`lib/pkgconfig/pi-cpp.pc`）。被 SDK 归档符号引用的 vendored 静态库
+（`libpi_simdjson.a`、`libpi_asio.a`、`libreproc.a`、`libreproc++.a`）随之安装，
+由 package config 以 `pi_cpp_extern::*` imported target 解析；系统依赖
+（CURL/OpenSSL/PNG/JPEG/Threads/zstd/webp）在 config 内解析。
+
+```cmake
+find_package(pi-cpp REQUIRED)
+target_link_libraries(my_app PRIVATE pi-cpp::pi-cpp-session pi-cpp::pi-cpp-agent)
+```
+
 ---
 
 ## 2. `pi::ai` — 模型、协议与流式
@@ -47,7 +60,7 @@ target_link_libraries(my_app PRIVATE pi-cpp-agent pi-cpp-tools pi-cpp-session)
 | `AssistantMessage` | 一次模型响应：content、usage、stopReason、errorMessage、responseId、thinkingLevel、durationMs、diagnostics |
 | `ChatMessage` | 面向 provider 的消息（system/user/assistant/toolResult） |
 | `Usage` / `Cost` | token 与成本；`usageToJson()` 序列化 |
-| `Model` / `ProviderConfig` | 模型目录项与 provider 连接配置 |
+| `Model` / `ProviderConfig` | 模型目录项与 provider 连接配置；`Model.raw` 保存紧凑兼容扩展字段（见 §2.5） |
 | `StreamRequest` | 请求参数：messages、tools、systemPrompt、maxTokens、temperature、reasoningEffort、sessionId、extraHeaders、thinkingBudgets、samplingParams、cacheRetention、metadata、timeoutMs、toolChoice、**transport**、websocketConnectTimeoutMs、disableContinuation、**identity**、maxRetries、**maxRetryDelayMs**、disablePreferredStrictTools |
 | `StreamEvent` | 流式事件（start/text_*/thinking_*/toolCall_*/done/error） |
 
@@ -90,6 +103,25 @@ if (!result.ok) { /* result.error */ }
 | `retry.hpp` / `overflow.hpp` | provider 重试策略；上下文溢出判定 |
 | `model_registry.hpp` / `identity.hpp` / `oauth.hpp` | 模型目录、客户端身份、OAuth |
 | `image.hpp` / `image_generation.hpp` / `classifier.hpp` | 图像解码/EXIF/缩放/编码、图像生成、分类 |
+
+### 2.5 `Model` / `ModelRegistry` / `ProviderConfig` 约定
+
+- **`Model.raw` 与 `modelToFullJson()`**：`modelFromJsonEntry()` 及内部解析路径生成的模型默认
+  `rawCompact = true`，`Model.raw` 仅保存类型化字段之外的兼容扩展（`compat`、`thinkingLevelMap`、
+  `promptCache`、`inputLimits`、`samplingParams`、`samplingParamsByThinkingLevel`、`headers`、
+  `baseUrl`、非标准 `cost` 字段及未知键）；`id`/`name`/`api`/`provider`/`type`/`reasoning`/
+  `contextWindow`/`maxTokens`/`input` 与标准 cost 字段以类型化字段为准。需要完整模型 JSON（RPC、
+  扩展快照、models.json override 合并等）时调用 `pi::ai::modelToFullJson(model)`。手工构造并填充
+  完整 `raw` 的模型可保持 `rawCompact = false`（默认值），序列化时按完整 raw 处理。
+- **`ModelRegistry` 共享与写时复制**：`providers_` 保存 `std::shared_ptr<const ProviderConfig>`，
+  复制 `ModelRegistry` 仅复制共享指针；`addProvider(ProviderConfig)` 创建新共享条目，
+  `addSharedProvider(std::shared_ptr<const ProviderConfig>)` 可零拷贝注册只读 provider（内置目录使用此
+  路径）；`applyModelsJsonProvider()` / `addProvider()` 通过替换条目实现写时复制，不原地修改共享对象。
+  `findProvider()` / `findModel()` 返回的裸指针在对应 provider 被替换前保持有效，调用方不应在
+  registry 修改后继续持有旧指针。
+- **`ProviderConfig` 元数据快照**：运行时 active provider 不需要模型列表；`copyProviderMetadata()`
+  复制连接/认证元数据但保持 `models` 为空，用于 `Agent`、RPC 刷新等活跃 provider 快照，避免复制
+  整个模型目录。需要模型数据时通过 `ModelRegistry` 查询。
 
 ---
 
@@ -272,7 +304,7 @@ class Tool {
 
 ## 6. `pi::runtime` — CLI / RPC 入口
 
-公开头：`pi/runtime/runtime.hpp`、`auth.hpp`、`trust.hpp`。
+公开头：`pi/runtime/runtime.hpp`、`auth.hpp`、`trust.hpp`、`crash_log.hpp`。
 
 ```cpp
 int pi::runtime::runCli(int argc, char** argv);
@@ -283,7 +315,11 @@ int pi::runtime::runRpcMode(options);
 ```
 
 `auth.hpp` 提供凭据读写；`trust.hpp` 提供项目信任判定
-（`canonicalizeTrustPath()`、`hasTrustRequiringProjectResources()`）。
+（`canonicalizeTrustPath()`、`hasTrustRequiringProjectResources()`）；`crash_log.hpp`
+提供崩溃记录（`agentDir/crashes.json`，保留最近 5 条、7 天过期）、
+`takeUnnotifiedCrash()` 启动提示与 `installCrashHandlers()`（`std::terminate` +
+SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT；信号路径 async-signal-safe，记录由 `/bug` 与
+`pi bug` 报告打包并经 redact 过滤）。
 
 运行时的配置目录：Linux `~/.config/.pi-cpp/`、Windows `%APPDATA%/.pi-cpp/`、
 macOS `~/Library/Application Support/pi-cpp/`；`PI_CPP_AGENT_DIR` 可覆盖，

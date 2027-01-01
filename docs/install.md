@@ -20,6 +20,10 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
+说明：`CMakeLists.txt` 在未指定 `CMAKE_BUILD_TYPE` 时默认配置为 Debug（生成 `.debug_*` 调试信息与完整符号表）；发布构建请显式指定 `-DCMAKE_BUILD_TYPE=Release`，必要时对可执行文件执行 `strip` 以减小分发体积。也可使用 `CMakePresets.json`：`cmake --preset dev`（Debug，`build/`）、`cmake --preset release`（`build-release/`）、`cmake --preset ci`。
+
+**C++ SDK 安装**：`cmake --install build --prefix <dir>` 会安装五层公开头、`ai/agent/tools/session` 四个静态库（runtime 层为应用面，仅装库不导出）、随 SDK 符号引用的 vendored 归档（`libpi_simdjson.a`/`libpi_asio.a`/`libreproc*.a`）、CMake package config（`find_package(pi-cpp)` → `pi-cpp::pi-cpp-ai/agent/tools/session`）与 pkg-config（`lib/pkgconfig/pi-cpp.pc`）。树外消费示例见 `docs/sdk.md` §1。
+
 构建必须能找到 libcurl 开发文件及以下开发包（Debian/Ubuntu 示例：
 `libcurl4-openssl-dev`、`libssl-dev`、`zlib1g-dev`、`libzstd-dev`、`libpng-dev`、`libjpeg-dev`；
 macOS 通过 Homebrew 安装 curl/openssl/zlib/zstd/libpng/libjpeg）：任何一项缺失时 CMake 配置阶段

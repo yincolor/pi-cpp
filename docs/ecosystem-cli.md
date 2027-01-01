@@ -104,7 +104,10 @@ pi-cpp mcp list [--json]
   TUI `/bug` 与 RPC prompt `/bug` 复用 `buildBugReport` 生成同名本地脱敏报告；RPC prompt `/trust`
   返回 `get_trust_status` 状态/options，`/trust` 的持久化决定仍由 `set_project_trust` 或 TUI 选择器写入。
 - `bug`：生成本地脱敏报告（版本/平台/cwd/agentDir/环境变量名/脱敏 settings/凭据 provider 名称/
-  MCP 文件列表/可选提示文本），输出 Markdown 或 `--json`，`--output` 写文件；**不上传**。
+  MCP 文件列表/崩溃记录 `crashes`（来自 agent-dir `crashes.json`，含 timestamp/kind/message/stack/cwd，
+  经同一 redact 过滤；兼容信号处理产生的行式记录）/可选提示文本），输出 Markdown 或 `--json`，
+  `--output` 写文件；**不上传**。崩溃记录由 `pi/runtime/crash_log.hpp` 写入（`std::terminate` + 致命
+  信号处理器，保留最近 5 条、7 天过期），启动时未通知的崩溃会打印一行提示。
 - `update`：`self|pi` 运行 `PI_SELF_UPDATE_COMMAND` 或 settings `selfUpdateCommand`；`models` 若配置了
   `PI_MODELS_UPDATE_COMMAND`/`modelsUpdateCommand` 则执行外部命令，否则内置从 pi.dev 刷新已配置
   内置 provider 的模型目录并原子写入 `<agent-dir>/models-store.json`（ETag/Last-Modified 缓存，

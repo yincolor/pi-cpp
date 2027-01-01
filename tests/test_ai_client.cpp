@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <chrono>
 #include <cstdlib>
@@ -5316,6 +5318,99 @@ void testOpenAIThinkingFormatsAndCompat() {
 
 }  // namespace
 
+void testModelHeaderNullOverrides() {
+  auto hasHeader = [](const PreparedRequest& request, const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const auto& header : request.headers) {
+      std::string actual = header.first;
+      std::transform(actual.begin(), actual.end(), actual.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (actual == lower) return true;
+    }
+    return false;
+  };
+  auto findHeader = [](const PreparedRequest& request, const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const auto& header : request.headers) {
+      std::string actual = header.first;
+      std::transform(actual.begin(), actual.end(), actual.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (actual == lower) return header.second;
+    }
+    return std::string();
+  };
+
+  ProviderConfig provider;
+  provider.id = "mock";
+  provider.api = "openai-completions";
+  provider.baseUrl = "http://127.0.0.1:1/v1";
+  provider.apiKey = "secret-key";
+  provider.authScheme = "bearer";
+
+  auto model = modelFromJsonEntry(
+      Json::parse(R"({
+        "id": "null-header-model",
+        "name": "Null Header Model",
+        "api": "openai-completions",
+        "provider": "mock",
+        "baseUrl": "http://127.0.0.1:1/v1",
+        "input": ["text"],
+        "headers": {"Authorization": null, "User-Agent": null, "X-Keep": "yes"}
+      })"),
+      "mock", "openai-completions", "http://127.0.0.1:1/v1");
+  CHECK(model.rawCompact);
+  CHECK_EQ(model.headers.size(), static_cast<size_t>(1));
+  auto openai = createProtocolAdapter("openai-completions");
+  CHECK(openai != nullptr);
+  if (openai) {
+    StreamRequest request;
+    ChatMessage user;
+    user.role = "user";
+    user.content.push_back(ContentBlock::makeText("hi"));
+    request.messages.push_back(user);
+    PreparedRequest prepared = openai->buildRequest(provider, model, request);
+    CHECK(!hasHeader(prepared, "authorization"));
+    CHECK(!hasHeader(prepared, "user-agent"));
+    CHECK_EQ(findHeader(prepared, "x-keep"), std::string("yes"));
+  }
+
+  // Mistral uses the same model-level null suppression, including x-affinity
+  // (null suppresses automatic affinity injection, matching upstream).
+  ProviderConfig mistralProvider = provider;
+  mistralProvider.id = "mistral";
+  mistralProvider.api = "mistral-conversations";
+  mistralProvider.baseUrl = "http://127.0.0.1:1";
+  auto mistral = modelFromJsonEntry(
+      Json::parse(R"({
+        "id": "null-header-mistral",
+        "name": "Null Header Mistral",
+        "api": "mistral-conversations",
+        "provider": "mistral",
+        "baseUrl": "http://127.0.0.1:1",
+        "input": ["text"],
+        "headers": {"Authorization": null, "X-Affinity": null, "X-Model": "yes"}
+      })"),
+      "mistral", "mistral-conversations", "http://127.0.0.1:1");
+  auto mistralAdapter = createProtocolAdapter("mistral-conversations");
+  CHECK(mistralAdapter != nullptr);
+  if (mistralAdapter) {
+    StreamRequest request;
+    request.sessionId = "sess-null-header";
+    ChatMessage user;
+    user.role = "user";
+    user.content.push_back(ContentBlock::makeText("hi"));
+    request.messages.push_back(user);
+    PreparedRequest prepared = mistralAdapter->buildRequest(mistralProvider, mistral, request);
+    CHECK(!hasHeader(prepared, "authorization"));
+    CHECK(!hasHeader(prepared, "x-affinity"));
+    CHECK_EQ(findHeader(prepared, "x-model"), std::string("yes"));
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) {
     std::cerr << "usage: test_ai_client <base-url>\n";
@@ -5332,6 +5427,7 @@ int main(int argc, char** argv) {
   testOpenAiCodexResponses(baseUrl);
   testOpenAiCodexWebSocket(baseUrl);
   testIdentityBuildRequest();
+  testModelHeaderNullOverrides();
   testBedrockSigV4(baseUrl);
   testBedrockBearer(baseUrl);
   testBedrockErrorAndMissingCredentials(baseUrl);

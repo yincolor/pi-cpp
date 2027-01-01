@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,10 @@ int64_t builtinCatalogGeneratedAtMs();
 // in the generated catalog data). Providers are marked builtin=true and
 // available=false until credentials are configured.
 const std::vector<pi::ai::ProviderConfig>& builtinCatalogProviders();
+// Shared immutable views over the static catalog providers for zero-copy
+// registration into ModelRegistry copies.
+const std::vector<std::shared_ptr<const pi::ai::ProviderConfig>>&
+builtinCatalogSharedProviders();
 const pi::ai::ProviderConfig* findBuiltinCatalogProvider(const std::string& id);
 const std::map<std::string, std::string>& defaultModelPerProvider();
 

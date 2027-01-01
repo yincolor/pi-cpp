@@ -326,6 +326,77 @@ jobs:
             package.log
           if-no-files-found: ignore
 
+  sanitizer:
+    name: Sanitizer (ASan + UBSan, portable tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ pkg-config python3 nodejs libcurl4-openssl-dev libssl-dev zlib1g-dev libzstd-dev libpng-dev libjpeg-dev libwebp-dev
+      - name: Configure
+        run: |
+          cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPI_CPP_SANITIZE=address,undefined
+      - name: Build
+        run: cmake --build build-san --parallel 4
+      - name: Test (portable)
+        run: |
+          ctest --test-dir build-san -L portable --output-on-failure -j2
+
+  coverage:
+    name: Coverage (gcov/lcov, no threshold)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ pkg-config lcov libcurl4-openssl-dev libssl-dev zlib1g-dev libzstd-dev libpng-dev libjpeg-dev libwebp-dev
+      - name: Run coverage script
+        run: scripts/coverage.sh -LE pty
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: build-coverage/coverage-filtered.info
+          if-no-files-found: ignore
+
+  benchmark:
+    name: Benchmark baseline (records, no thresholds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ pkg-config libcurl4-openssl-dev libssl-dev zlib1g-dev libzstd-dev libpng-dev libjpeg-dev libwebp-dev
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Run benchmark
+        run: python3 scripts/bench.py --binary build/pi-cpp --runs 3 --output bench.json
+      - name: Upload baseline
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-baseline
+          path: bench.json
+
   release:
     name: GitHub Release (tag)
     if: startsWith(github.ref, 'refs/tags/v')

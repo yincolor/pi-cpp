@@ -2008,6 +2008,36 @@ BugReportResult buildBugReport(const std::string& hint, const std::string& cwdAr
   }
   report.set("mcpFiles", std::move(mcpFiles));
 
+  // Upstream parity (core/bug-report.ts): include recent crash records from
+  // the agent-dir crash log, redacted through the same secret filter.
+  Json crashes = Json::array();
+  for (const fs::path& path : {agentDirPath / "crashes.json", piAgentDir / "crashes.json"}) {
+    std::string text;
+    if (!readTextFile(path, &text) || trimAscii(text).empty()) continue;
+    std::string parseError;
+    Json parsed = Json::parse(text, &parseError);
+    if (!parseError.empty() || !parsed.isArray()) {
+      // Line-style records appended by the signal handler: recover each
+      // embedded {...} object.
+      for (size_t start = text.find('{'); start != std::string::npos;
+           start = text.find('{', start + 1)) {
+        const size_t end = text.find('}', start);
+        if (end == std::string::npos) break;
+        const std::string candidate = text.substr(start, end - start + 1);
+        Json item = Json::parse(candidate, &parseError);
+        if (!parseError.empty() || !item.isObject()) continue;
+        redactSecrets(item);
+        crashes.push(std::move(item));
+      }
+      continue;
+    }
+    for (auto& item : parsed.asArray()) {
+      redactSecrets(item);
+      crashes.push(item);
+    }
+  }
+  report.set("crashes", std::move(crashes));
+
   const std::string jsonText = report.dump();
   const std::string markdown =
       "# pi-cpp bug report\n\n"

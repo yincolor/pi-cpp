@@ -1,7 +1,7 @@
 # pi-cpp vs 原版 pi-agent 差距审计与补足计划
 
 > 基线：pi-cpp 为 C++17 重实现，行为基准 `tmp/pi-1.11.0` / `tmp/pi-1.12.0`（pi-agent）。当前构建无告警、
-> `ctest` 15/15（含 keybindings、rpc_conformance、rpc_upstream_parity）、`rpc_test.py` 全绿、QuickJS 扩展
+> `ctest` 23 项（2027-01-01 起，含 keybindings、rpc_conformance、rpc_upstream_parity、evals、mock_remote_mcp 等）、`rpc_test.py` 全绿（PTY 环境下）、QuickJS 扩展
 > examples 70/70 event_errors=0、静态导出审计 0 missing。阶段1（2026-12-31）已完成 E4 发布物、
 > E3 终端协议自动矩阵/验收清单、E2/E6 `--dry-run` 流程（真实凭据与真机验收待外部条件）。
 > 阶段3A（2026-12-31）新增 [acceptance-runbook.md](acceptance-runbook.md)：补齐 E2/E3/E4/E6
@@ -28,7 +28,7 @@
 | 域 | pi-cpp 现状 | 与原版差距 | 补足计划 |
 | --- | --- | --- | --- |
 | 协议适配器 | Completions/Responses/Codex(SSE+WS)、Anthropic、Google GenAI/Vertex/Interactions、Bedrock ConverseStream、Azure、Mistral、Cloudflare、llama.cpp、图像 3 API、分类器 5 API；OpenAI thinkingFormat 全量、OpenAI Completions compat 全量字段（tool/thinking/system-message 重放、zaiToolStream、vllmPriority、finish_reason 容错）、Google/Interactions/Azure/Cloudflare compat 与错误分类边界已补 | 协议面基本齐全；除 DeepSeek 外真实 provider 未实机（逻辑已复刻） | 有真实 key 后按 `real_provider_e2e.py` 验证 wire |
-| 模型目录 | 内嵌 44 provider / 1964 模型 + overrides + models-store ETag/304 刷新 + Copilot/OpenRouter 账户个性化 | 与原版目录生成器基本对齐；live pi.dev 刷新与真实账户未实机 | 真实网络 `update models` 与账户列表实机验收 |
+| 模型目录 | 内嵌 44 provider / 1964 模型（按 provider 分批解析、紧凑 `Model.raw` + `modelToFullJson()` 重建、`ModelRegistry` 共享只读 provider/写时复制）+ overrides + models-store ETag/304 刷新 + Copilot/OpenRouter 账户个性化 | 与原版目录生成器基本对齐；live pi.dev 刷新与真实账户未实机 | 真实网络 `update models` 与账户列表实机验收 |
 | Prompt caching / strict | OpenAI 全矩阵、Anthropic cache/strict、Bedrock cachePoint/strict、Cloudflare 矩阵、Google VALIDATED 已补；摘要调用强制 `cacheRetention=none` | 基本对齐；仅 DeepSeek 实机验证 | 其他 provider 有 key 时验证 wire |
 | 认证/OAuth | 10 个登录 flow + API key/env/!command + Bedrock 完整凭据链 + Vertex ADC + Azure Entra | flow 数量对齐；DeepSeek API key 已实机通过，其他账号/OAuth 未实机；Radius 动态 gateway 仅 env 入口 | 其余 provider 有账号后实机验收；Radius product/gatewayConfig 动态化 |
 | 重试/错误分类 | provider 级重试 + Retry-After + Google 429 final + socket/overflow 边界 + strict-tool 降级诊断；Azure/Google/Cloudflare 错误边界已补 | 基本对齐 | 真实 provider 验证错误分类 |
@@ -97,7 +97,7 @@
 
 ## 八、补足优先级（建议顺序）
 
-1. **已有测试基线**：Linux 构建无告警、`ctest` **15/15**（含 keybindings、6 组 RPC conformance fixtures 覆盖错误路径/扩展 UI 取消全量与异步队列取消恢复、HTTP(S) ExternalSchemaResolver 与 provider 重试边界测试、上游 baseline parity）、`rpc_test.py` 全绿；`compare_rpc.py --baseline` 已离线 0 diff（`E1` 完成）。
+1. **已有测试基线**：Linux 构建无告警、`ctest` **23 项**（2027-01-01：新增 catalog/config/evals 单测、mock-remote-mcp 协议+集成、audit_pi_ext_exports、smoke_pi_examples 与 models_refresh 接入 CTest；6 组 RPC conformance fixtures 覆盖错误路径/扩展 UI 取消全量与异步队列取消恢复、HTTP(S) ExternalSchemaResolver 与 provider 重试边界测试、上游 baseline parity）、`rpc_test.py` 全绿（PTY 环境）；`compare_rpc.py --baseline` 已离线 0 diff（`E1` 完成）。
 2. **真实验收（按可用账号）**：DeepSeek key 已通过 `real_provider_e2e.py`；其他 provider 暂按用户
    条件只复刻逻辑不实测，待有 key/账号后补真实 OAuth/MCP/`update models`。
 3. **扩展 SDK 与工具边界**：核心扩展项已补齐（packages API、MCP 资源/管理器与默认 codemode exposure、核心内置 codemode 工具、pi-durable 文件/SQLite/memory/jsonl 持久化与完整 Storage/IndexedDB/store 适配、任务调度 phases/signal/waiting/abort/重试、`node:sqlite` shim、工具元数据/`tools.execute` 管线、复杂 package 依赖解析增强）；已补齐 packages 临时刷新/离线/autoload delta/pinned 更新与 `runToolCall`/pi-durable 调度器边缘；仍余 marketplace 与真实 npm/git 远端实机验收，Node 后端嵌套扩展工具已通过异步宿主桥支持。

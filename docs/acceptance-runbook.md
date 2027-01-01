@@ -121,6 +121,21 @@ mock 服务端实现无缺陷；`ACCEPTANCE.md` 示例参数顺序应为
 `build/pi-cpp mcp list --json --agent-dir <dir>` 与
 `build/pi-cpp mcp login mock-remote --no-browser --agent-dir <dir>`。
 
+### 自动化回归（2026-01-01 起）
+
+上述本地 `mock-remote-mcp` 链路已纳入项目测试目录与 `ctest`：
+
+- 服务与协议自检：`tests/mock-remote-mcp/`（由原 `tmp/mock-remote-mcp` 提取；`node --test
+  tests/mock-remote-mcp/test/protocol.test.js`，22 条纯内存协议断言）。
+- 端到端集成：`tests/mock_remote_mcp_test.py`（ctest 名称 `mock_remote_mcp`），自动启动随机端口
+  HTTP mock 服务、隔离日志/端口/agent 目录，覆盖无凭据诊断、DCR+PKCE 登录、静态 Bearer、
+  refresh、403 `insufficient_scope` step-up 与自动重连、`fail_tool`/分页/`echo`、`revoke_all`
+  后重登恢复；无需真实账号、不写入源码目录。
+
+```bash
+ctest --test-dir build --output-on-failure -R '^mock_remote_mcp'
+```
+
 ## E3：终端交互验收
 
 自动化入口（Linux PTY，已纳入 `rpc` ctest）：
