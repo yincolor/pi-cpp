@@ -18,9 +18,9 @@
 
 | 场景 | 说明 | wall time 中位数 | wall time 最小值 | maxRSS 中位数 | 结果 |
 | --- | --- | --- | --- | --- | --- |
-| `version` | `pi-cpp --version` 进程启动与退出 | 0.0547 s | 0.0516 s | 17,768 KiB（约 17.4 MiB） | rc=0 |
-| `list_models` | `pi-cpp --list-models` 全量模型目录枚举 | 0.0940 s | 0.0706 s | 24,260 KiB（约 23.7 MiB） | rc=0 |
-| `rpc_startup` | `pi-cpp --mode rpc --no-session --agent-dir <tmp> --approve`，发送 `get_state` 收到响应后干净退出 | 0.1024 s | 0.0953 s | — | `all_got_state=true`，rc=0 |
+| `version` | `pi-cpp --version` 进程启动与退出 | 0.0506 s | 0.0430 s | 17,800 KiB（约 17.4 MiB） | rc=0 |
+| `list_models` | `pi-cpp --list-models` 全量模型目录枚举 | 0.0924 s | 0.0901 s | 24,208 KiB（约 23.6 MiB） | rc=0 |
+| `rpc_startup` | `pi-cpp --mode rpc --no-session --agent-dir <tmp> --approve`，发送 `get_state` 收到响应后干净退出 | 0.0849 s | 0.0801 s | — | `all_got_state=true`，rc=0 |
 
 说明：单机共享环境抖动较明显（相邻运行 wall time 波动约 ±20%）；与 P1 完成前本地记录
 （`version` 0.0356 s / 17,096 KiB、`list_models` 0.0848 s / 24,448 KiB、`rpc_startup` 0.0681 s）
@@ -30,10 +30,10 @@
 
 | 指标 | 数值 |
 | --- | --- |
-| 原始 ELF（`build/pi-cpp`，未 strip） | 15,328,168 bytes（约 14.62 MiB） |
-| `strip` 后副本 | 13,670,808 bytes（约 13.04 MiB） |
-| 节大小（`size`） | `text` 13,520,480 / `data` 143,208 / `bss` 46,944 / `total` 13,710,632 bytes |
-| 二进制 sha256 | `df9c7508f58745e18707dd1dcba5a2311ee1e8a6f667b8e3eb4a8cd25eaf994a` |
+| 原始 ELF（`build/pi-cpp`，未 strip） | 15,332,264 bytes（约 14.62 MiB） |
+| `strip` 后副本 | 13,674,904 bytes（约 13.04 MiB） |
+| 节大小（`size`） | `text` 13,521,760 / `data` 143,208 / `bss` 46,944 / `total` 13,711,912 bytes |
+| 二进制 sha256 | `52ead6506c16578a75ee1a249aee9a5f71ce8c7847d8cab9807c521e0a3d9214` |
 
 > 相对 P1 清理前的本地 `build-bench/pi-cpp`（17,057,736 bytes），当前 Release 二进制更小（主要来自
 > P1 移除未用插件宿主桥与 OpenSSL/zlib 依赖、未 strip 构建差异）；`text` 包含内嵌模型目录与全部

@@ -31,8 +31,8 @@
     检索后均无明确真实需求，本轮不实现、保持插件 API v0.2；设计草案与触发条件归档至
     [`plugin-protocol-extensions.md`](plugin-protocol-extensions.md)。
   - **性能与体积基线**：扩展 `scripts/bench.py` 记录二进制体积/strip 后体积/section/sha256；本地
-    Release 基线记录在 [`performance-baseline.md`](performance-baseline.md)（`version` 0.0547 s，
-    `list_models` 0.0940 s，`rpc_startup` 0.1024 s；原始 ELF 15,328,168 bytes，strip 后 13,670,808 bytes）。
+    Release 基线记录在 [`performance-baseline.md`](performance-baseline.md)（`version` 0.0506 s，
+    `list_models` 0.0924 s，`rpc_startup` 0.0849 s；原始 ELF 15,332,264 bytes，strip 后 13,674,904 bytes）。
   - 测试：新增 `test_media_rpc_async`（非阻塞兼容模式、async 事件/轮询、失败、参数错误、取消与 latency）。
 
 ## 下一步计划
