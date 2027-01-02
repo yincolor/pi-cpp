@@ -174,7 +174,7 @@ ClientIdentity mergeClientIdentity(const ClientIdentity& base, const ClientIdent
 
 const char* identityVersion(const ClientIdentity* identity) {
   if (identity && identity->hasVersion) return identity->version.c_str();
-  return kPiAiVersion;
+  return kPiCppVersion;
 }
 
 std::string formatUserAgent(const ClientIdentity* identity, const std::string& clientOverride) {
@@ -184,8 +184,8 @@ std::string formatUserAgent(const ClientIdentity* identity, const std::string& c
   if (identity && identity->userAgentCustom) return identity->customUserAgent;
   const std::string mode = identity ? identity->userAgentMode : std::string("detailed");
   const std::string suffix = client.empty() ? "" : (" " + client);
-  if (mode == "short") return "pi" + suffix;
-  const std::string product = std::string("pi/") + identityVersion(identity);
+  if (mode == "short") return "pi-cpp" + suffix;
+  const std::string product = std::string("pi-cpp/") + identityVersion(identity);
   return product + " (" + nodePlatform() + "; pi-cpp; " + nodeArch() + ")" + suffix;
 }
 
@@ -248,8 +248,8 @@ void appendIdentityHeaders(std::vector<std::pair<std::string, std::string>>& hea
 
 std::string bedrockUserAgent(const ClientIdentity* identity) {
   if (identity && identity->userAgentCustom) return identity->customUserAgent;
-  if (identity && identity->userAgentMode == "short") return "pi";
-  return std::string("pi/") + identityVersion(identity);
+  if (identity && identity->userAgentMode == "short") return "pi-cpp";
+  return std::string("pi-cpp/") + identityVersion(identity);
 }
 
 }  // namespace pi::ai

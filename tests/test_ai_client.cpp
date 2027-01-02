@@ -734,8 +734,8 @@ void testGoogleInteractions(const std::string& baseUrl) {
     auto signIn = errorFor("/google-interactions-signin/v1beta");
     CHECK(!signIn.ok);
     CHECK_EQ(signIn.error,
-             std::string("401 Request had invalid authentication credentials. Run /login to sign "
-                         "in again."));
+             std::string("401 Request had invalid authentication credentials. Please sign in "
+                         "again."));
   }
 }
 
@@ -1034,14 +1034,14 @@ void testIdentityBuildRequest() {
     StreamRequest request;
     request.identity = Json::parse(R"({"version":"9.9.9","client":"my-app","attribution":null})");
     PreparedRequest prepared = adapter->buildRequest(provider, model, request);
-    CHECK(findHeader(prepared, "user-agent").find("pi/9.9.9 (") == 0);
+    CHECK(findHeader(prepared, "user-agent").find("pi-cpp/9.9.9 (") == 0);
     CHECK(findHeader(prepared, "user-agent").find(" my-app") != std::string::npos);
     CHECK(findHeader(prepared, "HTTP-Referer").empty());
 
     provider.baseUrl = "https://third-party.test/v1";
     request.identity = Json::parse(R"({"userAgent":"short","client":"my-app"})");
     PreparedRequest shortPrepared = adapter->buildRequest(provider, model, request);
-    CHECK_EQ(findHeader(shortPrepared, "user-agent"), std::string("pi"));
+    CHECK_EQ(findHeader(shortPrepared, "user-agent"), std::string("pi-cpp"));
   }
   {
     // OpenCode attribution + session header.
@@ -4758,12 +4758,12 @@ void testP05Matrix() {
       HttpResult scopes;
       scopes.status = 403;
       scopes.body = R"JSON({"error":{"message":"Request had insufficient authentication scopes."}})JSON";
-      CHECK(adapter->formatHttpError(scopes).find("Run /login to sign in again.") != std::string::npos);
+      CHECK(adapter->formatHttpError(scopes).find("Please sign in again.") != std::string::npos);
 
       HttpResult scopeReason;
       scopeReason.status = 403;
       scopeReason.body = R"JSON({"error":{"message":"denied","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}})JSON";
-      CHECK(adapter->formatHttpError(scopeReason).find("Run /login to sign in again.") != std::string::npos);
+      CHECK(adapter->formatHttpError(scopeReason).find("Please sign in again.") != std::string::npos);
 
       HttpResult disabled;
       disabled.status = 403;

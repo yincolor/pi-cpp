@@ -47,30 +47,21 @@ fs::path homeDir() {
   return fs::path(home);
 }
 
-fs::path defaultPiAgentDir() {
-  std::string override = getenvString("PI_CODING_AGENT_DIR");
-  if (!override.empty()) return fs::path(override);
-  const fs::path home = homeDir();
-  if (home.empty()) return fs::path(".pi/agent");
-  return home / ".pi" / "agent";
-}
-
-fs::path defaultPiCppDir() {
+fs::path defaultAgentDir() {
   std::string override = getenvString("PI_CPP_AGENT_DIR");
   if (!override.empty()) return fs::path(override);
 #ifdef _WIN32
   std::string appData = getenvString("APPDATA");
-  if (!appData.empty()) return fs::path(appData) / ".pi-cpp";
-#elif defined(__APPLE__)
+  if (!appData.empty()) return fs::path(appData) / "pi-cpp";
   const fs::path home = homeDir();
-  if (!home.empty()) return home / "Library" / "Application Support" / "pi-cpp";
+  if (!home.empty()) return home / ".config" / "pi-cpp";
 #else
   std::string xdg = getenvString("XDG_CONFIG_HOME");
   if (!xdg.empty()) return fs::path(xdg) / "pi-cpp";
   const fs::path home = homeDir();
-  if (!home.empty()) return home / ".config" / ".pi-cpp";
+  if (!home.empty()) return home / ".config" / "pi-cpp";
 #endif
-  return fs::path(".pi-cpp");
+  return fs::path("pi-cpp");
 }
 
 bool isTtyStdin() {
@@ -255,17 +246,10 @@ std::string readDefaultProjectTrust(const McpCliContext& context) {
 McpCliContext makeContext(const std::string& agentDirOption) {
   McpCliContext context;
   context.cwd = fs::current_path();
-  if (!agentDirOption.empty()) {
-    context.writeDir = fs::path(agentDirOption);
-    context.fallbackDir.clear();
-  } else {
-    context.writeDir = defaultPiCppDir();
-    const fs::path piDir = defaultPiAgentDir();
-    if (piDir.lexically_normal() != context.writeDir.lexically_normal()) context.fallbackDir = piDir;
-  }
-  const fs::path trustDir = context.fallbackDir.empty() ? context.writeDir : context.fallbackDir;
-  context.trustDir = trustDir;
-  pi::runtime::ProjectTrustStore trustStore(trustDir);
+  context.writeDir = agentDirOption.empty() ? defaultAgentDir() : fs::path(agentDirOption);
+  context.fallbackDir.clear();
+  context.trustDir = context.writeDir;
+  pi::runtime::ProjectTrustStore trustStore(context.trustDir);
   std::string trustError;
   std::optional<bool> cached = trustStore.get(context.cwd, &trustError);
   if (!pi::runtime::hasTrustRequiringProjectResources(context.cwd)) {
@@ -287,13 +271,11 @@ bool loadAllEntries(const McpCliContext& context, std::map<std::string, Json>& e
   loadMcpEntries(context.writeDir / "mcp.json", entries, error);
   if (error && !error->empty()) return false;
   if (context.projectTrusted) {
-    for (const char* dir : {".pi", ".pi-cpp"}) {
-      fs::path path = context.cwd / dir / "mcp.json";
-      std::error_code ec;
-      if (fs::is_regular_file(path, ec) && !ec) {
-        loadMcpEntries(path, entries, error);
-        if (error && !error->empty()) return false;
-      }
+    fs::path path = context.cwd / ".pi-cpp" / "mcp.json";
+    std::error_code ec;
+    if (fs::is_regular_file(path, ec) && !ec) {
+      loadMcpEntries(path, entries, error);
+      if (error && !error->empty()) return false;
     }
   }
   return true;
@@ -399,7 +381,7 @@ Commands:
   list             List configured MCP servers and OAuth credential status
 
 Options for add:
-  -l, --local                    Write .pi/mcp.json in the current project
+  -l, --local                    Write .pi-cpp/mcp.json in the current project
   --url <url>                    Streamable HTTP server URL (instead of a command)
   --env <KEY=VALUE>              Environment variable for a stdio server (repeatable)
   --cwd <dir>                    Working directory for a stdio server
@@ -618,7 +600,7 @@ int addServer(const McpCliContext& context, const std::vector<std::string>& args
   if (const auto description = values.find("description"); description != values.end()) {
     entry.set("description", description->second);
   }
-  const fs::path projectPath = context.cwd / ".pi" / "mcp.json";
+  const fs::path projectPath = context.cwd / ".pi-cpp" / "mcp.json";
   const fs::path path = local ? projectPath : context.writeDir / "mcp.json";
   bool replaced = false;
   if (!editMcpConfigFile(
@@ -663,7 +645,7 @@ int removeServer(const McpCliContext& context, const std::vector<std::string>& a
     return 1;
   }
   const std::string& name = positional[0];
-  const fs::path path = local ? context.cwd / ".pi" / "mcp.json"
+  const fs::path path = local ? context.cwd / ".pi-cpp" / "mcp.json"
                               : context.writeDir / "mcp.json";
   bool removed = false;
   bool existed = false;
@@ -801,20 +783,16 @@ int runMcpCli(int argc, char** argv) {
     if (!context.fallbackDir.empty()) scanConfig(context.fallbackDir / "mcp.json", false);
     scanConfig(context.writeDir / "mcp.json", false);
     if (context.projectTrusted) {
-      for (const char* dir : {".pi", ".pi-cpp"}) {
-        scanConfig(context.cwd / dir / "mcp.json", true);
-      }
+      scanConfig(context.cwd / ".pi-cpp" / "mcp.json", true);
     }
     std::string untrustedNote;
     if (!context.projectTrusted) {
-      for (const char* dir : {".pi", ".pi-cpp"}) {
-        std::error_code ec;
-        const fs::path projectConfig = context.cwd / dir / "mcp.json";
-        if (fs::is_regular_file(projectConfig, ec) && !ec) {
-          untrustedNote = projectConfig.string() +
-                          " is ignored because the project is not trusted.";
-          std::cerr << "pi-cpp: " << untrustedNote << "\n";
-        }
+      std::error_code ec;
+      const fs::path projectConfig = context.cwd / ".pi-cpp" / "mcp.json";
+      if (fs::is_regular_file(projectConfig, ec) && !ec) {
+        untrustedNote = projectConfig.string() +
+                        " is ignored because the project is not trusted.";
+        std::cerr << "pi-cpp: " << untrustedNote << "\n";
       }
     }
 
@@ -950,7 +928,7 @@ int runMcpCli(int argc, char** argv) {
     }
     if (entries.empty()) {
       std::cout << "No MCP servers configured. Add them to "
-                << (context.writeDir / "mcp.json").string() << " or .pi/mcp.json.\n";
+                << (context.writeDir / "mcp.json").string() << " or .pi-cpp/mcp.json.\n";
     }
     for (const auto& item : reports.asArray()) {
       const std::string name = item.stringOr("name");

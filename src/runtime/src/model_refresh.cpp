@@ -37,12 +37,19 @@ std::string homeDir() {
   return home;
 }
 
-fs::path defaultPiAgentDir() {
-  std::string override = getenvString("PI_CODING_AGENT_DIR");
+fs::path defaultAgentDir() {
+  std::string override = getenvString("PI_CPP_AGENT_DIR");
   if (!override.empty()) return fs::path(override);
+#ifdef _WIN32
+  std::string appData = getenvString("APPDATA");
+  if (!appData.empty()) return fs::path(appData) / "pi-cpp";
+#else
+  std::string xdg = getenvString("XDG_CONFIG_HOME");
+  if (!xdg.empty()) return fs::path(xdg) / "pi-cpp";
   std::string home = homeDir();
-  if (home.empty()) return fs::path(".pi/agent");
-  return fs::path(home) / ".pi" / "agent";
+  if (!home.empty()) return fs::path(home) / ".config" / "pi-cpp";
+#endif
+  return fs::path("pi-cpp");
 }
 
 int64_t nowMs() {
@@ -356,7 +363,7 @@ ModelCatalogRefreshResult refreshModelCatalogs(const std::string& agentDirIn,
                                                const std::string& cwdIn,
                                                int timeoutMs) {
   ModelCatalogRefreshResult result;
-  const fs::path agentDir = agentDirIn.empty() ? defaultPiAgentDir() : fs::path(agentDirIn);
+  const fs::path agentDir = agentDirIn.empty() ? defaultAgentDir() : fs::path(agentDirIn);
   CliOptions options;
   options.mode = "rpc";
   options.agentDir = agentDir.string();

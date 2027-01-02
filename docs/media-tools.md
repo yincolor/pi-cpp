@@ -143,9 +143,8 @@ RPC 与工具都支持以下参数：
 
 ## 测试
 
-- `tests/rpc_test.py::test_media_rpc_and_tools`：mock `/media/image`（pi-image）与
-  `/media/decision`（pi-decision）端点，覆盖 RPC `generate_images`/`classify`（含请求体参数、
-  顶层与 `context` 两种写法、错误路径）、`get_ui_settings` 默认值以及 Agent 工具
-  `generate_images` + `classify` 的工具调用与结果传递。
-- `tests/rpc_test.py::test_tui_bridge` 的 `TUI_MEDIA` 分支覆盖 TUI 图片缩略图（有效 2x2 PNG
-  → `▀`）、caption、classifier 格式化答案（choice/score/bool）展示。
+- 工具层与图像/分类适配由 `tests/test_tools.cpp`、`tests/test_agent.cpp` 等单元测试覆盖。
+- 历史 RPC 媒体用例（`test_media_rpc_and_tools`：mock `/media/image`、`/media/decision`，
+  `generate_images`/`classify` 与 `get_ui_settings`）与 TUI 媒体缩略图分支（`test_tui_bridge`
+  的 `TUI_MEDIA`）依赖旧扩展夹具，已于 2027-01-02 随 pi 兼容层移除；按自有插件 API 重建
+  RPC/TUI 媒体回归列入后续排期。

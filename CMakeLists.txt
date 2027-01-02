@@ -51,7 +51,7 @@ endif()
 # ---------------------------------------------------------------------------
 # Third-party dependencies
 #   - simdjson / Asio / FTXUI / SQLite: fetched via CMake FetchContent (see cmake/)
-#   - reproc / ts-strip / node-js / fd / ripgrep / ...: vendored under third_party/
+#   - reproc / ts-strip / fd / ripgrep / ...: vendored under third_party/
 # ---------------------------------------------------------------------------
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/simdjson.cmake)
@@ -250,36 +250,25 @@ add_custom_command(OUTPUT "${PI_CPP_CHANGELOG_HEADER}"
 )
 add_custom_target(pi-cpp-changelog-header DEPENDS "${PI_CPP_CHANGELOG_HEADER}")
 
-# Generate the embedded Node compatibility table header from resources.
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/resources/pi_ext_js/unsupported.js" PI_UNSUPPORTED_JS)
-file(WRITE "${CMAKE_BINARY_DIR}/pi_ext_unsupported_js.hpp"
-  "// Generated from resources/pi_ext_js/unsupported.js\n#pragma once\nstatic const char* const kUnsupportedTableJs = R\"PIJS(\n${PI_UNSUPPORTED_JS}\n)PIJS\";\n")
-
-# Embed vendored Node compatibility JS libraries (original punycode/minimatch
-# and their runtime dependencies) into the binary so installed pi-cpp does not
-# depend on third_party paths or network access at runtime.
-set(PI_NODE_JS_FILES
-  "node:internal/nodejs/punycode/punycode.js|third_party/node-js/punycode/punycode.js"
-  "node:internal/nodejs/minimatch/index.min.js|third_party/node-js/minimatch/dist/commonjs/index.min.js"
-  "node:internal/nodejs/minimatch/escape.js|third_party/node-js/minimatch/dist/commonjs/escape.js"
-  "node:internal/nodejs/minimatch/unescape.js|third_party/node-js/minimatch/dist/commonjs/unescape.js"
-  "node:internal/nodejs/minimatch/assert-valid-pattern.js|third_party/node-js/minimatch/dist/commonjs/assert-valid-pattern.js"
-  "node:internal/nodejs/brace-expansion/dist/commonjs/index.js|third_party/node-js/brace-expansion/dist/commonjs/index.js"
-  "node:internal/nodejs/balanced-match/dist/commonjs/index.js|third_party/node-js/balanced-match/dist/commonjs/index.js"
-  "node:internal/nodejs/nonrecursive-glob-match/dist/commonjs/index.min.js|third_party/node-js/nonrecursive-glob-match/dist/commonjs/index.min.js"
+# Embed the QuickJS plugin JS sources: resources/plugins/host_bootstrap.js
+# becomes kBootstrap and each resources/plugins/modules/<Name>.js becomes
+# `static const char* const k<Name>` in the generated header. The generator
+# globs the module directory so adding a resource only needs the file plus
+# CONFIGURE_DEPENDS re-run.
+set(PLUGIN_JS_RESOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/resources/plugins")
+set(PLUGIN_HOST_BOOTSTRAP "${PLUGIN_JS_RESOURCE_DIR}/host_bootstrap.js")
+file(GLOB PLUGIN_JS_MODULE_FILES CONFIGURE_DEPENDS "${PLUGIN_JS_RESOURCE_DIR}/modules/*.js")
+set(PLUGIN_JS_HEADER "${CMAKE_BINARY_DIR}/plugin_js_sources.hpp")
+add_custom_command(OUTPUT "${PLUGIN_JS_HEADER}"
+  COMMAND ${CMAKE_COMMAND}
+    -DRESOURCE_DIR=${PLUGIN_JS_RESOURCE_DIR}
+    -DOUTPUT_FILE=${PLUGIN_JS_HEADER}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_plugin_js_header.cmake
+  DEPENDS ${PLUGIN_JS_MODULE_FILES} ${PLUGIN_HOST_BOOTSTRAP}
+          ${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_plugin_js_header.cmake
+  COMMENT "Generating embedded plugin JS header"
 )
-file(WRITE "${CMAKE_BINARY_DIR}/pi_ext_node_vendor_js.hpp"
-  "// Generated from third_party/node-js\n#pragma once\n#include <cstddef>\nnamespace pi::runtime::detail {\nstruct EmbeddedNodeJsFile { const char* key; const char* source; };\nstatic const EmbeddedNodeJsFile kEmbeddedNodeJsFiles[] = {\n")
-foreach(PI_NODE_VENDOR_ENTRY IN LISTS PI_NODE_JS_FILES)
-  string(REPLACE "|" ";" PI_NODE_VENDOR_PARTS "${PI_NODE_VENDOR_ENTRY}")
-  list(GET PI_NODE_VENDOR_PARTS 0 PI_NODE_VENDOR_KEY)
-  list(GET PI_NODE_VENDOR_PARTS 1 PI_NODE_VENDOR_REL)
-  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${PI_NODE_VENDOR_REL}" PI_NODE_VENDOR_SOURCE)
-  file(APPEND "${CMAKE_BINARY_DIR}/pi_ext_node_vendor_js.hpp"
-    "  {\"${PI_NODE_VENDOR_KEY}\", R\"PI_NODE_JS(\n${PI_NODE_VENDOR_SOURCE}\n)PI_NODE_JS\"},\n")
-endforeach()
-file(APPEND "${CMAKE_BINARY_DIR}/pi_ext_node_vendor_js.hpp"
-  "};\nstatic constexpr size_t kEmbeddedNodeJsFileCount = sizeof(kEmbeddedNodeJsFiles) / sizeof(kEmbeddedNodeJsFiles[0]);\n}  // namespace pi::runtime::detail\n")
+add_custom_target(pi-cpp-plugin-js-header DEPENDS "${PLUGIN_JS_HEADER}")
 
 # Embedded JavaScript runtime layer (QuickJS RAII wrapper, used by pi-agent
 # extension host; M0 of docs/plan-quickjs-extensions.md).
@@ -359,11 +348,10 @@ add_library(pi-cpp-runtime STATIC
   src/runtime/src/config.cpp
   src/runtime/src/builtin_catalog.cpp
   src/runtime/src/model_refresh.cpp
-  src/runtime/src/pi_ext/pi_ext_host.cpp
-  src/runtime/src/pi_ext/pi_ext_sqlite.cpp
-  src/runtime/src/pi_ext/pi_ext_codemode_worker.cpp
-  src/runtime/src/pi_ext/node_backend.cpp
-  src/runtime/src/pi_ext/pi_ext_virtual_modules.cpp
+  src/runtime/src/plugins/plugin_host.cpp
+  src/runtime/src/plugins/plugin_sqlite.cpp
+  src/runtime/src/plugins/plugin_codemode_worker.cpp
+  src/runtime/src/plugins/plugin_virtual_modules.cpp
   src/runtime/src/mcp.cpp
   src/runtime/src/mcp_oauth.cpp
   src/runtime/src/mcp_cli.cpp
@@ -388,7 +376,7 @@ target_include_directories(pi-cpp-runtime
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include>
          $<INSTALL_INTERFACE:include>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src ${CMAKE_BINARY_DIR})
-add_dependencies(pi-cpp-runtime pi-cpp-changelog-header)
+add_dependencies(pi-cpp-runtime pi-cpp-changelog-header pi-cpp-plugin-js-header)
 target_link_libraries(pi-cpp-runtime PUBLIC pi-cpp-session pi-cpp-tools pi-cpp-js pi-cpp-ai)
 target_link_libraries(pi-cpp-runtime PRIVATE pi_sqlite3)
 if(PI_CPP_HAVE_FTXUI)
@@ -519,11 +507,6 @@ install(FILES third_party/ripgrep/LICENSE-MIT DESTINATION ${PI_CPP_LICENSE_DIR} 
 install(FILES third_party/ripgrep/UNLICENSE DESTINATION ${PI_CPP_LICENSE_DIR} RENAME ripgrep-UNLICENSE)
 install(FILES third_party/ripgrep/VERSION DESTINATION ${PI_CPP_LICENSE_DIR} RENAME ripgrep-VERSION)
 install(FILES third_party/reproc/LICENSE DESTINATION ${PI_CPP_LICENSE_DIR} RENAME reproc-LICENSE)
-install(FILES third_party/node-js/punycode/LICENSE-MIT.txt DESTINATION ${PI_CPP_LICENSE_DIR} RENAME node-punycode-LICENSE-MIT.txt)
-install(FILES third_party/node-js/minimatch/LICENSE.md DESTINATION ${PI_CPP_LICENSE_DIR} RENAME node-minimatch-LICENSE.md)
-install(FILES third_party/node-js/balanced-match/LICENSE.md DESTINATION ${PI_CPP_LICENSE_DIR} RENAME node-balanced-match-LICENSE.md)
-install(FILES third_party/node-js/brace-expansion/LICENSE DESTINATION ${PI_CPP_LICENSE_DIR} RENAME node-brace-expansion-LICENSE)
-install(FILES third_party/node-js/nonrecursive-glob-match/LICENSE.md DESTINATION ${PI_CPP_LICENSE_DIR} RENAME node-nonrecursive-glob-match-LICENSE.md)
 install(FILES "${pi_simdjson_external_SOURCE_DIR}/LICENSE" DESTINATION ${PI_CPP_LICENSE_DIR} RENAME simdjson-LICENSE)
 install(FILES "${pi_simdjson_external_SOURCE_DIR}/LICENSE-MIT" DESTINATION ${PI_CPP_LICENSE_DIR} RENAME simdjson-LICENSE-MIT)
 install(FILES "${pi_asio_external_SOURCE_DIR}/COPYING" DESTINATION ${PI_CPP_LICENSE_DIR} RENAME asio-COPYING)
@@ -532,7 +515,7 @@ install(FILES "${pi_ftxui_external_SOURCE_DIR}/LICENSE" DESTINATION ${PI_CPP_LIC
 install(FILES "${pi_quickjs_external_SOURCE_DIR}/LICENSE" DESTINATION ${PI_CPP_LICENSE_DIR} RENAME quickjs-ng-LICENSE)
 install(FILES third_party/md4c/LICENSE.md DESTINATION ${PI_CPP_LICENSE_DIR} RENAME md4c-LICENSE.md)
 install(FILES third_party/md4c/VERSION DESTINATION ${PI_CPP_LICENSE_DIR} RENAME md4c-VERSION)
-install(FILES resources/pi_ext_js/LICENSES.md DESTINATION ${PI_CPP_LICENSE_DIR})
+install(FILES resources/plugins/LICENSES.md DESTINATION ${PI_CPP_LICENSE_DIR})
 install(FILES resources/sqlite3-NOTICE.txt DESTINATION ${PI_CPP_LICENSE_DIR} RENAME sqlite3-NOTICE.txt)
 
 
@@ -601,10 +584,10 @@ if(PI_CPP_BUILD_TESTS)
   target_link_libraries(pi-cpp-test-keybindings PRIVATE pi-cpp-runtime)
   pi_cpp_add_test(NAME keybindings COMMAND $<TARGET_FILE:pi-cpp-test-keybindings>)
 
-  add_executable(pi-cpp-test-pi-ext tests/test_pi_ext_host.cpp)
-  target_include_directories(pi-cpp-test-pi-ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
-  target_link_libraries(pi-cpp-test-pi-ext PRIVATE pi-cpp-runtime)
-  pi_cpp_add_test(NAME pi_ext COMMAND $<TARGET_FILE:pi-cpp-test-pi-ext> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/node-compat)
+  add_executable(pi-cpp-test-plugins tests/test_plugins.cpp)
+  target_include_directories(pi-cpp-test-plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src)
+  target_link_libraries(pi-cpp-test-plugins PRIVATE pi-cpp-runtime)
+  pi_cpp_add_test(NAME plugins COMMAND $<TARGET_FILE:pi-cpp-test-plugins>)
 
   add_executable(pi-cpp-test-js tests/test_js_runtime.cpp)
   target_link_libraries(pi-cpp-test-js PRIVATE pi-cpp-js)
@@ -667,13 +650,6 @@ if(PI_CPP_BUILD_TESTS)
     pi_cpp_add_test(NAME rpc_conformance
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/rpc_conformance.py
               --binary $<TARGET_FILE:pi-cpp>)
-    # Upstream pi RPC parity gate. Runs against the recorded upstream baseline so
-    # it needs no network and no upstream `pi` executable.
-    pi_cpp_add_test(NAME rpc_upstream_parity
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/compare_rpc.py
-              --baseline ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/rpc-baseline/default.json
-              --pi-cpp-bin $<TARGET_FILE:pi-cpp>)
-    set_tests_properties(rpc_upstream_parity PROPERTIES LABELS "portable")
     pi_cpp_add_test(NAME evals
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/evals_test.py
               $<TARGET_FILE:pi-cpp>)
@@ -684,32 +660,6 @@ if(PI_CPP_BUILD_TESTS)
               $<TARGET_FILE:pi-cpp>)
     set_tests_properties(models_refresh PROPERTIES LABELS "portable"
       ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
-    # Local-only regression gates: they scan/load the vendored upstream source
-    # tree (tmp/, not present in CI checkouts) and are registered conditionally.
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/coding-agent/examples/extensions)
-      pi_cpp_add_test(NAME smoke_pi_examples
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/smoke_pi_examples.py
-                --pi-cpp $<TARGET_FILE:pi-cpp>
-                --examples-dir ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/coding-agent/examples/extensions
-                --runtime quickjs)
-      set_tests_properties(smoke_pi_examples PROPERTIES LABELS "examples" TIMEOUT 300
-        ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
-    endif()
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0)
-      pi_cpp_add_test(NAME audit_pi_ext_exports
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_pi_ext_exports.py
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/agent
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/ai/src
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/coding-agent/src
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/tui/src
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/mcp/src
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/codemode/src
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/schema/src
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/durable/src
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/telemetry/src
-                ${CMAKE_CURRENT_SOURCE_DIR}/tmp/pi-1.11.0/packages/env/src)
-      set_tests_properties(audit_pi_ext_exports PROPERTIES LABELS "ext_audit" TIMEOUT 180)
-    endif()
   else()
     message(WARNING "Python3 not found; skipping mock SSE integration test")
   endif()

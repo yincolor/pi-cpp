@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -14,6 +15,7 @@
 #ifdef _WIN32
 #include <io.h>
 #else
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -298,6 +300,39 @@ class BashTool : public Tool {
     bool exited = false;
     bool outOpen = true;
     bool errOpen = true;
+    // When the shell itself exits before the deadline while a background
+    // process keeps its pipes open, the timeout message reports the shell's
+    // real exit (upstream #11613). reproc only signals exit once every process
+    // holding its markers has closed them, so on POSIX we watch the shell pid
+    // directly with `waitid(..., WNOWAIT)` (status observed, not reaped).
+    bool shellExitKnown = false;
+    int shellExitCode = -1;
+    std::chrono::steady_clock::time_point shellExitedAt;
+    int shellPid = -1;
+    {
+      auto [pid, pidEc] = process.pid();
+      if (!pidEc) shellPid = pid;
+    }
+    auto probeShellExit = [&]() {
+#ifndef _WIN32
+      if (shellExitKnown || shellPid <= 0) return;
+      siginfo_t info{};
+      if (::waitid(P_PID, static_cast<id_t>(shellPid), &info,
+                   WEXITED | WNOHANG | WNOWAIT) != 0 ||
+          info.si_pid != shellPid) {
+        return;
+      }
+      if (info.si_code == CLD_EXITED) {
+        shellExitCode = info.si_status;
+      } else if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
+        shellExitCode = 128 + info.si_status;
+      } else {
+        return;
+      }
+      shellExitedAt = std::chrono::steady_clock::now();
+      shellExitKnown = true;
+#endif
+    };
     const auto startedAt = std::chrono::steady_clock::now();
     auto lastUpdateAt = startedAt;
     uint8_t buffer[4096];
@@ -383,6 +418,7 @@ class BashTool : public Tool {
       if (interests == 0) break;
 
       auto [events, pollEc] = process.poll(interests, reproc::milliseconds(25));
+      probeShellExit();
       if (pollEc) {
         if (pollEc == std::errc::broken_pipe) {
           exited = true;
@@ -395,6 +431,14 @@ class BashTool : public Tool {
       if (events & reproc::event::err) readStream(reproc::stream::err, errOpen);
       if (events & reproc::event::exit) {
         exited = true;
+        if (!shellExitKnown) {
+          auto [exitValue, exitEc] = process.wait(reproc::milliseconds(0));
+          if (!exitEc) {
+            shellExitCode = exitValue;
+            shellExitedAt = std::chrono::steady_clock::now();
+            shellExitKnown = true;
+          }
+        }
         if (!outOpen && !errOpen) break;
       }
       if (exited && !outOpen && !errOpen) break;
@@ -462,8 +506,24 @@ class BashTool : public Tool {
       ToolResult shaped = formatOutput("");
       std::string text = shaped.content.empty() ? "" : shaped.content[0].text;
       if (text == "(no output)") text.clear();
-      const std::string status =
+      std::string status =
           "Command timed out after " + formatTimeoutSeconds(timeoutSeconds) + " seconds";
+      if (shellExitKnown) {
+        const double seconds =
+            std::chrono::duration<double>(shellExitedAt - startedAt).count();
+        const double rounded = std::round(seconds * 10.0) / 10.0;
+        char secondsText[32];
+        std::snprintf(secondsText, sizeof(secondsText), "%.1f", rounded);
+        std::string secondsLabel(secondsText);
+        if (secondsLabel.size() > 2 &&
+            secondsLabel.compare(secondsLabel.size() - 2, 2, ".0") == 0) {
+          secondsLabel.resize(secondsLabel.size() - 2);
+        }
+        status += ". The shell exited with code " + std::to_string(shellExitCode) + " after " +
+                  secondsLabel +
+                  " seconds, but background processes it started kept writing output until the "
+                  "timeout.";
+      }
       throw std::runtime_error(text.empty() ? status : (text + "\n\n" + status));
     }
     if (!streamError.empty()) {

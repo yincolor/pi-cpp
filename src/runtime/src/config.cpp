@@ -51,32 +51,22 @@ std::string homeDir() {
   return home;
 }
 
-fs::path defaultPiAgentDir() {
-  std::string override = getenvString("PI_CODING_AGENT_DIR");
-  if (!override.empty()) return fs::path(override);
-  std::string home = homeDir();
-  if (home.empty()) return fs::path(".pi/agent");
-  return fs::path(home) / ".pi" / "agent";
-}
-
-fs::path defaultPiCppDir() {
+// Single agent/config root (replaces the former ~/.pi/agent and
+// ~/.config/.pi-cpp split): $XDG_CONFIG_HOME/pi-cpp (default
+// ~/.config/pi-cpp) on Unix, %APPDATA%/pi-cpp on Windows.
+fs::path defaultAgentDir() {
   std::string override = getenvString("PI_CPP_AGENT_DIR");
   if (!override.empty()) return fs::path(override);
 #ifdef _WIN32
   std::string appData = getenvString("APPDATA");
-  if (!appData.empty()) return fs::path(appData) / ".pi-cpp";
-#elif defined(__APPLE__)
-  std::string home = homeDir();
-  if (!home.empty()) {
-    return fs::path(home) / "Library" / "Application Support" / "pi-cpp";
-  }
+  if (!appData.empty()) return fs::path(appData) / "pi-cpp";
 #else
   std::string xdg = getenvString("XDG_CONFIG_HOME");
   if (!xdg.empty()) return fs::path(xdg) / "pi-cpp";
   std::string home = homeDir();
-  if (!home.empty()) return fs::path(home) / ".config" / ".pi-cpp";
+  if (!home.empty()) return fs::path(home) / ".config" / "pi-cpp";
 #endif
-  return fs::path(".pi-cpp");
+  return fs::path("pi-cpp");
 }
 
 bool isRegularFile(const fs::path& path) {
@@ -517,10 +507,6 @@ CliOptions parseCli(int argc, char** argv) {
       options.version = true;
     } else if (arg == "-p" || arg == "--print") {
       options.print = true;
-    } else if (arg == "--extension-runtime" && i + 1 < argc) {
-      options.extensionRuntime = argv[++i];
-    } else if (arg == "--extension-runtime") {
-      options.extensionRuntime = "invalid";
     } else if ((arg == "--extension" || arg == "-e") && i + 1 < argc) {
       options.extensionPaths.push_back(argv[++i]);
     } else if (arg == "--no-extensions" || arg == "-ne") {
@@ -1283,18 +1269,13 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     config.outputSchema = std::move(schema);
   }
 
-  config.piCppDir = defaultPiCppDir().string();
-  fs::path piAgentDir = defaultPiAgentDir();
+  config.piCppDir = defaultAgentDir().string();
+  const fs::path piAgentDir(config.piCppDir);
   config.agentDir = options.agentDir.empty() ? piAgentDir.string() : options.agentDir;
   config.sessionConfigDir = options.agentDir.empty() ? config.piCppDir : options.agentDir;
 
   std::vector<fs::path> searchDirs;
-  if (!options.agentDir.empty()) {
-    searchDirs.push_back(fs::path(options.agentDir));
-  } else {
-    searchDirs.push_back(fs::path(config.piCppDir));
-    searchDirs.push_back(piAgentDir);
-  }
+  searchDirs.push_back(options.agentDir.empty() ? piAgentDir : fs::path(options.agentDir));
   auto findFile = [&](const std::string& name) -> fs::path {
     for (const auto& dir : searchDirs) {
       fs::path candidate = dir / name;
@@ -1352,8 +1333,8 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
   Json projectSettings = Json::object();
   bool projectSettingsLoaded = false;
   std::vector<fs::path> projectSettingsPaths;
-  for (const char* projectDir : {".pi", ".pi-cpp"}) {
-    const fs::path candidate = fs::path(config.cwd) / projectDir / "settings.json";
+  {
+    const fs::path candidate = fs::path(config.cwd) / ".pi-cpp" / "settings.json";
     if (isRegularFile(candidate)) projectSettingsPaths.push_back(candidate);
   }
   for (const auto& path : projectSettingsPaths) {
@@ -1388,8 +1369,8 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
   };
   if (!options.sessionDir.empty()) {
     config.sessionDir = expandSessionDir(options.sessionDir);
-  } else if (!getenvString("PI_CODING_AGENT_SESSION_DIR").empty()) {
-    config.sessionDir = expandSessionDir(getenvString("PI_CODING_AGENT_SESSION_DIR"));
+  } else if (!getenvString("PI_CPP_SESSION_DIR").empty()) {
+    config.sessionDir = expandSessionDir(getenvString("PI_CPP_SESSION_DIR"));
   } else if (const std::string projectSessionDir = projectSettings.stringOr("sessionDir");
              !projectSessionDir.empty()) {
     config.sessionDir = expandSessionDir(projectSessionDir);
@@ -1557,10 +1538,8 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
         config.trustDiagnostics.push_back(label + " ignored because project is not trusted");
       }
     };
-    noteExisting(".pi/extensions", projectRoot / ".pi" / "extensions");
-    noteExisting(".pi/skills", projectRoot / ".pi" / "skills");
+    noteExisting(".pi-cpp/plugins", projectRoot / ".pi-cpp" / "plugins");
     noteExisting(".pi-cpp/skills", projectRoot / ".pi-cpp" / "skills");
-    noteExisting(".pi/prompts", projectRoot / ".pi" / "prompts");
     noteExisting(".pi-cpp/prompts", projectRoot / ".pi-cpp" / "prompts");
     // Ancestor .agents/skills directories (excluding the user's ~/.agents/skills).
     std::string home = getenvString("HOME");
@@ -1596,23 +1575,18 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
   if (!config.noContextFiles) {
     std::vector<std::string> globalDirs;
     if (!config.sessionConfigDir.empty()) globalDirs.push_back(config.sessionConfigDir);
-    if (!config.agentDir.empty() && config.agentDir != config.sessionConfigDir) {
-      globalDirs.push_back(config.agentDir);
-    }
+    else if (!config.agentDir.empty()) globalDirs.push_back(config.agentDir);
     config.contextFiles = loadProjectContextFiles(config.cwd, globalDirs);
   }
 
   auto discoverProjectOrGlobal = [&](const std::string& filename) -> std::optional<std::string> {
     std::vector<fs::path> candidates;
     if (config.projectTrusted) {
-      for (const char* projectDir : {".pi-cpp", ".pi"}) {
-        candidates.push_back(fs::path(config.cwd) / projectDir / filename);
-      }
+      candidates.push_back(fs::path(config.cwd) / ".pi-cpp" / filename);
     }
     if (!config.sessionConfigDir.empty()) {
       candidates.push_back(fs::path(config.sessionConfigDir) / filename);
-    }
-    if (!config.agentDir.empty() && config.agentDir != config.sessionConfigDir) {
+    } else if (!config.agentDir.empty()) {
       candidates.push_back(fs::path(config.agentDir) / filename);
     }
     return findExistingFile(candidates);
@@ -1656,7 +1630,7 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     fs::path p(value);
     if (p.is_relative()) {
       fs::path base = isProject
-                          ? fs::path(config.cwd) / ".pi"
+                          ? fs::path(config.cwd) / ".pi-cpp"
                           : fs::path(config.sessionConfigDir.empty() ? config.piCppDir
                                                                      : config.sessionConfigDir);
       p = base / p;
@@ -1724,9 +1698,6 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
     }
     if (const std::string value = settings.stringOr("defaultModel"); !value.empty()) {
       defaultModel = value;
-    }
-    if (const std::string runtime = settings.stringOr("extensionRuntime"); !runtime.empty()) {
-      config.extensionRuntime = runtime;
     }
     if (const Json* hide = settings.find("hideThinkingBlock")) {
       if (hide->isBool()) {
@@ -2458,37 +2429,6 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
       }
     }
   }
-  {
-    auto normalizeRuntime = [](std::string value) -> std::string {
-      for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      if (value == "quickjs" || value == "node" || value == "auto") return value;
-      return "";
-    };
-    std::string chosen = normalizeRuntime(config.extensionRuntime);
-    if (chosen.empty()) chosen = "auto";
-    const std::string envValue = getenvString("PI_EXTENSION_RUNTIME");
-    if (!trimValue(envValue).empty()) {
-      const std::string parsed = normalizeRuntime(trimValue(envValue));
-      if (!parsed.empty()) chosen = parsed;
-      else {
-        std::cerr << "pi-cpp: Ignoring PI_EXTENSION_RUNTIME=\"" << envValue
-                  << "\". Valid values: quickjs, node, auto\n";
-      }
-    }
-    if (!options.extensionRuntime.empty()) {
-      const std::string parsed = normalizeRuntime(options.extensionRuntime);
-      if (parsed.empty()) {
-        if (error) {
-          *error = "Invalid extension runtime \"" + options.extensionRuntime +
-                   "\". Valid values: quickjs, node, auto";
-        }
-        return config;
-      }
-      chosen = parsed;
-    }
-    config.extensionRuntime = chosen;
-  }
-
   // Native pi-cpp packages contribute resource paths after settings resources.
   {
     const fs::path userScopeDir =
@@ -2575,10 +2515,6 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
       fs::path(config.sessionConfigDir.empty() ? config.piCppDir : config.sessionConfigDir) /
       "auth.json";
   fs::path authFallbackPath;
-  if (options.agentDir.empty() && !config.agentDir.empty() &&
-      fs::path(config.agentDir) != fs::path(config.sessionConfigDir)) {
-    authFallbackPath = fs::path(config.agentDir) / "auth.json";
-  }
   config.authWritePath = authWritePath.string();
   config.authFallbackPath = authFallbackPath.string();
   pi::runtime::AuthStore authStore(authWritePath, authFallbackPath);

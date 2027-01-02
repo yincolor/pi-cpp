@@ -94,6 +94,9 @@ struct OAuthNotify {
   std::string instructions;
   std::string userCode;
   std::string verificationUri;
+  // `verificationUri` with the code filled in, for a link or a QR code, when
+  // the provider names one (upstream AuthEvent 1.12; currently Radius).
+  std::string verificationUriComplete;
   std::vector<OAuthInfoLink> links;
   bool openBrowserOnConfirm = true;
   bool copyCodeOnConfirm = true;

@@ -901,7 +901,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             fail(f"mistral: bad accept {self.headers.get('accept')!r}")
         if self.headers.get("content-type") != "application/json":
             fail(f"mistral: bad content-type {self.headers.get('content-type')!r}")
-        if not self.headers.get("user-agent", "").startswith("pi/1.11.0 ("):
+        if not self.headers.get("user-agent", "").startswith("pi-cpp/0.1.0 ("):
             fail(f"mistral: bad user-agent {self.headers.get('user-agent')!r}")
         if self.headers.get("X-Custom") != "value":
             fail(f"mistral: bad custom header {self.headers.get('X-Custom')!r}")
@@ -996,7 +996,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             fail(f"pi-messages: bad accept {self.headers.get('accept')!r}")
         if self.headers.get("content-type") != "application/json":
             fail(f"pi-messages: bad content-type {self.headers.get('content-type')!r}")
-        if not self.headers.get("user-agent", "").startswith("pi/1.11.0 ("):
+        if not self.headers.get("user-agent", "").startswith("pi-cpp/0.1.0 ("):
             fail(f"pi-messages: bad user-agent {self.headers.get('user-agent')!r}")
         if self.headers.get("X-Custom") != "value":
             fail(f"pi-messages: bad custom header {self.headers.get('X-Custom')!r}")
@@ -1651,7 +1651,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             fail(f"azure responses: bad api-key {self.headers.get('api-key')!r}")
         if self.headers.get("Authorization") is not None:
             fail("azure responses: Authorization header must not be sent")
-        if not self.headers.get("User-Agent", "").startswith("pi/1.11.0 ("):
+        if not self.headers.get("User-Agent", "").startswith("pi-cpp/0.1.0 ("):
             fail(f"azure responses: bad user-agent {self.headers.get('User-Agent')!r}")
         if data.get("model") != "mini-prod":
             fail(f"azure responses: unexpected deployment/model {data.get('model')!r}")

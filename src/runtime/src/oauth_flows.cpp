@@ -1828,7 +1828,7 @@ constexpr const char* kGoogleCallbackPath = "/oauth2callback";
 constexpr const char* kGoogleUnpaidServicesUrl =
     "https://ai.google.dev/gemini-api/terms#unpaid-services";
 constexpr const char* kGoogleSignInAgain =
-    "Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.";
+    "Your Google AI Ultra plan sign-in is no longer valid. Please sign in again.";
 constexpr int kGoogleCallbackTimeoutMs = 10 * 60 * 1000;
 
 bool googleClient(std::string* clientId, std::string* clientSecret, std::string* error) {
@@ -2190,27 +2190,16 @@ bool loginGoogleAiUltra(const OAuthLoginInteraction& interaction, Json* credenti
 
   auto manualParser = [&](const std::string& input, std::map<std::string, std::string>* parsed,
                           std::string* parseError) {
+    // Upstream 1.12 shares `authorizationCodeFromRedirect` across flows: the
+    // state check and provider-error text are identical to Radius and others.
+    std::string code;
+    if (!pi::ai::authorizationCodeFromRedirect(input, "Google AI Ultra plan", state, &code,
+                                               parseError)) {
+      return false;
+    }
     std::map<std::string, std::string> values;
-    if (!pi::ai::oauthRedirectParams(input, &values, parseError)) return false;
-    const auto stateIt = values.find("state");
-    if (stateIt == values.end() || stateIt->second != state) {
-      if (parseError) *parseError = "Sign-in state mismatch";
-      return false;
-    }
-    const auto errorIt = values.find("error");
-    if (errorIt != values.end() && !errorIt->second.empty()) {
-      if (parseError) {
-        *parseError = errorIt->second == "access_denied"
-                          ? "Sign-in was canceled"
-                          : "Google sign-in failed: " + errorIt->second;
-      }
-      return false;
-    }
-    const auto codeIt = values.find("code");
-    if (codeIt == values.end() || trim(codeIt->second).empty()) {
-      if (parseError) *parseError = "Missing authorization code";
-      return false;
-    }
+    values["code"] = code;
+    if (!state.empty()) values["state"] = state;
     *parsed = std::move(values);
     return true;
   };
@@ -3807,12 +3796,24 @@ bool loginRadiusWithDeviceCode(const std::string& gateway,
                            "Untrusted verification_uri in Radius OAuth device authorization response")) {
     return false;
   }
+  // Upstream 1.12: `verification_uri_complete` is optional and omitted when it
+  // is not a trusted HTTP(S) URL; `verificationUri` stays the plain address.
+  std::string verificationUriComplete;
+  if (const Json* complete = body.find("verification_uri_complete");
+      complete && complete->isString()) {
+    std::string ignoredError;
+    if (!trustedHttpUrlValue(complete->asString(), false, &verificationUriComplete,
+                             &ignoredError)) {
+      verificationUriComplete.clear();
+    }
+  }
   double interval = 0;
   jsonPositiveNumber(body, "interval", &interval);
   OAuthNotify deviceEvent;
   deviceEvent.type = OAuthNotify::Type::DeviceCode;
   deviceEvent.userCode = userCode;
   deviceEvent.verificationUri = verificationUri;
+  deviceEvent.verificationUriComplete = verificationUriComplete;
   deviceEvent.intervalSeconds = static_cast<int>(interval);
   deviceEvent.expiresInSeconds = static_cast<int>(expiresIn);
   if (interaction.notify) interaction.notify(deviceEvent);

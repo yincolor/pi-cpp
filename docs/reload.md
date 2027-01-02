@@ -1,7 +1,7 @@
 # `/reload` 热重载
 
 实现上游 `/reload` 的核心语义：在会话空闲时重新加载 settings、system prompt/context files、
-skills、prompt templates、extensions 与 MCP servers，并刷新当前模型/provider 的认证信息。
+skills、prompt templates、plugins 与 MCP servers，并刷新当前模型/provider 的认证信息。
 
 ## 触发方式
 
@@ -20,13 +20,14 @@ skills、prompt templates、extensions 与 MCP servers，并刷新当前模型/p
 
 1. **Settings**
    - 保留当前 `projectTrusted`（`reload` 不重新判定 trust）；重新读取用户 settings
-     （配置目录/回退 agent 目录）与受信任项目的 `.pi/settings.json`、
+     （配置目录）与受信任项目的 `.pi-cpp/settings.json`、
      `.pi-cpp/settings.json`，保持当前 `projectTrusted` 不变。
    - 重新应用 settings 键：`systemPrompt` 相关文件、context files、`defaultTools`、`shellPath`/`shellCommandPrefix`、
      `images.autoResize`/`images.blockImages`、`compaction`/`compaction.modelOverrides`、
      `branchSummary.*`、`retry`/`autoRetry`、`enabledModels`/`disabledProviders`、
      `modelThinkingLevels`/`patternThinking`/`thinkingBudgets`、`httpProxy`/`httpIdleTimeoutMs`、
-     `transport`、资源数组（`extensions`/`skills`/`prompts` 及排除项）、`steeringMode`/`followUpMode`。
+     `transport`、资源数组（`extensions`/`skills`/`prompts` 及排除项；`extensions` 为历史键名，对应
+     `plugins/` 目录发现）、`steeringMode`/`followUpMode`。
    - 重新加载认证与模型注册表；当前 provider/model 的 API key、headers、baseUrl、OAuth token 刷新，
      但**不切换当前模型选择**。
 

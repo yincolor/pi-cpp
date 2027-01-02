@@ -1610,11 +1610,9 @@ McpHost::McpHost(std::string cwd, std::string configDir, std::string fallbackAge
   if (!fallbackAgentDir.empty()) loadIfPresent(fallbackAgentDir);
   if (!configDir.empty() && configDir != fallbackAgentDir) loadIfPresent(configDir);
   if (projectTrusted_ && !cwd_.empty()) {
-    for (const char* projectDir : {".pi", ".pi-cpp"}) {
-      fs::path path = fs::path(cwd_) / projectDir / "mcp.json";
-      std::error_code ec;
-      if (fs::is_regular_file(path, ec) && !ec) loadConfigFile(path, entries, true);
-    }
+    fs::path path = fs::path(cwd_) / ".pi-cpp" / "mcp.json";
+    std::error_code ec;
+    if (fs::is_regular_file(path, ec) && !ec) loadConfigFile(path, entries, true);
   }
   for (const auto& item : externalServers) {
     if (!item.isObject()) continue;

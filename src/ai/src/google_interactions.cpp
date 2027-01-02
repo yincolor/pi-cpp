@@ -471,7 +471,7 @@ GoogleInteractionsErrorClassification classifyGoogleInteractionsErrorDetail(cons
   };
   const std::string upgradeUrl = "https://ai.dev/ultra";
   const std::string guideUrl = "https://ai.dev/connect";
-  const std::string signInAgain = "Run /login to sign in again.";
+  const std::string signInAgain = "Please sign in again.";
   const std::string learnMore = "Learn more: " + guideUrl;
   if (result.status == 429) {
     const std::string retryAfterText = headerValue(result.headers, "retry-after");

@@ -269,10 +269,8 @@ PromptTemplateRegistry PromptTemplateRegistry::load(const LoadPromptTemplatesOpt
       registry.loadDirectory(dir, "user", dir);
     }
     if (options.projectTrusted) {
-      const fs::path piProject = cwd / ".pi" / "prompts";
-      registry.loadDirectory(piProject, "project", piProject);
-      const fs::path cppProject = cwd / ".pi-cpp" / "prompts";
-      registry.loadDirectory(cppProject, "project", cppProject);
+      const fs::path projectDir = cwd / ".pi-cpp" / "prompts";
+      registry.loadDirectory(projectDir, "project", projectDir);
     }
   }
   for (const auto& rawPath : options.promptPaths) {

@@ -4,9 +4,12 @@
 Linux CI 验证 PTY 下的输出序列；本轮另外在 Linux 真实 Kitty 与 xterm 中完成交互验收（见下文）。
 macOS 与 Windows Terminal 按用户要求明确暂缓验收。
 
-## 自动化覆盖
+## 自动化覆盖（清单）
 
-`tests/rpc_test.py::test_tui_bridge` 使用 pty + mock HTTP/RPC/扩展驱动 TUI，覆盖：
+> 注（2027-01-02）：原 pty 驱动用例 `tests/rpc_test.py::test_tui_bridge` 依赖旧扩展 API，已随
+> pi 兼容层移除；以下清单保留为人工验收项与后续按自有插件 API 重建自动化的依据。
+
+原 `test_tui_bridge` 使用 pty + mock HTTP/RPC/扩展驱动 TUI，覆盖：
 
 - 默认 auto 回退到 truecolor Unicode 半块字符 `▀`；
 - 强制 `PI_TUI_IMAGE_PROTOCOL=kitty` 输出 Kitty graphics `\x1b_G`；

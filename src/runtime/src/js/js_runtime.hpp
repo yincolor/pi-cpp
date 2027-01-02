@@ -123,6 +123,24 @@ class JsRuntime {
   void requestInterrupt() { interrupted_.store(true, std::memory_order_relaxed); }
   void clearInterrupt() { interrupted_.store(false, std::memory_order_relaxed); }
   bool isInterruptRequested() const { return interrupted_.load(std::memory_order_relaxed); }
+
+  // Wall-clock execution watchdog: while armed, the interrupt handler aborts
+  // JS execution once the deadline passes (used to stop extension infinite
+  // loops). The exception raised on timeout is replaced with a timeout error.
+  // Not thread-safe: call on the runtime's own thread.
+  void setExecutionDeadline(std::chrono::milliseconds timeout);
+  void clearExecutionDeadline();
+  bool hasExecutionDeadline() const {
+    return deadline_ns_.load(std::memory_order_relaxed) != 0;
+  }
+  bool executionTimedOut() const { return timed_out_.load(std::memory_order_relaxed); }
+  int64_t executionTimeoutMs() const { return timeout_ms_.load(std::memory_order_relaxed); }
+  // Temporarily suspends the wall-clock execution deadline while JS awaits
+  // external I/O (host calls, timers), returning the remaining budget in
+  // nanoseconds (std::nullopt when no deadline is armed). Call
+  // resumeExecutionDeadline() with the returned value to continue the budget.
+  std::optional<int64_t> suspendExecutionDeadline();
+  void resumeExecutionDeadline(int64_t remaining_ns);
   // Allows an owning event loop to provide a thread-safe interrupt flag that is
   // checked by the QuickJS interrupt handler (must outlive this runtime or be
   // cleared before destruction).
@@ -168,6 +186,9 @@ class JsRuntime {
   JSContext* context_ = nullptr;
   std::atomic<bool> interrupted_{false};
   std::atomic<bool>* external_interrupt_ = nullptr;
+  std::atomic<int64_t> deadline_ns_{0};
+  std::atomic<bool> timed_out_{false};
+  std::atomic<int64_t> timeout_ms_{0};
   int64_t next_timer_id_ = 1;
   std::vector<Timer> timers_;
   std::function<void()> wake_callback_;

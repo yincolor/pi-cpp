@@ -11,12 +11,11 @@
 
 ## 配置文件
 
-启动时读取：
+启动时读取（统一配置根，旧 `~/.pi/agent` 不再读取）：
 
-1. `<piAgentDir>/mcp.json`（回退读取原版 pi 的用户配置）
-2. `<piCppConfigDir>/mcp.json`（pi-cpp 自己的配置，或 `--agent-dir` 指定目录；同名 server 覆盖前者）
-3. 仅当项目受信任（`--approve`、`trust.json` 记录为 true，或 `defaultProjectTrust: "always"`）时：
-   `<cwd>/.pi/mcp.json`、`<cwd>/.pi-cpp/mcp.json`（后者覆盖前者；项目条目可覆盖全局 server 的
+1. `<agentDir>/mcp.json`（统一配置根，默认 `~/.config/pi-cpp/`；可用 `PI_CPP_AGENT_DIR` 或 `--agent-dir` 覆盖）
+2. 仅当项目受信任（`--approve`、`trust.json` 记录为 true，或 `defaultProjectTrust: "always"`）时：
+   `<cwd>/.pi-cpp/mcp.json`（项目条目可覆盖全局 server 的
    `enabled`/`exposure`/`toolExposure`，但不能设置 `auth`）
 
 格式与 pi / 常见 MCP 客户端一致：
@@ -158,7 +157,7 @@ CLI：
   state, tools, toolExposure?, resources?, error?, lazy?, url?, status}], errors: [], note?}`，
   其中 `tools` 为 server 原始工具名，`resources: true` 表示声明了 resources 能力。
 - `pi-cpp mcp add <server> [options] (--url <url> | -- <command> [args...])`：
-  写入全局 `mcp.json`（`-l/--local` 写入 `<cwd>/.pi/mcp.json`）；支持 `--env`、`--cwd`、
+  写入全局 `mcp.json`（`-l/--local` 写入 `<cwd>/.pi-cpp/mcp.json`）；支持 `--env`、`--cwd`、
   `--header`、`--bearer-token-env-var`、`--oauth-client-id/-secret/-callback-port/-name/-registration`、
   `--exposure`、`--description`，保留文件内其他 server 与未知顶层字段；同名 server 会被替换。
 - `pi-cpp mcp remove <server> [-l]`：删除全局或项目条目，错误会区分所在 scope。
@@ -188,7 +187,7 @@ CLI：
   step-up scope 合并（通过 `pi-cpp mcp login`，session 下一轮自动重连）、外部重新登录后的自动
   重连（含启动时 needs-auth 的 server）；stdio/HTTP 连接在进程退出或 HTTP session 失效时自动
   重连并重新握手；凭证刷新锁为整文件锁（非 per-server）且没有跨进程 token 可靠性测试之外的高并发压测
-- 项目 trust 已统一用于项目级 MCP 配置、settings、SYSTEM/APPEND、extensions、skills、prompts 与
+- 项目 trust 已统一用于项目级 MCP 配置、settings、SYSTEM/APPEND、plugins、skills、prompts 与
   native packages（未信任时跳过并输出 stderr 诊断）；上下文文件按上游 pi 1.11 行为不受 trust 门控；
   TUI 通过统一 `/trust` 选择器与启动期自动 trust 询问授权，无独立 MCP 授权界面
 - MCP 服务默认 exposure 为 `codemode`（与上游一致，可配置覆盖）；codemode 暴露的工具不直接进入模型

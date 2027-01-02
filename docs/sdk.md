@@ -321,9 +321,9 @@ int pi::runtime::runRpcMode(options);
 SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT；信号路径 async-signal-safe，记录由 `/bug` 与
 `pi bug` 报告打包并经 redact 过滤）。
 
-运行时的配置目录：Linux `~/.config/.pi-cpp/`、Windows `%APPDATA%/.pi-cpp/`、
-macOS `~/Library/Application Support/pi-cpp/`；`PI_CPP_AGENT_DIR` 可覆盖，
-`--agent-dir` 可显式共享 pi 目录。启动期**不读写** `~/.pi/agent` 等外部配置目录做凭据迁移。
+运行时的配置目录：Linux/macOS `$XDG_CONFIG_HOME/pi-cpp/`（默认 `~/.config/pi-cpp/`）、
+Windows `%APPDATA%\pi-cpp\`；`PI_CPP_AGENT_DIR` 可覆盖，`--agent-dir` 可显式指定目录。
+不再读取 `~/.pi/agent` 或项目 `.pi/`，不做旧目录的凭据迁移。
 
 ---
 

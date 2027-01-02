@@ -297,7 +297,7 @@ JsModuleSystem::JsModuleSystem(JsRuntime& runtime, std::string cwd, std::string 
     throw runtime_.takePendingException();
   }
   JS_SetPropertyStr(ctx, module_obj, "resolveFrom", resolve_from);
-  JS_SetPropertyStr(ctx, global, "__pi_js_module", module_obj);
+  JS_SetPropertyStr(ctx, global, "__pi_cpp_js_module", module_obj);
   JS_FreeValue(ctx, global);
   JS_SetModuleLoaderFunc(runtime_.runtime(), &JsModuleSystem::normalizeCallback,
                          &JsModuleSystem::loaderCallback, this);
@@ -311,7 +311,7 @@ JsModuleSystem::~JsModuleSystem() {
   }
   cjs_cache_.clear();
   JSValue global = JS_GetGlobalObject(ctx);
-  JS_SetPropertyStr(ctx, global, "__pi_js_module", JS_UNDEFINED);
+  JS_SetPropertyStr(ctx, global, "__pi_cpp_js_module", JS_UNDEFINED);
   JS_FreeValue(ctx, global);
 }
 
@@ -494,11 +494,11 @@ bool JsModuleSystem::hasEsmSyntax(const std::string& source) {
 
 std::string JsModuleSystem::baseForQuickJS(const std::string& from) const {
   if (from.empty()) {
-    return normalizePath((fs::path(cwd_) / "__pi_entry__.js").generic_string());
+    return normalizePath((fs::path(cwd_) / "__pi_cpp_entry__.js").generic_string());
   }
   std::error_code ec;
   if (fs::is_directory(from, ec)) {
-    return normalizePath((fs::path(from) / "__pi_entry__.js").generic_string());
+    return normalizePath((fs::path(from) / "__pi_cpp_entry__.js").generic_string());
   }
   return from;
 }
@@ -932,7 +932,7 @@ JsModuleSystem::LoadedModule JsModuleSystem::loadModule(const std::string& key) 
   const std::string ext = fs::path(key).extension().string();
   if (ext == ".node" || ext == ".so" || ext == ".dylib" || ext == ".dll") {
     throw JsError("ERR_PI_UNSUPPORTED: native addon '" + key +
-                  "' cannot be loaded in the QuickJS runtime; use --extension-runtime node/auto");
+                  "' cannot be loaded in the QuickJS runtime");
   }
   if (ext == ".json") {
     loaded.kind = ModuleKind::Json;
@@ -944,10 +944,16 @@ JsModuleSystem::LoadedModule JsModuleSystem::loadModule(const std::string& key) 
   std::string code;
   if (ts) {
     std::string diagnostics;
+    const auto transpileStart = std::chrono::steady_clock::now();
     auto transpiled = const_cast<TsTranspiler&>(transpiler_).transpile(key, source, &diagnostics);
+    transpile_ms_ += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - transpileStart)
+                         .count();
     if (!transpiled) {
       throw JsError(diagnostics.empty() ? ("Failed to transpile " + key) : diagnostics);
     }
+    ++transpile_files_;
+    if (transpiled->from_cache) ++transpile_cache_hits_;
     code = std::move(transpiled->code);
   } else {
     code = source;
@@ -1077,7 +1083,7 @@ void setImportMetaUrl(JSContext* ctx, JSModuleDef* module, const std::string& ke
       escaped.push_back(c);
     }
     const std::string code =
-        "(function(specifier){var r=globalThis.__pi_js_module.resolveFrom(String(specifier),\"" +
+        "(function(specifier){var r=globalThis.__pi_cpp_js_module.resolveFrom(String(specifier),\"" +
         escaped + "\");return r.charAt(0)==='/'?'file://'+r:r;})";
     JSValue resolve_fn = JS_Eval(ctx, code.c_str(), code.size(), "<import.meta.resolve>", JS_EVAL_TYPE_GLOBAL);
     if (!JS_IsException(resolve_fn)) JS_SetPropertyStr(ctx, meta, "resolve", resolve_fn);
@@ -1109,21 +1115,21 @@ JSModuleDef* JsModuleSystem::compileEsmModule(JSContext* ctx, const std::string&
       break;
     case ModuleKind::Json:
     case ModuleKind::VirtualJson:
-      source = "const __pi_default = JSON.parse(" + quoteJsString(loaded.json_text) +
-               ");\nexport default __pi_default;\n";
+      source = "const __pi_cpp_default = JSON.parse(" + quoteJsString(loaded.json_text) +
+               ");\nexport default __pi_cpp_default;\n";
       break;
     case ModuleKind::Cjs: {
-      source = "const __pi_default = globalThis.__pi_js_module.loadCjs(" +
+      source = "const __pi_cpp_default = globalThis.__pi_cpp_js_module.loadCjs(" +
                quoteJsString(key) + ");\n";
       const std::vector<std::string> names = collectCjsExportNames(loaded.code);
       int index = 0;
       for (const std::string& name : names) {
-        const std::string local = "__pi_e" + std::to_string(index++);
-        source += "const " + local + " = __pi_default == null ? undefined : __pi_default[" +
+        const std::string local = "__pi_cpp_e" + std::to_string(index++);
+        source += "const " + local + " = __pi_cpp_default == null ? undefined : __pi_cpp_default[" +
                   quoteJsString(name) + "];\n";
         source += "export { " + local + " as " + name + " };\n";
       }
-      source += "export default __pi_default;\n";
+      source += "export default __pi_cpp_default;\n";
       break;
     }
   }
@@ -1241,7 +1247,7 @@ JSModuleDef* JsModuleSystem::loaderCallback(JSContext* ctx, const char* module_n
 JSValue JsModuleSystem::loadCjsCallback(JSContext* ctx, JSValueConst, int argc,
                                         JSValueConst* argv, int, JSValueConst* func_data) {
   if (argc < 1) {
-    return JS_ThrowTypeError(ctx, "__pi_js_module.loadCjs requires a module key");
+    return JS_ThrowTypeError(ctx, "__pi_cpp_js_module.loadCjs requires a module key");
   }
   int64_t pointer = 0;
   if (JS_ToInt64(ctx, &pointer, func_data[0]) < 0) return JS_EXCEPTION;

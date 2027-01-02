@@ -579,18 +579,23 @@ bool parsePackageManifest(const fs::path& root, PackageManifest* out,
   auto addDiag = [&](const std::string& message) {
     if (diagnostics) diagnostics->push_back(message);
   };
-  const fs::path manifestPath = root / "pi-package.json";
+  const fs::path manifestPath = root / "pi-cpp-package.json";
   std::string text;
   bool ok = false;
   text = readTextFile(manifestPath, &ok);
   if (!ok) {
-    addDiag("missing pi-package.json in " + root.string());
+    std::error_code legacyEc;
+    if (fs::is_regular_file(root / "pi-package.json", legacyEc)) {
+      addDiag("legacy pi-package.json is no longer supported; rename to pi-cpp-package.json");
+    } else {
+      addDiag("missing pi-cpp-package.json in " + root.string());
+    }
     return false;
   }
   std::string parseError;
   Json manifest = Json::parse(text, &parseError);
   if (!parseError.empty() || !manifest.isObject()) {
-    addDiag("invalid pi-package.json: " +
+    addDiag("invalid pi-cpp-package.json: " +
             (parseError.empty() ? std::string("expected object") : parseError));
     return false;
   }
@@ -652,7 +657,7 @@ bool parsePackageManifest(const fs::path& root, PackageManifest* out,
   if (!resources) {
     // Auto-discover conventional directories.
     const std::pair<const char*, std::vector<std::string>*> kinds[] = {
-        {"extensions", &result.extensions},
+        {"plugins", &result.plugins},
         {"skills", &result.skills},
         {"prompts", &result.prompts}};
     for (const auto& item : kinds) {
@@ -673,10 +678,14 @@ bool parsePackageManifest(const fs::path& root, PackageManifest* out,
     return false;
   } else {
     for (const auto& kv : resources->asObject()) {
-      if (kv.first == "extensions") resolveList("extensions", kv.second, &result.extensions);
+      if (kv.first == "plugins") resolveList("plugins", kv.second, &result.plugins);
       else if (kv.first == "skills") resolveList("skills", kv.second, &result.skills);
       else if (kv.first == "prompts") resolveList("prompts", kv.second, &result.prompts);
-      else addDiag("unsupported resource type: " + kv.first);
+      else if (kv.first == "extensions") {
+        addDiag("resources.extensions is no longer supported; use resources.plugins");
+      } else {
+        addDiag("unsupported resource type: " + kv.first);
+      }
     }
     // Any omitted resource types in an explicit resources object are empty.
   }
@@ -861,7 +870,7 @@ PackageResolution resolvePackages(const fs::path& userDir, const fs::path& cwd,
                                          diagnostic);
       }
       if (loaded.valid && record.enabled) {
-        for (const auto& path : loaded.manifest.extensions)
+        for (const auto& path : loaded.manifest.plugins)
           resolution.extensionPaths.push_back(path);
         for (const auto& path : loaded.manifest.skills) resolution.skillPaths.push_back(path);
         for (const auto& path : loaded.manifest.prompts)
@@ -926,7 +935,7 @@ bool extractPackageArchive(const fs::path& archive, const fs::path& tempDir,
     if (error) *error = "unsupported archive format: " + archive.string();
     return false;
   }
-  if (fs::is_regular_file(tempDir / "pi-package.json", ec)) {
+  if (fs::is_regular_file(tempDir / "pi-cpp-package.json", ec)) {
     if (packageRoot) *packageRoot = tempDir;
     return true;
   }
@@ -934,11 +943,11 @@ bool extractPackageArchive(const fs::path& archive, const fs::path& tempDir,
   for (fs::directory_iterator it(tempDir, ec), end; !ec && it != end; it.increment(ec)) {
     if (it->is_directory(ec)) dirs.push_back(it->path());
   }
-  if (dirs.size() == 1 && fs::is_regular_file(dirs.front() / "pi-package.json", ec)) {
+  if (dirs.size() == 1 && fs::is_regular_file(dirs.front() / "pi-cpp-package.json", ec)) {
     if (packageRoot) *packageRoot = dirs.front();
     return true;
   }
-  if (error) *error = "archive does not contain pi-package.json at its root";
+  if (error) *error = "archive does not contain pi-cpp-package.json at its root";
   return false;
 }
 

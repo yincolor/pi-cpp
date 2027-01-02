@@ -67,12 +67,22 @@ std::string expandHome(std::string path) {
 }
 
 fs::path defaultAgentDir() {
-  std::string override = envValue("PI_CODING_AGENT_DIR");
+  std::string override = envValue("PI_CPP_AGENT_DIR");
   if (!override.empty()) return fs::path(expandHome(override));
+#ifdef _WIN32
+  std::string appData = envValue("APPDATA");
+  if (!appData.empty()) return fs::path(appData) / "pi-cpp";
+  std::string home = envValue("USERPROFILE");
+  if (home.empty()) home = envValue("HOME");
+  if (home.empty()) return fs::path("pi-cpp");
+  return fs::path(home) / ".config" / "pi-cpp";
+#else
+  std::string xdg = envValue("XDG_CONFIG_HOME");
+  if (!xdg.empty()) return fs::path(xdg) / "pi-cpp";
   std::string home = envValue("HOME");
-  if (home.empty()) home = envValue("USERPROFILE");
-  if (home.empty()) return fs::path(".pi") / "agent";
-  return fs::path(home) / ".pi" / "agent";
+  if (home.empty()) return fs::path("pi-cpp");
+  return fs::path(home) / ".config" / "pi-cpp";
+#endif
 }
 
 bool isExecutableFile(const fs::path& path) {

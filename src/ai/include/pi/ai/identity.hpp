@@ -10,9 +10,13 @@
 
 namespace pi::ai {
 
-// Upstream @earendil-works/pi-ai version this port tracks (used in the
-// detailed User-Agent unless the identity overrides `version`).
-inline constexpr const char* kPiAiVersion = "1.11.0";
+// Upstream @earendil-works/pi-ai version this port tracks for the frozen
+// extension API surface (virtual modules / PI_AI_VERSION).
+inline constexpr const char* kPiAiVersion = "1.12.0";
+
+// pi-cpp's own version used in the default User-Agent (`pi-cpp/<ver>`).
+// Keep in sync with PI_CPP_PACKAGE_VERSION in CMakeLists.txt.
+inline constexpr const char* kPiCppVersion = "0.1.0";
 
 struct ClientAttribution {
   std::string name;

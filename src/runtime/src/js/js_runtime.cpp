@@ -61,6 +61,13 @@ JsError formatPendingException(JSContext* ctx, bool /*clear*/) {
   if (message.empty()) message = "JavaScript error";
   if (stack.empty()) stack = message;
   JS_FreeValue(ctx, exc);
+  auto* owner = static_cast<JsRuntime*>(JS_GetContextOpaque(ctx));
+  if (owner && owner->executionTimedOut()) {
+    message = "JavaScript execution timed out after " +
+              std::to_string(owner->executionTimeoutMs()) +
+              " ms (possible infinite loop)";
+    stack = message;
+  }
   return JsError(message, stack);
 }
 
@@ -163,9 +170,55 @@ int JsRuntime::interruptCallback(JSRuntime*, void* opaque) {
   auto* self = static_cast<JsRuntime*>(opaque);
   if (!self) return 0;
   if (self->external_interrupt_) {
-    return self->external_interrupt_->load(std::memory_order_relaxed) ? 1 : 0;
+    if (self->external_interrupt_->load(std::memory_order_relaxed)) return 1;
+  } else if (self->interrupted_.load(std::memory_order_relaxed)) {
+    return 1;
   }
-  return self->interrupted_.load(std::memory_order_relaxed) ? 1 : 0;
+  const int64_t deadline = self->deadline_ns_.load(std::memory_order_relaxed);
+  if (deadline != 0) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    if (now >= deadline) {
+      self->timed_out_.store(true, std::memory_order_relaxed);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+void JsRuntime::setExecutionDeadline(std::chrono::milliseconds timeout) {
+  int64_t ms = timeout.count();
+  if (ms < 1) ms = 1;
+  timeout_ms_.store(ms, std::memory_order_relaxed);
+  timed_out_.store(false, std::memory_order_relaxed);
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  deadline_ns_.store(now + ms * 1000000LL, std::memory_order_release);
+}
+
+void JsRuntime::clearExecutionDeadline() {
+  deadline_ns_.store(0, std::memory_order_relaxed);
+  timed_out_.store(false, std::memory_order_relaxed);
+  timeout_ms_.store(0, std::memory_order_relaxed);
+}
+
+std::optional<int64_t> JsRuntime::suspendExecutionDeadline() {
+  const int64_t deadline = deadline_ns_.exchange(0, std::memory_order_acq_rel);
+  if (deadline == 0) return std::nullopt;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  return deadline - now;
+}
+
+void JsRuntime::resumeExecutionDeadline(int64_t remaining_ns) {
+  if (remaining_ns < 0) remaining_ns = 0;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  deadline_ns_.store(now + remaining_ns, std::memory_order_release);
 }
 
 void JsRuntime::defineGlobalFunction(const char* name, JSCFunction* fn, int length) {

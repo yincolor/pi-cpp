@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | `billion-context` | skill + prompt template | 将上下文预算/压缩工作流作为可按需调用的 skill 与 `/context-budget` 模板；session 压缩本体仍由 C++ 内置 |
 | `pi-caveman` | skill + prompt template | 通过 `/skill:caveman` 或 `/caveman` 注入 caveman 风格指令；不修改全局 SYSTEM.md |
-| `pi-squeeze` | QuickJS extension (`tool_result` on `bash`) | 真实注册 bash 结果后处理钩子，压缩空白/重复行，验证包内 QuickJS 扩展与工具结果拦截 |
+| `pi-squeeze` | QuickJS 插件（`tool.after` on `bash`） | 通过 `pi-cpp` 自有插件 API 注册 bash 结果后处理钩子，压缩空白/重复行，验证包内 QuickJS 插件与工具结果拦截 |
 
 安装示例：
 
@@ -26,4 +26,4 @@ pi-cpp packages add examples/packages/pi-squeeze
 pi-cpp packages list
 ```
 
-完整约束见 `docs/packages.md`。这些包只使用本地目录；`pi-squeeze` 为 TypeScript 扩展，由内嵌 QuickJS 运行时加载。
+完整约束见 `docs/packages.md`。这些包只使用本地目录；`pi-squeeze` 为 TypeScript 插件（`definePlugin`），由内嵌 QuickJS 运行时加载；包清单为 `pi-cpp-package.json`。

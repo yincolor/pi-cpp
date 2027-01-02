@@ -8,14 +8,14 @@
 - bash 输出截断与扩展 `tool_result` 钩子（修改结果内容）
 - SKILL 索引/`/skill:` 展开与系统提示词追加
 
-原生 packages 当前只允许资源包（skills / prompts / QuickJS extensions），**没有修改
+原生 packages 当前只允许资源包（skills / prompts / QuickJS plugins），**没有修改
 session/compaction 核心或全局 system prompt 的扩展 hook**，因此不能把 `billion-context`
 与 `pi-caveman` 的常驻内置行为原样“摘出”为功能等价包。可在 `examples/packages/` 提供
 测试夹具包验证包安装与资源加载：
 
 - `billion-context`：skill + `/context-budget` prompt template（session 压缩仍内置）
 - `pi-caveman`：skill + `/caveman` prompt template（按需注入，不改 SYSTEM.md）
-- `pi-squeeze`：QuickJS extension，通过 `tool_result` 钩子真实压缩 bash 结果
+- `pi-squeeze`：QuickJS plugin（`definePlugin`，`tool.after` 钩子），真实压缩 bash 结果；清单为 `pi-cpp-package.json`
 
 详见 `examples/packages/README.md` 与测试 `test_example_plugin_packages`。
 
@@ -30,7 +30,7 @@ pi-cpp import <session.jsonl> [--agent-dir <dir>] [--session-dir <dir>]
 - 保留原会话的 `id`、`cwd`、`timestamp` 和 entries（header 按 v3 写出）。
 - 目标目录解析优先级：
   1. `--session-dir <dir>`
-  2. 环境变量 `PI_CODING_AGENT_SESSION_DIR`
+  2. 环境变量 `PI_CPP_SESSION_DIR`
   3. `<config-dir>/sessions/--<encoded header.cwd>--/`
      （指定 `--agent-dir` 时为该目录，否则为 pi-cpp 配置目录）
 - 文件名保留 timestamp 与 id：`<sanitized timestamp>_<id>.jsonl`。

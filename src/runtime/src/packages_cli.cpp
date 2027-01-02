@@ -165,7 +165,7 @@ Json manifestToJson(const PackageManifest& manifest) {
     for (const auto& value : values) array.push(value);
     return array;
   };
-  resources.set("extensions", toArray(manifest.extensions));
+  resources.set("plugins", toArray(manifest.plugins));
   resources.set("skills", toArray(manifest.skills));
   resources.set("prompts", toArray(manifest.prompts));
   Json out = Json::object();
@@ -598,7 +598,7 @@ int packagesInfo(const PkgCliOptions& options, const PkgContext& context) {
     if (!found->record.description.empty()) std::cout << "Description: " << found->record.description << "\n";
     if (!found->record.license.empty()) std::cout << "License: " << found->record.license << "\n";
     if (found->valid) {
-      std::cout << "Extensions: " << found->manifest.extensions.size() << "\n"
+      std::cout << "Plugins: " << found->manifest.plugins.size() << "\n"
                 << "Skills: " << found->manifest.skills.size() << "\n"
                 << "Prompts: " << found->manifest.prompts.size() << "\n";
     }
@@ -610,16 +610,16 @@ int packagesInfo(const PkgCliOptions& options, const PkgContext& context) {
 
 int packagesValidate(const PkgCliOptions& options, const PkgContext& context) {
   if (options.positional.empty()) {
-    std::cerr << "pi-cpp: packages validate requires a package directory or pi-package.json\n";
+    std::cerr << "pi-cpp: packages validate requires a package directory or pi-cpp-package.json\n";
     return 2;
   }
   fs::path path = options.positional[0];
   if (path.is_relative()) path = fs::path(context.cwd) / path;
   std::error_code ec;
   if (fs::is_regular_file(path, ec)) {
-    if (path.filename() == "pi-package.json") path = path.parent_path();
+    if (path.filename() == "pi-cpp-package.json") path = path.parent_path();
     else {
-      std::cerr << "pi-cpp: packages: expected a package directory or pi-package.json\n";
+      std::cerr << "pi-cpp: packages: expected a package directory or pi-cpp-package.json\n";
       return 1;
     }
   }
@@ -642,7 +642,7 @@ int packagesValidate(const PkgCliOptions& options, const PkgContext& context) {
   } else {
     if (ok) {
       std::cout << "Valid package " << manifest.name << "@" << manifest.version << ": "
-                << manifest.extensions.size() << " extension path(s), "
+                << manifest.plugins.size() << " plugin path(s), "
                 << manifest.skills.size() << " skill path(s), "
                 << manifest.prompts.size() << " prompt path(s)\n";
     } else {
@@ -754,7 +754,7 @@ int packagesUpdate(const PkgCliOptions& options, const PkgContext& context) {
 // ---------------------------------------------------------------------------
 
 fs::path newProjectPiDir(const PkgContext& context) {
-  return fs::path(context.cwd) / ".pi";
+  return fs::path(context.cwd) / ".pi-cpp";
 }
 
 fs::path packageSettingsPath(const PkgContext& context, bool projectScope) {
@@ -994,7 +994,7 @@ bool isRemotePackageSource(const std::string& source) {
     for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return value;
   }();
-  for (const char* prefix : {"npm:", "git:", "git+", "https://", "http://", "ssh://",
+  for (const char* prefix : {"git:", "git+", "https://", "http://", "ssh://",
                             "git@", "github:"}) {
     if (lower.rfind(prefix, 0) == 0) return true;
   }
@@ -1014,9 +1014,9 @@ const char* kPackagesHelp = R"(Usage:
 
 Options:
   --agent-dir <dir>   Agent/config directory (user scope root)
-  --cwd <dir>         Project directory (project scope root: <cwd>/.pi or legacy <cwd>/.pi-cpp)
+  --cwd <dir>         Project directory (project scope root: <cwd>/.pi-cpp)
   --scope user|project
-  --local, -l         Install/remove in project scope (<cwd>/.pi/settings.json)
+  --local, -l         Install/remove in project scope (<cwd>/.pi-cpp/settings.json)
   --approve, -a / --no-approve, -na   Override project trust for this invocation
   --json
 )";
@@ -1099,8 +1099,8 @@ int runPackagesCli(int argc, char** argv) {
 }
 
 // ---------------------------------------------------------------------------
-// Extensions CLI (pi-agent extension entries: file, index.{ts,js}, or
-// package.json "pi.extensions")
+// Extensions CLI (plugin entries: file, index.{ts,js}, or
+// package.json "pi-cpp.plugins")
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -1159,7 +1159,7 @@ bool summarizeDirectoryUnit(const fs::path& dir, const std::string& source,
                             const std::string& packageName, const std::string& packageVersion,
                             ExtensionSummary* out, std::vector<std::string>* diagnostics) {
   // Returns true if `dir` itself looks like an extension unit (has package.json,
-  // pi.extensions, or index.*), false if the caller should treat it as a container.
+  // pi-cpp.plugins, or index.*), false if the caller should treat it as a container.
   std::error_code ec;
   ExtensionSummary summary;
   summary.extensionDir = dir;
@@ -1184,18 +1184,24 @@ bool summarizeDirectoryUnit(const fs::path& dir, const std::string& source,
         summary.name = manifest.stringOr("name", summary.name);
         summary.version = manifest.stringOr("version");
         summary.description = manifest.stringOr("description");
-        if (const Json* piField = manifest.find("pi"); piField && piField->isObject()) {
+        if (const Json* legacyPi = manifest.find("pi"); legacyPi && legacyPi->isObject()) {
+          diagnostics->push_back(
+              "package.json \"pi\" manifest is no longer supported; use \"pi-cpp\" with "
+              "plugins/skills/prompts");
+        }
+        if (const Json* pluginManifest = manifest.find("pi-cpp");
+            pluginManifest && pluginManifest->isObject()) {
           found = true;
-          if (piField->find("native")) {
-            diagnostics->push_back("pi.native is not supported by pi-cpp");
+          if (pluginManifest->find("native")) {
+            diagnostics->push_back("pi-cpp.native is not supported by pi-cpp");
           }
-          if (const Json* extArray = piField->find("extensions"); extArray) {
-            if (!extArray->isArray()) {
-              diagnostics->push_back("pi.extensions must be an array of paths");
+          if (const Json* pluginArray = pluginManifest->find("plugins"); pluginArray) {
+            if (!pluginArray->isArray()) {
+              diagnostics->push_back("pi-cpp.plugins must be an array of paths");
             } else {
-              for (const auto& item : extArray->asArray()) {
+              for (const auto& item : pluginArray->asArray()) {
                 if (!item.isString() || item.asString().empty()) {
-                  diagnostics->push_back("pi.extensions entries must be non-empty strings");
+                  diagnostics->push_back("pi-cpp.plugins entries must be non-empty strings");
                   continue;
                 }
                 fs::path entry(item.asString());
@@ -1203,7 +1209,7 @@ bool summarizeDirectoryUnit(const fs::path& dir, const std::string& source,
                 entry = entry.lexically_normal();
                 std::error_code eec;
                 if (!fs::exists(entry, eec)) {
-                  diagnostics->push_back("pi.extensions path does not exist: " + item.asString());
+                  diagnostics->push_back("pi-cpp.plugins path does not exist: " + item.asString());
                   continue;
                 }
                 if (fs::is_regular_file(entry, eec)) {
@@ -1221,16 +1227,16 @@ bool summarizeDirectoryUnit(const fs::path& dir, const std::string& source,
                     }
                   }
                   if (!dirEntry) {
-                    diagnostics->push_back("pi.extensions directory has no index file: " +
+                    diagnostics->push_back("pi-cpp.plugins directory has no index file: " +
                                            item.asString());
                   }
                 } else {
-                  diagnostics->push_back("pi.extensions path is not a file or directory: " +
+                  diagnostics->push_back("pi-cpp.plugins path is not a file or directory: " +
                                          item.asString());
                 }
               }
               if (summary.entryPoints.empty() && diagnostics->empty()) {
-                diagnostics->push_back("pi.extensions declares no entry points");
+                diagnostics->push_back("pi-cpp.plugins declares no entry points");
               }
             }
           }
@@ -1239,7 +1245,7 @@ bool summarizeDirectoryUnit(const fs::path& dir, const std::string& source,
     }
   }
   if (!found || (summary.entryPoints.empty() && hasPackageJson && !summary.version.empty())) {
-    // No pi.extensions declaration: accept index.{ts,js} directly.
+    // No pi-cpp.plugins declaration: accept index.{ts,js} directly.
     if (summary.entryPoints.empty()) {
       for (const char* idx : kIndexNames) {
         const fs::path candidate = dir / idx;
@@ -1356,28 +1362,23 @@ std::vector<ExtensionSummary> discoverExtensions(const PkgContext& context,
                                                  std::vector<std::string>* globalDiagnostics) {
   std::map<std::string, ExtensionSummary> seen;
   std::error_code ec;
-  const fs::path projectDir = fs::path(context.cwd) / ".pi" / "extensions";
+  const fs::path projectDir = fs::path(context.cwd) / ".pi-cpp" / "plugins";
   if (fs::is_directory(projectDir, ec)) {
     if (context.projectTrusted) {
       scanExtensionContainer(projectDir, "direct", "project", true, "", "", &seen,
                              globalDiagnostics);
     } else if (globalDiagnostics) {
-      globalDiagnostics->push_back("project .pi/extensions ignored because project is not trusted");
+      globalDiagnostics->push_back("project .pi-cpp/plugins ignored because project is not trusted");
     }
   }
-  const fs::path legacyDir = fs::path(context.cwd) / ".pi-cpp" / "extensions";
-  if (fs::is_directory(legacyDir, ec) && globalDiagnostics) {
-    globalDiagnostics->push_back(
-        "legacy .pi-cpp/extensions protocol has been removed; migrate to .pi/extensions");
-  }
-  scanExtensionContainer(context.dirs.userDir / "extensions", "direct", "user", true, "", "",
+  scanExtensionContainer(context.dirs.userDir / "plugins", "direct", "user", true, "", "",
                          &seen, globalDiagnostics);
   // Enabled packages.
   PackageResolution packages =
       resolvePackages(context.dirs.userDir, fs::path(context.cwd), context.projectTrusted);
   for (const auto& package : packages.packages) {
     if (!package.valid || !package.enabled) continue;
-    for (const auto& path : package.manifest.extensions) {
+    for (const auto& path : package.manifest.plugins) {
       scanExtensionPath(fs::path(path), "package", package.scope, context.projectTrusted,
                         package.manifest.name, package.manifest.version, &seen,
                         globalDiagnostics);
@@ -1386,7 +1387,7 @@ std::vector<ExtensionSummary> discoverExtensions(const PkgContext& context,
   std::set<std::string> packagePaths;
   for (const auto& package : packages.packages) {
     if (!package.valid) continue;
-    for (const auto& path : package.manifest.extensions)
+    for (const auto& path : package.manifest.plugins)
       packagePaths.insert(canonicalPackagePath(path));
   }
   for (const auto& rawPath : config.extensionPaths) {
@@ -1437,9 +1438,9 @@ const char* kExtensionsHelp = R"(Usage:
   pi-cpp extensions info <name|path> [--json]
   pi-cpp extensions validate <path> [--json]
 
-Lists pi-agent extension entry points from project (.pi/extensions), user
-(agentDir/extensions), enabled packages and configured resource paths.
-Manifests use package.json "pi.extensions" (or an index.{ts,js} entry file).
+Lists plugin entry points from project (.pi-cpp/plugins), user (agentDir/plugins),
+enabled packages and configured resource paths.
+Manifests use package.json "pi-cpp": { "plugins": [...] } (or an index.{ts,js} entry file).
 
 Options:
   --agent-dir <dir>   Agent/config directory

@@ -445,7 +445,7 @@ void testCompactionPreservesSystemPrompt() {
 
 void testSkills() {
   TempDir temp;
-  fs::path projectSkill = temp.path / ".pi" / "skills" / "pdf-tools" / "SKILL.md";
+  fs::path projectSkill = temp.path / ".pi-cpp" / "skills" / "pdf-tools" / "SKILL.md";
   writeFile(projectSkill,
             "---\n"
             "name: pdf-tools\n"
@@ -471,11 +471,11 @@ void testSkills() {
             "description: Duplicate name.\n"
             "---\n"
             "Duplicate body.\n");
-  fs::path missingDesc = temp.path / ".pi" / "skills" / "broken" / "SKILL.md";
+  fs::path missingDesc = temp.path / ".pi-cpp" / "skills" / "broken" / "SKILL.md";
   writeFile(missingDesc, "---\nname: broken\n---\nBody without description.\n");
-  fs::path rootMd = temp.path / ".pi" / "skills" / "standalone.md";
+  fs::path rootMd = temp.path / ".pi-cpp" / "skills" / "standalone.md";
   writeFile(rootMd, "---\nname: standalone\ndescription: Standalone skill.\n---\nStandalone body.\n");
-  fs::path rootNoDesc = temp.path / ".pi" / "skills" / "nodesc.md";
+  fs::path rootNoDesc = temp.path / ".pi-cpp" / "skills" / "nodesc.md";
   writeFile(rootNoDesc, "# Just markdown\nNo description.\n");
 
   LoadSkillsOptions options;
@@ -583,7 +583,7 @@ void testPromptTemplates() {
             "---\ndescription: Review changes\nargument-hint: \"[focus]\"\n---\n"
             "Review ${1:-everything} for $@.\n");
   writeFile(userDir / "fallback.md", "First non-empty line description.\nBody.\n");
-  fs::path projectDir = temp.path / ".pi" / "prompts";
+  fs::path projectDir = temp.path / ".pi-cpp" / "prompts";
   writeFile(projectDir / "fix.md", "---\ndescription: Fix it\n---\nFix $1.\n");
   fs::path explicitFile = temp.path / "extra.md";
   writeFile(explicitFile, "---\ndescription: Extra\n---\nExtra body.\n");

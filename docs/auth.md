@@ -8,10 +8,10 @@ OpenAI ChatGPT（`openai`）与 OpenAI Codex（`openai-codex`）。
 
 位置：
 
-- 默认写入：`~/.config/.pi-cpp/auth.json`（Windows 为 `%APPDATA%/.pi-cpp/auth.json`，macOS 为
-  `~/Library/Application Support/pi-cpp/auth.json`；可用 `PI_CPP_AGENT_DIR` 覆盖）
-- 默认只读回退：`~/.pi/agent/auth.json`（或 `PI_CODING_AGENT_DIR` 指定目录）
-- 使用 `--agent-dir <dir>` 时读写该目录下的 `auth.json`，可与 pi 共享凭据
+- 默认写入：Linux/macOS `${XDG_CONFIG_HOME:-~/.config}/pi-cpp/auth.json`（默认 `~/.config/pi-cpp/auth.json`；
+  Windows 为 `%APPDATA%\pi-cpp\auth.json`；可用 `PI_CPP_AGENT_DIR` 覆盖）
+- 不再读取 `~/.pi/agent/auth.json` 或 `.config/.pi-cpp/`（不保留兼容、不自动迁移）
+- 使用 `--agent-dir <dir>` 时读写该目录下的 `auth.json`
 
 文件为 JSON 对象，key 为 provider id；兼容 pi 的两种凭据结构：
 
@@ -576,6 +576,8 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
 
 - 统一 `identity`：`src/ai/src/identity.cpp` 实现 ClientIdentity/UA/attribution/OpenCode session 头；
   所有 HTTP 适配器接入，RPC 默认 coding-agent identity，`PI_ATTRIBUTION` 可覆盖 attribution。
+  默认 User-Agent 为 `pi-cpp/<版本>`（`kPiCppVersion`，当前 `0.1.0`；provider 强制专用 UA 保留）；
+  attribution/`originator: pi` 按 provider 兼容保留（`@earendil-works/pi-ai` 模拟版本仍为 `1.12.0`）。
 - 已内置 flow：`openai`、`openai-codex`、`anthropic`、`github-copilot`、`google-ai-ultra`、
   `openrouter`、`kimi-coding`、`meta`、`xai`、`radius`；均以 mock 端点覆盖登录/刷新/applyAuth。
 - `openai-codex-responses`、`google-interactions`、`azure-openai-responses`、
@@ -718,16 +720,9 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
   `availableModelIds`/`availableClassifierModelIds` 过滤内置目录。
 - **默认模型**：未指定 CLI/settings 模型时优先使用各 provider 的上游默认模型（`defaultModelPerProvider`），
   再回退首个可用聊天模型。
-- **真实 provider E2E**：`scripts/real_provider_e2e.py` 按 `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/
-  `GEMINI_API_KEY`/`OPENROUTER_API_KEY`/`MISTRAL_API_KEY`/`GROQ_API_KEY`/`DEEPSEEK_API_KEY`/
-  `XAI_API_KEY`/`CEREBRAS_API_KEY`/Azure env 自动选择 provider，未配置 key 的 provider 跳过；
-  支持 `PI_E2E_PROVIDERS`、`PI_E2E_MODEL_<PROVIDER>`、`--agent-dir`（OAuth `auth.json`）、
-  `--json-out`、`--dry-run`。
-  `--dry-run` 在凭据检查之前为每个选中 provider 输出 `would-run` 计划（模型、鉴权方式、已配置/
-  缺失的凭据与必需环境变量、OAuth `authStoreAvailable`），不发网络请求、不启动子进程；
-  缺少真实 key/OAuth 时也可用于验证脚本与 CI 流程。
-  手动触发 `.github/workflows/real-provider.yml` 时可选择 `dry_run` 输入。
-  完整凭据矩阵、命令与验收记录模板见 [acceptance-runbook.md](acceptance-runbook.md)。
+- **真实 provider E2E**：`scripts/real_provider_e2e.py` 与 `.github/workflows/real-provider.yml`
+  已随 2027-01-02 范围冻结删除；真实厂商 key 验收暂不做，协议行为由 mock HTTP/SSE 测试覆盖。
+  历史验收记录见 [acceptance-runbook.md](acceptance-runbook.md)。
 
 ## models.json 配置值解析（`!command` / 环境变量 / headers）
 

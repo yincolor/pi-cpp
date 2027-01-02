@@ -56,29 +56,18 @@ fs::path homePath() {
   return home.empty() ? fs::path() : fs::path(home);
 }
 
-fs::path defaultPiAgentDirPath() {
-  std::string override = getEnv("PI_CODING_AGENT_DIR");
-  if (!override.empty()) return fs::path(override);
-  const fs::path home = homePath();
-  return home.empty() ? fs::path(".pi/agent") : home / ".pi" / "agent";
-}
-
-fs::path defaultPiCppDirPath() {
+fs::path defaultAgentDirPath() {
   std::string override = getEnv("PI_CPP_AGENT_DIR");
   if (!override.empty()) return fs::path(override);
 #ifdef _WIN32
   std::string appData = getEnv("APPDATA");
-  if (!appData.empty()) return fs::path(appData) / ".pi-cpp";
-#elif defined(__APPLE__)
-  const fs::path home = homePath();
-  if (!home.empty()) return home / "Library" / "Application Support" / "pi-cpp";
-#else
+  if (!appData.empty()) return fs::path(appData) / "pi-cpp";
+#endif
   std::string xdg = getEnv("XDG_CONFIG_HOME");
   if (!xdg.empty()) return fs::path(xdg) / "pi-cpp";
   const fs::path home = homePath();
-  if (!home.empty()) return home / ".config" / ".pi-cpp";
-#endif
-  return fs::path(".pi-cpp");
+  if (!home.empty()) return home / ".config" / "pi-cpp";
+  return fs::path("pi-cpp");
 }
 
 bool isTty(FILE* stream) {
@@ -1008,15 +997,15 @@ ImportSessionResult importSessionFile(const std::string& inputPath, const std::s
       dir = fs::current_path(cwdEc) / dir;
     }
     targetDir = dir;
-  } else if (!getEnv("PI_CODING_AGENT_SESSION_DIR").empty()) {
-    fs::path dir(getEnv("PI_CODING_AGENT_SESSION_DIR"));
+  } else if (!getEnv("PI_CPP_SESSION_DIR").empty()) {
+    fs::path dir(getEnv("PI_CPP_SESSION_DIR"));
     if (dir.is_relative()) {
       std::error_code cwdEc;
       dir = fs::current_path(cwdEc) / dir;
     }
     targetDir = dir;
   } else {
-    const fs::path configDir = agentDir.empty() ? defaultPiCppDirPath() : fs::path(agentDir);
+    const fs::path configDir = agentDir.empty() ? defaultAgentDirPath() : fs::path(agentDir);
     targetDir = pi::session::defaultSessionDir(fs::path(cwd), configDir);
   }
   for (const auto& existing : listSessionsInDir(targetDir)) {
@@ -1143,7 +1132,7 @@ int runCompletionCli(int argc, char** argv) {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   local commands="auth mcp sessions stats doctor completion packages extensions import share bug usage update"
-  local options="--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --extension-runtime --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --max-turns --max-cost --output-schema --theme --use-theme --no-themes --tui-mode"
+  local options="--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --max-turns --max-cost --output-schema --theme --use-theme --no-themes --tui-mode"
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$commands $options" -- "$cur") )
     return 0
@@ -1174,7 +1163,7 @@ complete -F _pi_cpp_completion pi-cpp pi
 _pi_cpp() {
   local -a commands options
   commands=(auth mcp sessions stats doctor completion packages extensions import share bug usage update)
-  options=(--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --extension-runtime --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --theme --use-theme --no-themes --tui-mode)
+  options=(--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --theme --use-theme --no-themes --tui-mode)
   if (( CURRENT == 2 )); then
     _describe 'command' commands
     _describe 'option' options
@@ -1208,7 +1197,6 @@ complete -c pi-cpp -l continue -s c
 complete -c pi-cpp -l resume -s r
 complete -c pi-cpp -l no-session
 complete -c pi-cpp -l no-extensions
-complete -c pi-cpp -l extension-runtime -d 'Extension runtime: quickjs, node, or auto' -r -f -a 'quickjs node auto'
 complete -c pi-cpp -l no-mcp
 complete -c pi-cpp -l export -r
 complete -c pi-cpp -l list-models
@@ -1222,7 +1210,7 @@ complete -c pi-cpp -l tui-mode -xa 'regular fullscreen'
   std::cout << R"POWERSHELL(Register-ArgumentCompleter -Native -CommandName pi-cpp,pi -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
   $commands = 'auth','mcp','sessions','stats','doctor','completion','packages','extensions','import','share','bug','usage','update'
-  $options = '--help','--version','--print','--mode','--provider','--model','--thinking','--agent-dir','--session','--session-id','--session-dir','--continue','--resume','--fork','--no-session','--no-extensions','--extension-runtime','--no-mcp','--export','--list-models','--tools','--exclude-tools','--no-tools','--theme','--use-theme','--no-themes','--tui-mode'
+  $options = '--help','--version','--print','--mode','--provider','--model','--thinking','--agent-dir','--session','--session-id','--session-dir','--continue','--resume','--fork','--no-session','--no-extensions','--no-mcp','--export','--list-models','--tools','--exclude-tools','--no-tools','--theme','--use-theme','--no-themes','--tui-mode'
   $items = if ($wordToComplete.StartsWith('-')) { $options } else { $commands + $options }
   $items | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
@@ -1320,11 +1308,9 @@ int runDoctorCli(int argc, char** argv) {
     }
     return fs::current_path(ec);
   }();
-  const fs::path piCppDir = defaultPiCppDirPath();
-  const fs::path piAgentDir = defaultPiAgentDirPath();
-  const fs::path agentDir =
-      args.agentDir.empty() ? piAgentDir : fs::path(args.agentDir);
-  const fs::path sessionConfigDir = args.agentDir.empty() ? piCppDir : fs::path(args.agentDir);
+  const fs::path piCppDir = defaultAgentDirPath();
+  const fs::path agentDir = args.agentDir.empty() ? piCppDir : fs::path(args.agentDir);
+  const fs::path sessionConfigDir = agentDir;
 
   Json checks = Json::array();
   int problems = 0;
@@ -1420,15 +1406,11 @@ int runDoctorCli(int argc, char** argv) {
     addCheck(id, "ok", "valid " + path.string(), &details);
   };
   checkJsonFile("settings.json", piCppDir / "settings.json");
-  if (piAgentDir != piCppDir) checkJsonFile("settings.json(fallback)", piAgentDir / "settings.json");
   checkJsonFile("settings.json(project)", cwd / ".pi-cpp" / "settings.json");
-  checkJsonFile("settings.json(project-pi)", cwd / ".pi" / "settings.json");
   checkJsonFile("models.json", agentDir / "models.json");
   checkJsonFile("models-store.json", agentDir / "models-store.json");
   checkJsonFile("auth.json", sessionConfigDir / "auth.json");
-  if (agentDir != sessionConfigDir) checkJsonFile("auth.json(fallback)", agentDir / "auth.json");
   checkJsonFile("mcp.json", sessionConfigDir / "mcp.json");
-  if (agentDir != sessionConfigDir) checkJsonFile("mcp.json(fallback)", agentDir / "mcp.json");
   checkJsonFile("packages.json", sessionConfigDir / "packages.json");
   checkJsonFile("packages.json(project)", cwd / ".pi-cpp" / "packages.json");
 
@@ -1552,8 +1534,7 @@ int runDoctorCli(int argc, char** argv) {
   // Native packages: validate manifests, conflicts, and project trust.
   {
     std::string defaultTrust = "ask";
-    const std::vector<fs::path> userSettingsCandidates = {piCppDir / "settings.json",
-                                                           piAgentDir / "settings.json"};
+    const std::vector<fs::path> userSettingsCandidates = {piCppDir / "settings.json"};
     for (const auto& settingsPath : userSettingsCandidates) {
       std::string text;
       if (!readTextFile(settingsPath, &text) || trimAscii(text).empty()) continue;
@@ -1715,8 +1696,7 @@ void redactSecrets(Json& value) {
 
 std::string readSettingsCommand(const std::string& key) {
   const std::vector<fs::path> candidates = {
-      defaultPiCppDirPath() / "settings.json",
-      defaultPiAgentDirPath() / "settings.json",
+      defaultAgentDirPath() / "settings.json",
   };
   for (const auto& path : candidates) {
     std::string text;
@@ -1933,8 +1913,7 @@ BugReportResult buildBugReport(const std::string& hint, const std::string& cwdAr
   fs::path cwd = cwdArg.empty() ? fs::current_path(ec) : fs::path(cwdArg);
   if (cwd.is_relative()) cwd = fs::current_path(ec) / cwd;
   cwd = fs::absolute(cwd, ec).lexically_normal();
-  const fs::path piCppDir = defaultPiCppDirPath();
-  const fs::path piAgentDir = defaultPiAgentDirPath();
+  const fs::path piCppDir = defaultAgentDirPath();
   const fs::path agentDirPath = agentDir.empty() ? piCppDir : fs::path(agentDir);
 
   Json report = Json::object();
@@ -1960,7 +1939,7 @@ BugReportResult buildBugReport(const std::string& hint, const std::string& cwdAr
   Json envNames = Json::array();
   for (const auto& item : [&]() {
          std::vector<std::string> names;
-         for (const char* name : {"PI_CPP_AGENT_DIR", "PI_CODING_AGENT_DIR", "PI_MODELS_JSON",
+         for (const char* name : {"PI_CPP_AGENT_DIR", "PI_MODELS_JSON",
                                   "PI_SESSION_DIR", "PI_PACKAGE_DIR", "PI_OFFLINE"}) {
            if (!getEnv(name).empty()) names.push_back(name);
          }
@@ -1986,13 +1965,10 @@ BugReportResult buildBugReport(const std::string& hint, const std::string& cwdAr
     settings.set(label, std::move(parsed));
   };
   includeSettings("userConfig", piCppDir / "settings.json");
-  includeSettings("fallbackConfig", piAgentDir / "settings.json");
   includeSettings("projectConfig", cwd / ".pi-cpp" / "settings.json");
-  includeSettings("projectFallbackConfig", cwd / ".pi" / "settings.json");
   report.set("settings", std::move(settings));
   Json providers = Json::array();
-  AuthStore authStore(agentDirPath / "auth.json",
-                      agentDirPath == piAgentDir ? fs::path() : piAgentDir / "auth.json");
+  AuthStore authStore(agentDirPath / "auth.json", fs::path());
   std::vector<std::string> providerIds;
   std::string authError;
   if (authStore.listProviders(&providerIds, &authError)) {
@@ -2001,8 +1977,7 @@ BugReportResult buildBugReport(const std::string& hint, const std::string& cwdAr
   report.set("credentialProviders", std::move(providers));
   if (!authError.empty()) report.set("credentialError", authError);
   Json mcpFiles = Json::array();
-  for (const fs::path& path : {agentDirPath / "mcp.json", cwd / ".pi-cpp" / "mcp.json",
-                               cwd / ".pi" / "mcp.json"}) {
+  for (const fs::path& path : {agentDirPath / "mcp.json", cwd / ".pi-cpp" / "mcp.json"}) {
     std::error_code existsEc;
     if (fs::is_regular_file(path, existsEc) && !existsEc) mcpFiles.push(path.string());
   }
@@ -2011,7 +1986,7 @@ BugReportResult buildBugReport(const std::string& hint, const std::string& cwdAr
   // Upstream parity (core/bug-report.ts): include recent crash records from
   // the agent-dir crash log, redacted through the same secret filter.
   Json crashes = Json::array();
-  for (const fs::path& path : {agentDirPath / "crashes.json", piAgentDir / "crashes.json"}) {
+  for (const fs::path& path : {agentDirPath / "crashes.json"}) {
     std::string text;
     if (!readTextFile(path, &text) || trimAscii(text).empty()) continue;
     std::string parseError;

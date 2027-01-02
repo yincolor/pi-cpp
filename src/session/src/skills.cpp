@@ -383,7 +383,7 @@ SkillRegistry SkillRegistry::load(const LoadSkillsOptions& options) {
         (home && *home) ? fs::path(home) / ".agents" / "skills" : fs::path();
     if (!userAgentsSkills.empty()) registry.loadDir(userAgentsSkills, true);
     if (!options.cwd.empty() && options.projectTrusted) {
-      registry.loadDir(options.cwd / ".pi" / "skills", true);
+      registry.loadDir(options.cwd / ".pi-cpp" / "skills", true);
       // Project .agents/skills directories from cwd up to the git repo root
       // (or filesystem root), excluding the user's ~/.agents/skills.
       const fs::path cwdAbs = fs::absolute(options.cwd);
@@ -415,7 +415,6 @@ SkillRegistry SkillRegistry::load(const LoadSkillsOptions& options) {
         if (parent == dir || parent.empty()) break;
         dir = parent;
       }
-      registry.loadDir(options.cwd / ".pi-cpp" / "skills", true);
     }
   }
   return registry;

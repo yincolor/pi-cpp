@@ -4,13 +4,12 @@
 
 ## 项目配置位置与信任
 
-- 用户级配置（只读回退/共享由 `--agent-dir`、`PI_CODING_AGENT_DIR` 控制）：
+- 用户级配置（由 `--agent-dir`、`PI_CPP_AGENT_DIR` 控制，默认 `~/.config/pi-cpp/`）：
   - `settings.json`
-- 项目级配置目录：`<cwd>/.pi/settings.json`，并兼容 pi-cpp 自己的 `<cwd>/.pi-cpp/settings.json`
-  （两者都存在时 `.pi` 先加载、`.pi-cpp` 覆盖其标量/对象键）。
+- 项目级配置目录：`<cwd>/.pi-cpp/settings.json`（不再读取项目 `.pi/`）。
 - 项目配置与资源（`settings.json`、项目 `SYSTEM.md` / `APPEND_SYSTEM.md`、项目 `mcp.json`、
-  `.pi/extensions`、`.pi`/`.pi-cpp` `skills`/`prompts`、cwd 及祖先 `.agents/skills`、项目
-  `packages` 配置与项目包存储 `.pi/npm`/`.pi/git`、项目 native packages）属于 trust 敏感资源：
+  `.pi-cpp/plugins`、`.pi-cpp` `skills`/`prompts`、cwd 及祖先 `.agents/skills`、项目
+  `packages` 配置与项目包存储 `.pi-cpp/npm`/`.pi-cpp/git`、项目 native packages）属于 trust 敏感资源：
   只有 `projectTrusted == true` 时加载；未信任时跳过并在 stderr 输出
   `pi-cpp: trust: <资源> ignored because project is not trusted` 诊断。`pi-cpp packages install/remove -l`
   要求 `--approve` 或 trust store 中已有明确 trust 决策。
@@ -18,13 +17,13 @@
   trust 门控，始终按全局/祖先链/worktree shadow 规则加载。
 - 信任决策顺序：
   1. CLI `--approve/-a`（true）或 `--no-approve/-na`（false）覆盖；
-  2. 若 cwd 无任何 trust 需要资源（`.pi`/`.pi-cpp` 下的 settings/mcp/extensions/skills/prompts/
+  2. 若 cwd 无任何 trust 需要资源（`.pi-cpp` 下的 settings/mcp/plugins/skills/prompts/
      SYSTEM.md/APPEND_SYSTEM.md、祖先 `.agents/skills`）则默认受信任（可被 trust 缓存覆盖）；
   3. `trust.json` 中最近祖先目录已有明确 allow/deny 时使用该决定；
   4. 否则使用用户级 settings 的 `defaultProjectTrust`（`ask` 在非交互模式下视为 false）。
 - 项目级 settings 中的 `defaultProjectTrust` 被忽略（只允许用户级设置）。
-- 例外：项目 `.pi/settings.json` 的 `sessionDir` 在信任判定之前读取（`--session-dir` >
-  `PI_CODING_AGENT_SESSION_DIR` > 项目 settings > 用户 settings）；相对路径相对 cwd，
+- 例外：项目 `.pi-cpp/settings.json` 的 `sessionDir` 在信任判定之前读取（`--session-dir` >
+  `PI_CPP_SESSION_DIR` > 项目 settings > 用户 settings）；相对路径相对 cwd，
   支持 `~`。
 
 ## 设置合并语义
@@ -45,7 +44,7 @@
   `sessionDir`（信任判定前读取）、`compaction.{enabled,reserveTokens,keepRecentTokens,modelOverrides}`、
   `branchSummary.{reserveTokens,skipPrompt}`（上游无 branchSummary 模型覆盖设置；branch summary
   使用当前 active model）、`retry.*` 与嵌套 `retry.provider.*`、`packages`（string 或对象
-  `{source, autoload?, extensions?, skills?, prompts?, themes?}`）、
+  `{source, autoload?, plugins?, skills?, prompts?, themes?}`）、
   `steeringMode`、`followUpMode`、`shellPath`（兼容旧键 `bash.path`）、`shellCommandPrefix`、
   `codemode.{mode,inlineBudget,timeoutMs,memoryLimitMb}`、
   `images.{autoResize,blockImages}`、`terminal.{showImages,imageWidthCells}`、
@@ -56,11 +55,12 @@
   写入）、`httpProxy`（仅用户级）、
   `httpIdleTimeoutMs`（数字或 `"disabled"`，`0` 表示禁用）、
   `transport`（`auto`/`sse`/`websocket`/`websocket-cached`，兼容旧 `websockets` 布尔）、
-  `websocketConnectTimeoutMs`（默认 15000）、`extensionRuntime`、资源数组
+  `websocketConnectTimeoutMs`（默认 15000）、资源数组
   `extensions` / `skills` / `prompts`（支持 `+path` 精确包含、`-path` 精确排除、`!pattern` glob 排除；
-  相对路径用户级相对配置目录、项目级相对 `<cwd>/.pi`）。
-- `SYSTEM.md` / `APPEND_SYSTEM.md` 发现顺序：显式 CLI >（受信任时）`.pi-cpp` > `.pi` >
-  配置目录 > agent 目录；项目文件不加载时回退到用户级文件。
+  相对路径用户级相对配置目录、项目级相对 `<cwd>/.pi-cpp`；settings 中该路径数组键名暂仍为
+  `extensions`，对应插件发现目录为 `plugins/`）。
+- `SYSTEM.md` / `APPEND_SYSTEM.md` 发现顺序：显式 CLI >（受信任时）`.pi-cpp` >
+  配置目录 > agent 目录；项目文件不加载时回退到用户级文件（不再回退项目 `.pi`）。
 
 ## Git worktree 上下文文件回退
 
@@ -79,8 +79,8 @@
 - 比较基于规范化（canonical）路径，处理 worktree `.git` 中 realpath 与符号链接 cwd 不一致。
 - 普通仓库、sibling worktree、普通 submodule、bare 布局保持原有祖先继承行为。
 - 上下文文件加载不要求项目 trust（与上游 pi 1.11 `loadProjectContextFiles` 一致）。
-- 项目 `.pi/extensions`（如存在）在未信任时不进入运行时或 `extensions` CLI；旧 `.pi-cpp/extensions` 不再扫描（仅输出移除提示）；
-  未信任时 `extensions list` 会给出忽略诊断。
+- 项目 `.pi-cpp/plugins`（如存在）在未信任时不进入运行时或 `extensions` CLI；
+  未信任时 `extensions list` 会给出忽略诊断（CLI 子命令名仍沿用 `extensions`）。
 - `.agents/skills` 发现：受信任时从 cwd 向上扫描到 git 仓库根（无 git 时到文件系统根），排除用户
   `~/.agents/skills`（按规范化路径比较）；未信任时全部跳过。
 
@@ -88,17 +88,16 @@
 
 - `tests/rpc_test.py::test_context_and_system_prompt`：项目 `SYSTEM.md` / `APPEND_SYSTEM.md`
   在 `--approve` 下生效；`--system-prompt` / `--append-system-prompt` / `--no-context-files` 覆盖。
-- `tests/rpc_test.py::test_project_trust_gating`：未受信任时项目 `.pi`/`.pi-cpp` skills、prompts、
-  `.pi/extensions` 和祖先 `.agents/skills` 全部被跳过并产生 stderr 诊断，但 `AGENTS.md` 上下文
-  仍加载；`--approve` 后 skills/prompts/extension 全部可见。
+- 项目 trust 门控：`tests/test_plugins.cpp` 覆盖未受信任时项目 `.pi-cpp/plugins` 被跳过；
+  历史 `tests/rpc_test.py::test_project_trust_gating`（含 skills/prompts/祖先 `.agents/skills`
+  与 `AGENTS.md` 组合）随旧扩展夹具移除，相关组合回归待按自有插件 API 重建。
 - `tests/rpc_test.py::test_project_settings_and_worktree`：
   - 未受信任：项目 settings/SYSTEM.md 被忽略（即使项目里写了 `defaultProjectTrust: always`），
     但项目 `sessionDir` 已用于会话文件位置；
   - `--approve` 后：项目 `SYSTEM.md` 生效，`defaultTools: ["+edit"]` 在用户 `["read","bash"]`
     基础上添加 `edit`，项目 `steeringMode` 覆盖用户值；
   - 嵌套 linked worktree：加载 worktree 自己的 `AGENTS.md`，跳过主仓库同名 `AGENTS.md`。
-- 全套：`ctest --test-dir build --output-on-failure` 14/14 通过；
-  `scripts/compare_rpc.py` 6 records 0 diff。
+- 全套：`ctest --test-dir build --output-on-failure` 通过。
 
 ### settings 键行为细节
 
@@ -118,10 +117,10 @@
   适配器按该值选择 SSE 或 WebSocket（`auto` 优先 WS，流开始前失败回退 SSE 并缓存 session 回退；
   `websocket-cached`/`auto` 复用连接并增量续写）；其他适配器目前仍使用 SSE。
 - `websocketConnectTimeoutMs`：WebSocket 连接超时毫秒数（默认 15000）。
-- 扩展运行时：`extensionRuntime: "quickjs"|"node"|"auto"`（默认 auto：QuickJS 优先、加载失败回退系统 Node；`quickjs`/`node` 为严格模式；`--extension-runtime` > `PI_EXTENSION_RUNTIME` > settings；CLI 无效值报错，env 无效值警告并忽略）。
-- 资源数组：`extensions` 额外扩展入口路径或目录（`.ts`/`.js` 文件、含 index 的目录或容器目录），`skills`/`prompts`
+- 扩展运行时：固定为内嵌 QuickJS；`extensionRuntime` 设置、`--extension-runtime`、`PI_EXTENSION_RUNTIME` 与系统 Node 后端已移除（2027-01-02）。
+- 资源数组：`extensions` 额外插件入口路径或目录（`.ts`/`.js` 文件、含 index 的目录或容器目录），`skills`/`prompts`
   额外路径；排除项同时作用于默认发现与显式路径。`builtin:` 扩展名尚未处理。`packages` 数组已由
-  `packages_manager` 解析并注入 extensions/skills/prompts 资源（见 `docs/packages.md`）。
+  `packages_manager` 解析并注入插件/skills/prompts 资源（见 `docs/packages.md`）。
 
 ## 测试
 
@@ -129,10 +128,10 @@
   `terminal.{showImages,imageWidthCells}`。
 - `tests/rpc_test.py::test_settings_extended_update_and_bash_path`：`bash.path` 旧键映射、
   codemode/compaction/branchSummary/retry/images/http/themes 摘要与 `update_settings` 持久化/非法 patch 拒绝。
-- `tests/rpc_test.py::test_remaining_settings_keys`：`shellPath` 包装脚本 + `shellCommandPrefix` 经
-  RPC bash 生效；资源数组 include/exclude（skills、prompts glob、extensions extra path + 排除）；
-  `images.blockImages` 请求体无图片且带占位文本；`compaction.modelOverrides` 抑制自动压缩；
-  `tests/test_core.cpp::testSettingsKeysParsing` 覆盖 `terminal.{showImages,imageWidthCells}`。
+- 历史 `tests/rpc_test.py::test_remaining_settings_keys`（`shellPath`/`shellCommandPrefix` 经 RPC
+  bash 生效、资源数组 include/exclude、`images.blockImages`、`compaction.modelOverrides`）随旧扩展
+  夹具移除；`tests/test_core.cpp::testSettingsKeysParsing` 与
+  `test_settings_extended_update_and_bash_path` 仍覆盖设置解析/持久化，其余组合回归待按自有插件 API 重建。
 
 ## 已知限制
 
@@ -146,7 +145,7 @@
 
 - 项目信任要求包含 `.pi-cpp/packages.json` 与 `.pi-cpp/packages/`（旧 native packages，保留兼容）；
   未信任项目中的 native packages 会被忽略并诊断。新版 settings `packages` 的项目配置与
-  `.pi/npm`/`.pi/git` 同样受项目信任门控。
+  `.pi-cpp/npm`/`.pi-cpp/git` 同样受项目信任门控。
 
 ## TUI `/trust` 与 trust 元数据
 
@@ -162,6 +161,6 @@
 - 设置编辑：`/settings` 菜单通过 RPC `update_settings` 合并 patch 到 `<agent-dir>/settings.json`
   （`compaction.enabled`、`steeringMode`、`followUpMode`、`transport`、`retry.enabled`、
   `terminal.showImages`、`terminal.imageWidthCells`），并即时更新当前 RPC 会话状态。
-- 测试：`tests/rpc_test.py::test_tui_bridge` 覆盖 `/trust` 保存 trusted/untrusted 并校验
-  `trust.json` 值与 selector 的 `saved` 状态、启动期自动 trust 选择器、`/settings` 编辑持久化与
-  Ctrl+R 前缀过滤。
+- 测试：历史 `tests/rpc_test.py::test_tui_bridge`（含 `/trust` 保存/启动期自动选择器、`/settings`
+  编辑持久化、Ctrl+R 前缀过滤）依赖旧扩展夹具，已于 2027-01-02 移除；TUI 相关自动化回归待按
+  自有插件 API 重建（人工验收清单见 `docs/terminal-acceptance.md`）。

@@ -53,8 +53,8 @@ Global option:
   --agent-dir <dir>       Agent directory containing auth.json (default: pi-cpp config dir)
 
 Credentials are stored in auth.json. By default pi-cpp writes to its own
-~/.config/.pi-cpp/auth.json and falls back to reading ~/.pi/agent/auth.json.
-Use --agent-dir ~/.pi/agent to share pi's credentials.
+~/.config/pi-cpp/auth.json (or $PI_CPP_AGENT_DIR/auth.json).
+Use --agent-dir <dir> to read and write auth.json in another directory.
 )";
 
 bool isTtyStdin() {
@@ -511,7 +511,10 @@ int runLogin(const std::vector<std::string>& args, const std::string& agentDir,
       case OAuthNotify::Type::DeviceCode:
         std::cout << "Open " << event.verificationUri << " and enter code: " << event.userCode
                   << "\n";
-        if (!noBrowser && event.openBrowserOnConfirm) openBrowser(event.verificationUri);
+        if (!noBrowser && event.openBrowserOnConfirm) {
+          openBrowser(event.verificationUriComplete.empty() ? event.verificationUri
+                                                            : event.verificationUriComplete);
+        }
         std::cout << "Waiting for authentication...\n";
         break;
       case OAuthNotify::Type::Progress:

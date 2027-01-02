@@ -17,7 +17,7 @@ struct PackageManifest {
   std::string license;
   std::filesystem::path rootPath;
   std::filesystem::path manifestPath;
-  std::vector<std::string> extensions;
+  std::vector<std::string> plugins;
   std::vector<std::string> skills;
   std::vector<std::string> prompts;
 };
@@ -60,7 +60,7 @@ struct PackageResolution {
   std::vector<std::string> diagnostics;
 };
 
-// Parse and validate a package's pi-package.json. When strictChecks is true,
+// Parse and validate a package's pi-cpp-package.json. When strictChecks is true,
 // missing resource paths and unsupported entries are errors; otherwise they
 // are reported in diagnostics and skipped.
 bool parsePackageManifest(const std::filesystem::path& root, PackageManifest* out,
@@ -78,7 +78,7 @@ PackageResolution resolvePackages(const std::filesystem::path& userDir,
 
 // Extract a local archive (.tar, .tar.gz/.tgz, .zip) into an empty temporary
 // directory. On success returns the package root (either tempDir itself or a
-// single top-level directory containing pi-package.json).
+// single top-level directory containing pi-cpp-package.json).
 bool extractPackageArchive(const std::filesystem::path& archive,
                            const std::filesystem::path& tempDir,
                            std::filesystem::path* packageRoot, std::string* error);

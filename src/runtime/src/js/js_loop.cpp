@@ -55,6 +55,7 @@ class JsLoopImpl {
   std::thread::id thread_id{};
   std::string startup_error;
   std::atomic<bool> interrupt_requested{false};
+  std::atomic<int64_t> execution_timeout_ms{0};
   std::function<void(const std::string&)> error_handler;
   std::unordered_map<uint64_t, PendingPromise> promises;
   uint64_t next_promise_id = 1;
@@ -260,6 +261,10 @@ void JsLoop::clearInterrupt() {
   impl_->interrupt_requested.store(false, std::memory_order_relaxed);
 }
 
+void JsLoop::setExecutionTimeoutMs(int64_t timeout_ms) {
+  impl_->execution_timeout_ms.store(timeout_ms, std::memory_order_relaxed);
+}
+
 void JsLoop::setErrorHandler(std::function<void(const std::string&)> handler) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->error_handler = std::move(handler);
@@ -308,7 +313,18 @@ void JsLoop::threadMain() {
         }
       }
 
+      auto armWatchdog = [&]() {
+        const int64_t timeout_ms =
+            impl_->execution_timeout_ms.load(std::memory_order_relaxed);
+        if (timeout_ms <= 0 || runtime.hasExecutionDeadline()) return false;
+        runtime.setExecutionDeadline(std::chrono::milliseconds(timeout_ms));
+        return true;
+      };
+
       if (have_task) {
+        // Host tasks arm their own watchdog scope around extension entry
+        // points (so a long multi-extension load keeps a per-extension
+        // budget); the pumps below cover async continuations and timers.
         try {
           task(runtime);
         } catch (const JsError& error) {
@@ -321,34 +337,42 @@ void JsLoop::threadMain() {
       }
 
       // Pump microtasks.
-      try {
-        while (runtime.runPendingJobs()) {
-        }
-      } catch (const JsError& error) {
-        impl_->invokeError(error.what());
-      } catch (const std::exception& error) {
-        impl_->invokeError(error.what());
-      }
-
-      // Pump all currently due timers; each callback runs a task-like step.
-      for (;;) {
-        bool ran = false;
-        try {
-          ran = runtime.runDueTimers(false);
-        } catch (const JsError& error) {
-          impl_->invokeError(error.what());
-          ran = false;
-        } catch (const std::exception& error) {
-          impl_->invokeError(error.what());
-          ran = false;
-        }
-        if (!ran) break;
+      {
+        const bool armed = armWatchdog();
         try {
           while (runtime.runPendingJobs()) {
           }
         } catch (const JsError& error) {
           impl_->invokeError(error.what());
+        } catch (const std::exception& error) {
+          impl_->invokeError(error.what());
         }
+        if (armed) runtime.clearExecutionDeadline();
+      }
+
+      // Pump all currently due timers; each callback runs a task-like step.
+      {
+        const bool armed = armWatchdog();
+        for (;;) {
+          bool ran = false;
+          try {
+            ran = runtime.runDueTimers(false);
+          } catch (const JsError& error) {
+            impl_->invokeError(error.what());
+            ran = false;
+          } catch (const std::exception& error) {
+            impl_->invokeError(error.what());
+            ran = false;
+          }
+          if (!ran) break;
+          try {
+            while (runtime.runPendingJobs()) {
+            }
+          } catch (const JsError& error) {
+            impl_->invokeError(error.what());
+          }
+        }
+        if (armed) runtime.clearExecutionDeadline();
       }
     }
 

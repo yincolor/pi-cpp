@@ -148,17 +148,6 @@ std::string pathToPosix(std::string value) {
   return value;
 }
 
-bool isExactNpmVersion(const std::string& version) {
-  if (version.empty()) return false;
-  for (char c : version) {
-    if (c == '^' || c == '~' || c == '*' || c == '>' || c == '<' || c == '=' || c == '|' ||
-        std::isspace(static_cast<unsigned char>(c))) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool startsWith(const std::string& value, const std::string& prefix) {
   return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
 }
@@ -168,42 +157,12 @@ bool endsWith(const std::string& value, const std::string& suffix) {
          value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-struct ParsedNpm {
-  std::string spec;
-  std::string name;
-  std::string version;
-  bool pinned = false;
-};
-
-ParsedNpm parseNpmSpec(const std::string& specInput) {
-  ParsedNpm result;
-  result.spec = trimAscii(specInput);
-  if (result.spec.empty()) throw std::runtime_error("Invalid npm package source: empty spec");
-  size_t at = std::string::npos;
-  if (!result.spec.empty() && result.spec[0] == '@') {
-    const size_t slash = result.spec.find('/');
-    if (slash != std::string::npos) at = result.spec.find('@', slash + 1);
-  } else {
-    at = result.spec.find('@');
-  }
-  if (at == std::string::npos) {
-    result.name = result.spec;
-  } else {
-    result.name = result.spec.substr(0, at);
-    result.version = result.spec.substr(at + 1);
-  }
-  if (result.name.empty()) throw std::runtime_error("Invalid npm package source: " + specInput);
-  result.pinned = isExactNpmVersion(result.version);
-  return result;
-}
-
-enum class SourceKind { Local, Npm, Git };
+enum class SourceKind { Local, Git };
 
 struct ParsedSource {
   SourceKind kind = SourceKind::Local;
   std::string raw;
   std::string localPath;
-  ParsedNpm npm;
   std::string repo;
   std::string host;
   std::string path;
@@ -407,8 +366,9 @@ ParsedSource parseSource(const std::string& sourceInput, std::string* error = nu
   out.raw = source;
   const std::string lower = lowerAscii(source);
   if (startsWith(lower, "npm:")) {
-    out.kind = SourceKind::Npm;
-    out.npm = parseNpmSpec(trimAscii(source.substr(4)));
+    if (error) {
+      *error = "npm package sources are not supported; use a local directory or git source";
+    }
     return out;
   }
   if (isLocalPathValue(source)) {
@@ -429,7 +389,6 @@ std::string sourceIdentity(const std::string& source, const fs::path& localBase)
   std::string parseError;
   ParsedSource parsed = parseSource(source, &parseError);
   if (!parseError.empty()) return "invalid:" + source;
-  if (parsed.kind == SourceKind::Npm) return "npm:" + parsed.npm.name;
   if (parsed.kind == SourceKind::Git) return "git:" + parsed.host + "/" + parsed.path;
   const fs::path resolved = resolveLocalPath(parsed.localPath, localBase);
   return "local:" + resolved.generic_string();
@@ -602,84 +561,12 @@ std::string processFailure(const std::string& action, const std::vector<std::str
   return message;
 }
 
-std::vector<std::string> getNpmCommand(const PackageManagerOptions& options) {
-  std::vector<std::string> command;
-  auto readFrom = [&](const fs::path& settingsPath) {
-    Json settings;
-    std::string error;
-    if (!readSettingsObject(settingsPath, &settings, nullptr, &error)) return;
-    const Json* npm = settings.find("npmCommand");
-    if (!npm || !npm->isArray()) return;
-    std::vector<std::string> parsed;
-    for (const auto& item : npm->asArray()) {
-      if (!item.isString() || item.asString().empty()) continue;
-      parsed.push_back(item.asString());
-    }
-    if (!parsed.empty()) command = parsed;
-  };
-  readFrom(options.userDir / "settings.json");
-  if (options.projectTrusted) readFrom(options.cwd / ".pi" / "settings.json");
-  if (command.empty()) {
-    // Also read legacy settings path used by older pi-cpp projects.
-    if (options.projectTrusted) readFrom(options.cwd / ".pi-cpp" / "settings.json");
-  }
-  if (command.empty()) command = {"npm"};
-  return command;
-}
-
-std::string packageManagerName(const std::vector<std::string>& npmCommand) {
-  auto normalize = [](std::string value) {
-    const size_t slash = value.find_last_of("/\\");
-    if (slash != std::string::npos) value = value.substr(slash + 1);
-    const std::string lower = lowerAscii(value);
-    if (endsWith(lower, ".cmd") || endsWith(lower, ".exe") || endsWith(lower, ".bat")) {
-      return lower.substr(0, lower.size() - 4);
-    }
-    return lower;
-  };
-  if (npmCommand.empty()) return "npm";
-  std::string direct = normalize(npmCommand[0]);
-  if (direct == "npm" || direct == "pnpm" || direct == "bun") return direct;
-  size_t sep = std::string::npos;
-  for (size_t i = 0; i < npmCommand.size(); ++i) {
-    if (npmCommand[i] == "--") sep = i;
-  }
-  if (sep != std::string::npos && sep + 1 < npmCommand.size()) {
-    const std::string wrapped = normalize(npmCommand[sep + 1]);
-    if (wrapped == "npm" || wrapped == "pnpm" || wrapped == "bun") return wrapped;
-  }
-  for (size_t i = 1; i < npmCommand.size(); ++i) {
-    const std::string candidate = normalize(npmCommand[i]);
-    if (candidate == "pnpm" || candidate == "bun" || candidate == "npm") return candidate;
-  }
-  return "npm";
-}
-
-fs::path npmInstallRoot(const PackageManagerOptions& options, bool projectScope) {
-  return projectScope ? options.cwd / ".pi" / "npm" : options.userDir / "npm";
-}
-
 fs::path gitInstallRoot(const PackageManagerOptions& options, bool projectScope) {
-  return projectScope ? options.cwd / ".pi" / "git" : options.userDir / "git";
+  return projectScope ? options.cwd / ".pi-cpp" / "git" : options.userDir / "git";
 }
 
 fs::path scopeBaseDir(const PackageManagerOptions& options, bool projectScope) {
-  return projectScope ? options.cwd / ".pi" : options.userDir;
-}
-
-void ensureNpmProject(const fs::path& root) {
-  std::error_code ec;
-  fs::create_directories(root, ec);
-  const fs::path gitignore = root / ".gitignore";
-  if (!fs::exists(gitignore, ec)) {
-    std::string error;
-    writeTextFile(gitignore, "*\n!.gitignore\n", &error);
-  }
-  const fs::path packageJson = root / "package.json";
-  if (!fs::exists(packageJson, ec)) {
-    std::string error;
-    writeTextFile(packageJson, "{\"name\":\"pi-extensions\",\"private\":true}\n", &error);
-  }
+  return projectScope ? options.cwd / ".pi-cpp" : options.userDir;
 }
 
 bool ensureGitRoot(const fs::path& root, std::string* error) {
@@ -695,67 +582,6 @@ bool ensureGitRoot(const fs::path& root, std::string* error) {
     writeTextFile(gitignore, "*\n!.gitignore\n", error);
   }
   return true;
-}
-
-std::vector<std::string> npmInstallArgs(const std::vector<std::string>& npmCommand,
-                                        const std::string& spec, const fs::path& root,
-                                        const std::string& manager) {
-  std::vector<std::string> args = npmCommand;
-  std::error_code ec;
-  const fs::path realRoot = fs::weakly_canonical(root, ec) == fs::path()
-                                ? root
-                                : fs::weakly_canonical(root, ec);
-  if (manager == "bun") {
-    args.insert(args.end(), {"install", spec, "--cwd", realRoot.string(), "--omit=peer",
-                             "--ignore-scripts"});
-  } else if (manager == "pnpm") {
-    args.insert(args.end(),
-                {"install", spec, "--prefix", realRoot.string(),
-                 "--config.auto-install-peers=false", "--config.strict-peer-dependencies=false",
-                 "--config.strict-dep-builds=false", "--ignore-scripts"});
-  } else {
-    args.insert(args.end(), {"install", spec, "--prefix", realRoot.string(),
-                             "--legacy-peer-deps", "--no-audit", "--no-fund",
-                             "--ignore-scripts"});
-  }
-  return args;
-}
-
-std::vector<std::string> npmUninstallArgs(const std::vector<std::string>& npmCommand,
-                                          const std::string& name, const fs::path& root,
-                                          const std::string& manager) {
-  std::vector<std::string> args = npmCommand;
-  std::error_code ec;
-  fs::path realRoot = fs::weakly_canonical(root, ec);
-  if (ec || realRoot.empty()) realRoot = root;
-  if (manager == "bun") {
-    args.insert(args.end(), {"uninstall", name, "--cwd", realRoot.string(), "--ignore-scripts"});
-  } else if (manager == "pnpm") {
-    args.insert(args.end(), {"uninstall", name, "--prefix", realRoot.string(), "--ignore-scripts"});
-  } else {
-    args.insert(args.end(), {"uninstall", name, "--prefix", realRoot.string(),
-                             "--legacy-peer-deps", "--no-audit", "--no-fund",
-                             "--ignore-scripts"});
-  }
-  return args;
-}
-
-std::vector<std::string> gitDependencyInstallArgs(const std::vector<std::string>& npmCommand,
-                                                  const std::string& manager) {
-  std::vector<std::string> args = npmCommand;
-  if (manager == "bun") {
-    args.insert(args.end(), {"install", "--omit=dev", "--omit=peer", "--ignore-scripts"});
-  } else if (manager == "pnpm") {
-    args.insert(args.end(),
-                {"install", "--prod", "--config.auto-install-peers=false",
-                 "--config.strict-peer-dependencies=false", "--config.strict-dep-builds=false",
-                 "--ignore-scripts"});
-  } else {
-    args.insert(args.end(),
-                {"install", "--omit=dev", "--legacy-peer-deps", "--no-audit", "--no-fund",
-                 "--ignore-scripts"});
-  }
-  return args;
 }
 
 bool runChecked(const std::vector<std::string>& command, const fs::path& cwd,
@@ -775,26 +601,6 @@ std::map<std::string, std::string> gitEnvironment() {
   const char* ssh = std::getenv("GIT_SSH_COMMAND");
   env["GIT_SSH_COMMAND"] = (ssh && *ssh) ? ssh : "ssh -o BatchMode=yes";
   return env;
-}
-
-bool installNpmSource(const ParsedSource& source, const PackageManagerOptions& options,
-                      bool projectScope, std::string* error) {
-  const fs::path root = npmInstallRoot(options, projectScope);
-  ensureNpmProject(root);
-  const auto npmCommand = getNpmCommand(options);
-  const std::string manager = packageManagerName(npmCommand);
-  const auto args = npmInstallArgs(npmCommand, source.npm.spec, root, manager);
-  return runChecked(args, options.cwd, {}, 600000, "npm install " + source.npm.spec, error);
-}
-
-bool prepareGitDependencies(const fs::path& target, const PackageManagerOptions& options,
-                            std::string* error) {
-  std::error_code ec;
-  if (!fs::is_regular_file(target / "package.json", ec)) return true;
-  const auto npmCommand = getNpmCommand(options);
-  const std::string manager = packageManagerName(npmCommand);
-  return runChecked(gitDependencyInstallArgs(npmCommand, manager), target, {}, 600000,
-                    "install git package dependencies", error);
 }
 
 bool checkoutGitRef(const fs::path& target, const std::string& ref, std::string* error) {
@@ -826,10 +632,6 @@ bool installGitSource(const ParsedSource& source, const PackageManagerOptions& o
     return false;
   }
   if (!checkoutGitRef(target, source.ref, error)) {
-    fs::remove_all(target, ec);
-    return false;
-  }
-  if (!prepareGitDependencies(target, options, error)) {
     fs::remove_all(target, ec);
     return false;
   }
@@ -901,7 +703,6 @@ bool updateGitSource(const ParsedSource& source, const PackageManagerOptions& op
       }
     }
   }
-  if (!prepareGitDependencies(target, options, error)) return false;
   const std::string after = gitHead(target);
   if (changed) *changed = before.empty() || after.empty() || before != after;
   return true;
@@ -920,30 +721,8 @@ bool removeGitSource(const ParsedSource& source, const PackageManagerOptions& op
   return true;
 }
 
-bool removeNpmSource(const ParsedSource& source, const PackageManagerOptions& options,
-                     bool projectScope, std::string* error) {
-  const fs::path root = npmInstallRoot(options, projectScope);
-  std::error_code ec;
-  if (!fs::exists(root, ec)) return true;
-  const auto npmCommand = getNpmCommand(options);
-  const std::string manager = packageManagerName(npmCommand);
-  const auto args = npmUninstallArgs(npmCommand, source.npm.name, root, manager);
-  if (!runChecked(args, options.cwd, {}, 600000, "npm uninstall " + source.npm.name, error)) {
-    return false;
-  }
-  // Also ensure the installed directory is gone even if the package manager did
-  // not remove it (or used a custom wrapper).
-  const fs::path installed = root / "node_modules" / fs::path(source.npm.name);
-  fs::remove_all(installed, ec);
-  return true;
-}
-
 std::string getInstalledPathForParsed(const ParsedSource& parsed, bool projectScope,
                                       const PackageManagerOptions& options) {
-  if (parsed.kind == SourceKind::Npm) {
-    return (npmInstallRoot(options, projectScope) / "node_modules" / fs::path(parsed.npm.name))
-        .string();
-  }
   if (parsed.kind == SourceKind::Git) {
     return (gitInstallRoot(options, projectScope) / parsed.host / parsed.path).string();
   }
@@ -965,9 +744,13 @@ std::optional<std::vector<std::string>> parsePatternArray(const Json* object, co
   return values;
 }
 
-bool readPiManifest(const fs::path& root, Json* piManifest, bool* found) {
+// Reads the pi-cpp manifest (`package.json` "pi-cpp" object) which declares
+// plugins/skills/prompts resources for a package. The legacy "pi" object is
+// rejected with a migration diagnostic.
+bool readPluginManifest(const fs::path& root, Json* pluginManifest, bool* found,
+                        std::string* legacyError = nullptr) {
   *found = false;
-  if (piManifest) *piManifest = Json::object();
+  if (pluginManifest) *pluginManifest = Json::object();
   const fs::path packageJson = root / "package.json";
   bool ok = false;
   std::string text = readTextFile(packageJson, &ok);
@@ -975,16 +758,26 @@ bool readPiManifest(const fs::path& root, Json* piManifest, bool* found) {
   std::string parseError;
   Json parsed = Json::parse(text, &parseError);
   if (!parseError.empty() || !parsed.isObject()) return false;
-  const Json* pi = parsed.find("pi");
-  if (!pi || !pi->isObject()) return false;
+  const Json* manifest = parsed.find("pi-cpp");
+  if (!manifest || !manifest->isObject()) {
+    if (const Json* legacy = parsed.find("pi");
+        legacy && legacy->isObject() && !legacy->asObject().empty()) {
+      if (legacyError) {
+        *legacyError =
+            "package.json \"pi\" manifest is no longer supported; use \"pi-cpp\" with "
+            "plugins/skills/prompts";
+      }
+    }
+    return false;
+  }
   *found = true;
-  if (piManifest) *piManifest = *pi;
+  if (pluginManifest) *pluginManifest = *manifest;
   return true;
 }
 
 bool hasManifestResourceFields(const Json& manifest, bool found) {
   if (!found) return false;
-  for (const char* key : {"extensions", "skills", "prompts", "themes"}) {
+  for (const char* key : {"plugins", "skills", "prompts", "themes"}) {
     if (manifest.find(key)) return true;
   }
   return false;
@@ -1221,7 +1014,8 @@ std::vector<std::string> collectCandidates(const fs::path& root, const std::stri
   std::vector<std::string> files;
   const bool hasFields = hasManifestResourceFields(manifest, manifestFound);
   if (hasFields) {
-    const Json* field = manifest.find(type);
+    const std::string manifestKey = type == "extensions" ? "plugins" : type;
+    const Json* field = manifest.find(manifestKey);
     if (!field || !field->isArray()) return files;
     std::vector<std::string> entries;
     for (const auto& item : field->asArray()) {
@@ -1239,7 +1033,7 @@ std::vector<std::string> collectCandidates(const fs::path& root, const std::stri
     }
     if (!overrides.empty()) files = applyPatterns(files, overrides, root);
   } else {
-    collectFilesByType(root / type, root, type, &files);
+    collectFilesByType(root / (type == "extensions" ? "plugins" : type), root, type, &files);
   }
   std::sort(files.begin(), files.end());
   files.erase(std::unique(files.begin(), files.end()), files.end());
@@ -1248,7 +1042,7 @@ std::vector<std::string> collectCandidates(const fs::path& root, const std::stri
 
 const std::optional<std::vector<std::string>>* filterFieldFor(const PackageSourceConfig& filter,
                                                               const std::string& type) {
-  if (type == "extensions") return &filter.extensions;
+  if (type == "extensions") return &filter.plugins;
   if (type == "skills") return &filter.skills;
   if (type == "prompts") return &filter.prompts;
   if (type == "themes") return &filter.themes;
@@ -1295,7 +1089,15 @@ void collectPackageResources(const fs::path& root, const PackageSourceConfig* fi
                              PackageManagerResolution* resolution) {
   Json manifest = Json::object();
   bool manifestFound = false;
-  readPiManifest(root, &manifest, &manifestFound);
+  std::string legacyError;
+  readPluginManifest(root, &manifest, &manifestFound, &legacyError);
+  if (!legacyError.empty()) {
+    const std::string message = "Package " + root.string() + ": " + legacyError;
+    if (std::find(resolution->diagnostics.begin(), resolution->diagnostics.end(), message) ==
+        resolution->diagnostics.end()) {
+      resolution->diagnostics.push_back(message);
+    }
+  }
   const struct {
     const char* type;
     std::vector<std::string>* target;
@@ -1350,7 +1152,7 @@ void parsePackageSettings(const Json& settings, const std::string& scope,
     cfg.hasFilter = true;
     cfg.autoload = item.boolOr("autoload", true);
     bool has = false;
-    cfg.extensions = parsePatternArray(&item, "extensions", &has);
+    cfg.plugins = parsePatternArray(&item, "plugins", &has);
     cfg.skills = parsePatternArray(&item, "skills", &has);
     cfg.prompts = parsePatternArray(&item, "prompts", &has);
     cfg.themes = parsePatternArray(&item, "themes", &has);
@@ -1533,7 +1335,7 @@ std::vector<PackageResourceStatus> listPackageResources(
   const fs::path root(entries.front().installedPath);
   Json manifest = Json::object();
   bool manifestFound = false;
-  readPiManifest(root, &manifest, &manifestFound);
+  readPluginManifest(root, &manifest, &manifestFound);
   const PackageSourceConfig* filter = cfg.hasFilter ? &cfg : nullptr;
   for (const auto& type : {std::string("extensions"), std::string("skills"),
                            std::string("prompts"), std::string("themes")}) {
@@ -1586,8 +1388,9 @@ bool setPackageResourceEnabled(const fs::path& settingsPath, const std::string& 
     if (trimAscii(itemSource) != trimAscii(source)) continue;
     Json obj = item.isObject() ? item : Json::object();
     obj.set("source", itemSource);
+    const std::string settingsKey = type == "extensions" ? "plugins" : type;
     Json array = Json::array();
-    if (const Json* existing = obj.find(type); existing && existing->isArray()) {
+    if (const Json* existing = obj.find(settingsKey); existing && existing->isArray()) {
       for (const auto& entry : existing->asArray()) {
         if (!entry.isString()) continue;
         std::string pattern = normalizePattern(entry.asString());
@@ -1600,7 +1403,7 @@ bool setPackageResourceEnabled(const fs::path& settingsPath, const std::string& 
       }
     }
     array.push(std::string(enabled ? "+" : "-") + rel);
-    obj.set(type, std::move(array));
+    obj.set(settingsKey, std::move(array));
     item = std::move(obj);
     changed = true;
     break;
@@ -1697,10 +1500,6 @@ PackageManagerResolution resolveConfiguredPackages(
     std::string installedPath;
     if (parsed.kind == SourceKind::Local) {
       installedPath = resolveLocalPath(parsed.localPath, base).string();
-    } else if (parsed.kind == SourceKind::Npm) {
-      installedPath =
-          (npmInstallRoot(effective, projectScope) / "node_modules" / fs::path(parsed.npm.name))
-              .string();
     } else {
       installedPath =
           (gitInstallRoot(effective, projectScope) / parsed.host / parsed.path).string();
@@ -1712,11 +1511,7 @@ PackageManagerResolution resolveConfiguredPackages(
       std::string installError;
       PackageManagerOptions installOptions = effective;
       bool ok = false;
-      if (parsed.kind == SourceKind::Npm) {
-        ok = installNpmSource(parsed, installOptions, projectScope, &installError);
-      } else {
-        ok = installGitSource(parsed, installOptions, projectScope, &installError);
-      }
+      ok = installGitSource(parsed, installOptions, projectScope, &installError);
       if (!ok) {
         resolution.diagnostics.push_back("Failed to install package " + item.cfg.source + ": " +
                                          installError);
@@ -1762,7 +1557,7 @@ PackageManagerResolution resolveConfiguredPackages(
         collectPackageResources(fs::path(installedPath), filter, false, &resolution);
         Json manifest = Json::object();
         bool manifestFound = false;
-        readPiManifest(fs::path(installedPath), &manifest, &manifestFound);
+        readPluginManifest(fs::path(installedPath), &manifest, &manifestFound);
         for (const auto& kind : {std::string("extensions"), std::string("skills"),
                                  std::string("prompts")}) {
           std::vector<std::string>* target = kind == "extensions"
@@ -1817,9 +1612,6 @@ bool installPackageSource(const std::string& source, bool localScope,
       }
       return true;
     }
-    if (parsed.kind == SourceKind::Npm) {
-      return installNpmSource(parsed, options, localScope, error);
-    }
     return installGitSource(parsed, options, localScope, error);
   } catch (const std::exception& e) {
     if (error) *error = e.what();
@@ -1843,11 +1635,6 @@ bool removePackageSource(const std::string& source, bool localScope,
   }
   try {
     if (parsed.kind == SourceKind::Local) {
-      if (removed) *removed = true;
-      return true;
-    }
-    if (parsed.kind == SourceKind::Npm) {
-      if (!removeNpmSource(parsed, options, localScope, error)) return false;
       if (removed) *removed = true;
       return true;
     }
@@ -1875,7 +1662,7 @@ bool updateConfiguredPackages(const std::optional<std::string>& source,
   }
   if (options.projectTrusted) {
     std::vector<PackageSourceConfig> projectConfigured;
-    if (!readSettingsPackages(options.cwd / ".pi" / "settings.json", "project", &projectConfigured,
+    if (!readSettingsPackages(options.cwd / ".pi-cpp" / "settings.json", "project", &projectConfigured,
                               &readError)) {
       if (error) *error = readError;
       return false;
@@ -1929,38 +1716,7 @@ bool updateConfiguredPackages(const std::optional<std::string>& source,
     std::string updateError;
     bool changed = false;
     bool ok = false;
-    if (parsed.kind == SourceKind::Npm) {
-      if (parsed.npm.pinned) continue;
-      const fs::path installed = npmInstallRoot(effective, item.projectScope) / "node_modules" /
-                                 fs::path(parsed.npm.name);
-      const bool existedBefore = fs::exists(installed);
-      std::string beforeVersion;
-      if (existedBefore) {
-        bool pkOk = false;
-        Json pkg = readPackageJsonObject(installed, &pkOk);
-        if (pkOk) beforeVersion = pkg.stringOr("version");
-      }
-      std::string installSpec = parsed.npm.version.empty()
-                                    ? parsed.npm.name + "@latest"
-                                    : parsed.npm.spec;
-      try {
-        ParsedSource npmParsed = parsed;
-        npmParsed.npm.spec = installSpec;
-        ok = installNpmSource(npmParsed, effective, item.projectScope, &updateError);
-      } catch (const std::exception& e) {
-        ok = false;
-        updateError = e.what();
-      }
-      if (ok) {
-        std::string afterVersion;
-        if (fs::exists(installed)) {
-          bool pkOk = false;
-          Json pkg = readPackageJsonObject(installed, &pkOk);
-          if (pkOk) afterVersion = pkg.stringOr("version");
-        }
-        changed = !existedBefore || beforeVersion != afterVersion;
-      }
-    } else {
+    {
       ok = updateGitSource(parsed, effective, item.projectScope, &changed, &updateError);
     }
     if (!ok) {

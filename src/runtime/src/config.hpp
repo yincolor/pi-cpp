@@ -32,7 +32,6 @@ struct CliOptions {
   bool offline = false;
   // `--verbose`: print startup details (overrides quietStartup upstream).
   bool verbose = false;
-  std::string extensionRuntime;
   std::optional<bool> projectTrustOverride;
   bool print = false;
   bool noSkills = false;
@@ -229,7 +228,6 @@ struct RuntimeConfig {
     auto it = warnings.find(key);
     return it == warnings.end() || it->second;
   }
-  std::string extensionRuntime = "auto";
   bool noSkills = false;
   bool noPromptTemplates = false;
   bool noContextFiles = false;

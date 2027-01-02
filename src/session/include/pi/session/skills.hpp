@@ -29,7 +29,7 @@ struct LoadSkillsOptions {
   std::vector<std::string> excludedPaths;
   std::vector<std::string> excludePatterns;
   bool includeDefaults = true;
-  // When false, project-scoped discovery (cwd .pi/.pi-cpp skills and
+  // When false, project-scoped discovery (cwd .pi-cpp skills and
   // .agents/skills directories) is skipped. Explicit skillPaths still load.
   bool projectTrusted = true;
 };

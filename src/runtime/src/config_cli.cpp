@@ -100,7 +100,6 @@ std::vector<fs::path> resourceDirsFor(const std::string& scope, const std::strin
   std::vector<fs::path> dirs;
   if (scope == "project") {
     dirs.push_back(fs::path(cwd) / ".pi-cpp");
-    dirs.push_back(fs::path(cwd) / ".pi");
   } else {
     dirs.push_back(fs::path(agentDir));
   }
@@ -221,7 +220,9 @@ std::vector<ConfigResource> listConfigResources(const std::string& scope, const 
     }
     // Then the resources discovered in the standard directories.
     for (const auto& base : baseDirs) {
-      const fs::path dir = base / typeName;
+      // Plugin resources live in `plugins/` (legacy settings key/type name
+      // remains `extensions` for the explicit path list).
+      const fs::path dir = base / (typeName == "extensions" ? "plugins" : typeName);
       std::vector<fs::path> found;
       if (typeName == "extensions") {
         collectFiles(dir, [](const fs::path& path) { return hasExtensionSuffix(path.filename().string()); },

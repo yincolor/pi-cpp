@@ -442,6 +442,17 @@ void testBashExecution() {
   CHECK_CONTAINS(timeoutError, "Command timed out after 0.15 seconds");
   CHECK(timeoutElapsed < 2000);
 
+  // Shell exits early but a background process keeps the pipes open: the
+  // timeout reports the shell's real exit instead of only the deadline
+  // (upstream #11613).
+  auto shellExitError = expectThrow([&]() {
+    bashTool->execute("b6b", Json::parse(R"({"command":"sleep 1.2 & sleep 0.2; exit 3","timeout":0.6})"),
+                      token, {});
+  });
+  CHECK_CONTAINS(shellExitError, "Command timed out after 0.6 seconds");
+  CHECK_CONTAINS(shellExitError, "The shell exited with code 3 after ");
+  CHECK_CONTAINS(shellExitError, "seconds, but background processes it started kept writing output until the timeout.");
+
   CancelToken cancelToken;
   std::string abortError;
   auto cancelStart = std::chrono::steady_clock::now();
@@ -491,14 +502,14 @@ void testGrepFindLs() {
   const char* oldPath = std::getenv("PATH");
   const std::string savedPath = oldPath ? oldPath : "";
   const bool hadPath = oldPath != nullptr;
-  const char* oldAgentDir = std::getenv("PI_CODING_AGENT_DIR");
+  const char* oldAgentDir = std::getenv("PI_CPP_AGENT_DIR");
   const std::string savedAgentDir = oldAgentDir ? oldAgentDir : "";
   const bool hadAgentDir = oldAgentDir != nullptr;
   const char* oldToolsDir = std::getenv("PI_CPP_TOOLS_DIR");
   const std::string savedToolsDir = oldToolsDir ? oldToolsDir : "";
   const bool hadToolsDir = oldToolsDir != nullptr;
   testSetEnv("PATH", emptyPath.string().c_str());
-  testSetEnv("PI_CODING_AGENT_DIR", isolatedAgent.string().c_str());
+  testSetEnv("PI_CPP_AGENT_DIR", isolatedAgent.string().c_str());
   testUnsetEnv("PI_CPP_TOOLS_DIR");
   writeRaw(temp.path / "a.txt", "Hello World\nsecond line\nthird Hello\n");
   writeRaw(temp.path / "sub/b.txt", "hello lower\nHELLO UPPER\n");
@@ -595,8 +606,8 @@ void testGrepFindLs() {
 
   if (hadPath) testSetEnv("PATH", savedPath.c_str());
   else testUnsetEnv("PATH");
-  if (hadAgentDir) testSetEnv("PI_CODING_AGENT_DIR", savedAgentDir.c_str());
-  else testUnsetEnv("PI_CODING_AGENT_DIR");
+  if (hadAgentDir) testSetEnv("PI_CPP_AGENT_DIR", savedAgentDir.c_str());
+  else testUnsetEnv("PI_CPP_AGENT_DIR");
   if (hadToolsDir) testSetEnv("PI_CPP_TOOLS_DIR", savedToolsDir.c_str());
   else testUnsetEnv("PI_CPP_TOOLS_DIR");
 }

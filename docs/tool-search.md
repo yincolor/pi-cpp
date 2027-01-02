@@ -58,7 +58,7 @@ MCP 同样支持 `deferred`/`codemode`/`hidden` 以及 `lazy: true` 延迟连接
 - 也可显式启用：settings `defaultTools: ["+tool_search"]` 或 `--tools ...tool_search...`。
 - 搜索命中后，工具会动态加入当前 Agent 工具集，并在下一次模型请求中声明，可直接调用。
 - 已加载工具在当前进程内保持声明；每次激活会向 session 追加 `custom` entry
-  `pi.tool-search-loaded`（`{tool: name}`），启动/重载/打开 session 时重放并恢复加载集合。
+  `pi-cpp.tool-search-loaded`（`{tool: name}`），启动/重载/打开 session 时重放并恢复加载集合。
 
 ## 测试
 

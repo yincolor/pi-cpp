@@ -112,7 +112,7 @@ def run_fixture(rt, binary: str, server, fixture: dict[str, Any]) -> dict[str, A
     extension = fixture.get("extension")
     if extension:
         ext_src = FIXTURE_DIR / extension
-        ext_dst = Path(work_dir) / ".pi" / "extensions" / "rpc-conformance"
+        ext_dst = Path(work_dir) / ".pi-cpp" / "plugins" / "rpc-conformance"
         ext_dst.mkdir(parents=True, exist_ok=False)
         shutil.copyfile(ext_src, ext_dst / "index.js")
 

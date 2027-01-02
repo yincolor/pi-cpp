@@ -25,10 +25,11 @@
 #include <thread>
 #include <vector>
 
+#include "pi/ai/identity.hpp"
 #include "config.hpp"
 #include "keybindings.hpp"
 #include "pi/runtime/crash_log.hpp"
-#include "pi_ext/pi_ext_host.hpp"
+#include "plugins/plugin_host.hpp"
 #include "auth_cli.hpp"
 #include "file_args.hpp"
 #include "mcp.hpp"
@@ -431,7 +432,7 @@ class RpcServer {
 
     baseRegistry_ = config_.registry;
     BuiltToolSet built = buildToolSet(config_, {}, false);
-    piExtensions_ = std::move(built.piExtensions);
+    pluginHost_ = std::move(built.pluginHost);
     syncExtensionRegistrations();
     mcp_ = std::move(built.mcp);
     deferredTools_ = std::move(built.deferred);
@@ -447,7 +448,7 @@ class RpcServer {
               << " thinking=" << pi::agent::toString(config_.thinkingLevel)
               << " cwd=" << config_.cwd << " agent-dir=" << config_.agentDir
               << " session=" << (sessionFile_.empty() ? "ephemeral" : sessionFile_)
-              << " extensions=" << (piExtensions_ ? piExtensions_->loadedCount() : 0);
+              << " extensions=" << (pluginHost_ ? pluginHost_->loadedCount() : 0);
       std::cerr << details.str() << "\n";
     }
 
@@ -525,7 +526,7 @@ class RpcServer {
       syncStateFromSession();
     }
     rebuildPromptHistory();
-    refreshPiExtSnapshot();
+    refreshPluginSnapshot();
     // Order matters: `project_trust` handlers may await UI dialogs
     // (ctx.ui.select) that only the command loop can answer, while every
     // synchronous dispatch below (session_start hook, resource discovery)
@@ -537,7 +538,7 @@ class RpcServer {
     // fallbacks for unanswered dialogs).
     emitSessionLifecycle("session_start", "startup");
     extendResourcesFromExtensions("startup");
-    refreshPiExtSnapshot();
+    refreshPluginSnapshot();
     emitProjectTrustEvent();
     cacheWarmingMode_ = config_.cacheWarming;
     startCacheWarmingThread();
@@ -1223,7 +1224,7 @@ class RpcServer {
   }
 
   void extendResourcesFromExtensions(const std::string& reason) {
-    if (!piExtensions_) {
+    if (!pluginHost_) {
       loadResources();
       return;
     }
@@ -1234,7 +1235,7 @@ class RpcServer {
     event.set("type", "resources_discover");
     event.set("cwd", config_.cwd);
     event.set("reason", reason);
-    Json result = piExtensions_->runHook("resources_discover", event);
+    Json result = pluginHost_->runHook("resources_discover", event);
     auto collectPaths = [](const Json& result, const char* key, std::vector<std::string>* out) {
       const Json* arr = result.find(key);
       if (!arr || !arr->isArray()) return;
@@ -1260,7 +1261,7 @@ class RpcServer {
     if (!session_ || !sessionActive_ || sessionFile_.empty() || name.empty()) return;
     Json data = Json::object();
     data.set("tool", name);
-    persistEntry(session_->appendCustom("pi.tool-search-loaded", data));
+    persistEntry(session_->appendCustom("pi-cpp.tool-search-loaded", data));
   }
 
   void applyToolSearchStateFromSession() {
@@ -1270,7 +1271,7 @@ class RpcServer {
     if (session_) {
       for (const auto* entry : session_->pathToLeaf()) {
         if (!entry || entry->type != "custom") continue;
-        if (entry->raw.stringOr("customType") != "pi.tool-search-loaded") continue;
+        if (entry->raw.stringOr("customType") != "pi-cpp.tool-search-loaded") continue;
         const Json* data = entry->raw.find("data");
         if (!data || !data->isObject()) continue;
         const std::string name = data->stringOr("tool");
@@ -1296,7 +1297,7 @@ class RpcServer {
   }
 
   struct BuiltToolSet {
-    std::unique_ptr<detail::PiExtHost> piExtensions;
+    std::unique_ptr<detail::PluginHost> pluginHost;
     std::unique_ptr<detail::McpHost> mcp;
     std::shared_ptr<detail::DeferredToolRegistry> deferred;
     std::vector<pi::agent::ToolPtr> tools;
@@ -1361,13 +1362,13 @@ class RpcServer {
     params.set("timeoutMs", config_.codemodeTimeoutMs);
     params.set("memoryLimitMb", config_.codemodeMemoryLimitMb);
     params.set("store", latestCodemodeStore());
-    if (piExtensions_) {
-      params.set("flagValues", piExtensions_->effectiveFlagValues());
+    if (pluginHost_) {
+      params.set("flagValues", pluginHost_->effectiveFlagValues());
       Json flags = Json::array();
-      for (const auto& flag : piExtensions_->registeredFlags()) flags.push(flag);
+      for (const auto& flag : pluginHost_->registeredFlags()) flags.push(flag);
       params.set("flags", std::move(flags));
       Json commands = Json::array();
-      for (const auto& command : piExtensions_->commands()) {
+      for (const auto& command : pluginHost_->commands()) {
         Json item = Json::object();
         item.set("name", command.name);
         item.set("description", command.description);
@@ -1420,13 +1421,13 @@ class RpcServer {
   ToolResult executeCoreCodemodeScript(const std::string& toolCallId, const Json& args,
                                        CancelToken& cancel,
                                        const pi::agent::ToolUpdateCallback&) {
-    if (!piExtensions_) return ToolResult::error("codemode: extension host is not available");
+    if (!pluginHost_) return ToolResult::error("codemode: extension host is not available");
     const Json* codeValue = args.find("code");
     if (!codeValue || !codeValue->isString()) {
       return ToolResult::error("Invalid arguments: 'code' must be a string");
     }
     const auto started = std::chrono::steady_clock::now();
-    Json start = piExtensions_->startCodemodeJob(buildCodemodeParams(codeValue->asString(), toolCallId));
+    Json start = pluginHost_->startCodemodeJob(buildCodemodeParams(codeValue->asString(), toolCallId));
     if (const Json* error = start.find("error"); error && error->isString()) {
       return ToolResult::error("codemode: " + error->asString());
     }
@@ -1437,14 +1438,14 @@ class RpcServer {
     while (true) {
       if (cancel.isCancelled()) {
         aborted = true;
-        piExtensions_->disposeCodemodeJob(jobId);
+        pluginHost_->disposeCodemodeJob(jobId);
         break;
       }
-      poll = piExtensions_->pollCodemodeJob(jobId);
+      poll = pluginHost_->pollCodemodeJob(jobId);
       if (poll.boolOr("done", false)) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    if (!aborted) piExtensions_->disposeCodemodeJob(jobId);
+    if (!aborted) pluginHost_->disposeCodemodeJob(jobId);
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now() - started)
                                .count();
@@ -1601,21 +1602,21 @@ class RpcServer {
     if (codemodeBuiltinEnabled) defaultTools.push_back(codemodeTool);
     const std::string extensionAgentDir =
         cfg.sessionConfigDir.empty() ? cfg.piCppDir : cfg.sessionConfigDir;
-    built.piExtensions = std::make_unique<detail::PiExtHost>(
+    built.pluginHost = std::make_unique<detail::PluginHost>(
         cfg.cwd, extensionAgentDir, !cfg.noExtensions, reservedToolNames,
         cfg.extensionPaths, cfg.extensionExcludePaths, cfg.extensionExcludePatterns,
-        cfg.projectTrusted, cfg.extensionRuntime, cfg.cliExtensionPaths);
-    built.piExtensions->setUiHandler([this](const std::string& method, const Json& params) {
+        cfg.projectTrusted, cfg.cliExtensionPaths);
+    built.pluginHost->setUiHandler([this](const std::string& method, const Json& params) {
       return handleExtensionUiRequest(method, params);
     });
-    built.piExtensions->setHostBridge([this](const std::string& op, const Json& params) {
-      return piExtHostBridge(op, params);
+    built.pluginHost->setHostBridge([this](const std::string& op, const Json& params) {
+      return pluginHostBridge(op, params);
     });
-    for (const auto& diagnostic : built.piExtensions->applyFlagValues(cliOptions_.extensionFlags)) {
+    for (const auto& diagnostic : built.pluginHost->applyFlagValues(cliOptions_.extensionFlags)) {
       std::cerr << "pi-cpp: extension flags: " << diagnostic << "\n";
     }
-    built.pendingActiveTools = built.piExtensions->takePendingActiveTools();
-    for (auto& tool : built.piExtensions->tools()) defaultTools.push_back(tool);
+    built.pendingActiveTools = built.pluginHost->takePendingActiveTools();
+    for (auto& tool : built.pluginHost->tools()) defaultTools.push_back(tool);
 
     std::set<std::string> mcpReservedToolNames = reservedToolNames;
     for (const auto& tool : defaultTools) {
@@ -1629,7 +1630,7 @@ class RpcServer {
     built.mcp = std::make_unique<detail::McpHost>(
         cfg.cwd, extensionAgentDir, cfg.agentDir, !cfg.noMcp && mcpBuiltinEnabled,
         cfg.projectTrusted, mcpReservedToolNames, mcpAuthResolver,
-        built.piExtensions->registeredMcpServers());
+        built.pluginHost->registeredMcpServers());
     built.mcp->setSamplingHandler([&cfg](const Json& params) -> Json {
       const pi::ai::Model* model = nullptr;
       if (cfg.hasModel && !cfg.model.id.empty()) {
@@ -1708,7 +1709,7 @@ class RpcServer {
     // Split direct tools from deferred/codemode tools.
     built.deferred = std::make_shared<detail::DeferredToolRegistry>();
     {
-      const auto& piExtExposures = built.piExtensions->toolExposures();
+      const auto& pluginExposures = built.pluginHost->toolExposures();
       const auto& mcpExposures = built.mcp->toolExposures();
       std::vector<pi::agent::ToolPtr> directTools;
       directTools.reserve(defaultTools.size());
@@ -1716,7 +1717,7 @@ class RpcServer {
         if (!tool) continue;
         const std::string name = tool->name();
         std::string exposure = "direct";
-        if (const auto it = piExtExposures.find(name); it != piExtExposures.end()) {
+        if (const auto it = pluginExposures.find(name); it != pluginExposures.end()) {
           exposure = it->second;
         } else if (const auto mcpIt = mcpExposures.find(name); mcpIt != mcpExposures.end()) {
           exposure = mcpIt->second;
@@ -1743,7 +1744,7 @@ class RpcServer {
           if (agent_ && tool) {
             agent_->addTool(tool);
             activeToolNames_.insert(tool->name());
-            refreshPiExtSnapshot();
+            refreshPluginSnapshot();
           }
           if (tool) persistToolSearchLoaded(tool->name());
         });
@@ -1898,7 +1899,7 @@ class RpcServer {
       if (!existing.count(name)) agent_->addTool(byName[name]);
     }
     captureActiveToolNames();
-    refreshPiExtSnapshot();
+    refreshPluginSnapshot();
   }
 
   void captureMcpToolNames() {
@@ -2008,7 +2009,7 @@ class RpcServer {
     toolCatalog_.clear();
     for (auto& kv : catalog) toolCatalog_.push_back(kv.second);
     captureActiveToolNames();
-    refreshPiExtSnapshot();
+    refreshPluginSnapshot();
   }
 
   bool performReload(std::string* error) {
@@ -2129,7 +2130,6 @@ class RpcServer {
     config_.showImages = reloaded.showImages;
     config_.imageWidthCells = reloaded.imageWidthCells;
     config_.websocketConnectTimeoutMs = reloaded.websocketConnectTimeoutMs;
-    config_.extensionRuntime = reloaded.extensionRuntime;
     config_.skillPaths = reloaded.skillPaths;
     config_.skillExcludePaths = reloaded.skillExcludePaths;
     config_.skillExcludePatterns = reloaded.skillExcludePatterns;
@@ -2209,10 +2209,10 @@ class RpcServer {
     }
     BuiltToolSet built = buildToolSet(config_, previousActive, true);
     emitSessionLifecycle("session_shutdown", "reload");
-    piExtensions_ = std::move(built.piExtensions);
-    if (piExtensions_) {
-      piExtensions_->setHostBridge([this](const std::string& op, const Json& params) {
-        return piExtHostBridge(op, params);
+    pluginHost_ = std::move(built.pluginHost);
+    if (pluginHost_) {
+      pluginHost_->setHostBridge([this](const std::string& op, const Json& params) {
+        return pluginHostBridge(op, params);
       });
     }
     syncExtensionRegistrations();
@@ -2251,7 +2251,7 @@ class RpcServer {
         persistEntry(session_->appendMessage(*systemMessageJson_));
         sessionSystemPersisted_ = true;
       }
-      refreshPiExtSnapshot();
+      refreshPluginSnapshot();
       emitSessionLifecycle("session_start", "reload");
       // Same ordering rule as startup: the trust event can await UI dialogs,
       // so it must come after every synchronous extension dispatch above.
@@ -2324,7 +2324,7 @@ class RpcServer {
   }
 
   void emitExtensionEvent(const std::string& eventName, const Json& payload) {
-    if (piExtensions_) piExtensions_->emitEvent(eventName, payload);
+    if (pluginHost_) pluginHost_->emitEvent(eventName, payload);
   }
 
   // Pi-agent parity: user-scope extensions can observe project trust resolution.
@@ -2332,7 +2332,7 @@ class RpcServer {
   // only; their answer cannot retroactively gate resources already loaded here.
   void emitProjectTrustEvent() {
     if (projectTrustEventSent_) return;
-    if (!piExtensions_ || piExtensions_->loadedCount() == 0) return;
+    if (!pluginHost_ || pluginHost_->loadedCount() == 0) return;
     projectTrustEventSent_ = true;
     if (!pi::runtime::hasTrustRequiringProjectResources(config_.cwd)) return;
     Json payload = Json::object();
@@ -2341,11 +2341,11 @@ class RpcServer {
   }
 
   pi::agent::AgentMessage runMessageEndHook(const pi::agent::AgentMessage& message) {
-    if (!piExtensions_) return message;
+    if (!pluginHost_) return message;
     Json event = Json::object();
     event.set("type", "message_end");
     event.set("message", pi::agent::agentMessageToJson(message));
-    Json result = piExtensions_->runHook("message_end", event);
+    Json result = pluginHost_->runHook("message_end", event);
     if (!result.isObject()) return message;
     const Json* replacement = result.find("message");
     if (!replacement || !replacement->isObject()) return message;
@@ -2507,11 +2507,11 @@ class RpcServer {
     }
     auto ctx = pi::session::buildContext(*session_);
     applyLoadedContext(ctx);
-    refreshPiExtSnapshot();
+    refreshPluginSnapshot();
   }
 
   void handleTurnEndBoundary(const AgentEvent& event) {
-    if (!piExtensions_) {
+    if (!pluginHost_) {
       ++turnIndex_;
       return;
     }
@@ -2540,7 +2540,7 @@ class RpcServer {
       if (!id.empty()) resultIds.push(std::string(id));
     }
     base.set("toolResultEntryIds", std::move(resultIds));
-    Json result = piExtensions_->runHook("turn_end", base);
+    Json result = pluginHost_->runHook("turn_end", base);
     if (result.isObject()) {
       if (const Json* drafts = result.find("entries"); drafts && drafts->isArray()) {
         commitBoundaryDrafts(*drafts);
@@ -2554,14 +2554,14 @@ class RpcServer {
   }
 
   bool runBeforeSettleBoundary() {
-    if (!piExtensions_) return false;
+    if (!pluginHost_) return false;
     Json event = Json::object();
     event.set("type", "agent_before_settle");
     event.set("outcome", "completed");
     event.set("entries", Json::array());
     event.set("continue", false);
     event.set("context", boundaryContextJson(Json::array()));
-    Json result = piExtensions_->runHook("agent_before_settle", event);
+    Json result = pluginHost_->runHook("agent_before_settle", event);
     if (!result.isObject()) return false;
     if (const Json* drafts = result.find("entries"); drafts && drafts->isArray()) {
       commitBoundaryDrafts(*drafts);
@@ -2574,13 +2574,13 @@ class RpcServer {
   }
 
   pi::agent::BeforeToolCallHook combinedBeforeToolHook() const {
-    if (!piExtensions_) return pi::agent::BeforeToolCallHook();
-    return piExtensions_->beforeToolCallHook();
+    if (!pluginHost_) return pi::agent::BeforeToolCallHook();
+    return pluginHost_->beforeToolCallHook();
   }
 
   pi::agent::AfterToolCallHook combinedAfterToolHook() const {
-    if (!piExtensions_) return pi::agent::AfterToolCallHook();
-    return piExtensions_->afterToolCallHook();
+    if (!pluginHost_) return pi::agent::AfterToolCallHook();
+    return pluginHost_->afterToolCallHook();
   }
 
   Json sessionEventPayload(const std::string& reason) const {
@@ -2595,8 +2595,8 @@ class RpcServer {
   }
 
   Json runSessionBeforeHook(const std::string& eventName, const Json& event) const {
-    if (!piExtensions_) return Json();
-    return piExtensions_->runHook(eventName, event);
+    if (!pluginHost_) return Json();
+    return pluginHost_->runHook(eventName, event);
   }
 
   Json compactionPreparationJson(const pi::session::CompactionPreparation& preparation,
@@ -2671,7 +2671,7 @@ class RpcServer {
   }
 
   void emitSessionLifecycle(const std::string& eventName, const std::string& reason) {
-    if (piExtensions_ && agent_) refreshPiExtSnapshot();
+    if (pluginHost_ && agent_) refreshPluginSnapshot();
     emitExtensionEvent(eventName, sessionEventPayload(reason));
   }
 
@@ -3226,12 +3226,12 @@ class RpcServer {
       turnIndex_ = 0;
     }
     if (event.type == AgentEvent::Type::AgentStart || event.type == AgentEvent::Type::AgentEnd) {
-      refreshPiExtSnapshot();
+      refreshPluginSnapshot();
     }
     if (event.type == AgentEvent::Type::TurnEnd) {
       handleTurnEndBoundary(event);
     }
-    if (piExtensions_ && event.type != AgentEvent::Type::MessageEnd &&
+    if (pluginHost_ && event.type != AgentEvent::Type::MessageEnd &&
         event.type != AgentEvent::Type::TurnEnd) {
       static const char* kNames[] = {"agent_start", "agent_end", "turn_start", "turn_end",
                                      "message_start", "message_update", "message_end",
@@ -3239,7 +3239,7 @@ class RpcServer {
                                      "tool_execution_end"};
       const size_t index = static_cast<size_t>(event.type);
       if (index < sizeof(kNames) / sizeof(kNames[0])) {
-        piExtensions_->emitEvent(kNames[index], event.toJson());
+        pluginHost_->emitEvent(kNames[index], event.toJson());
       }
     }
     if (event.type == AgentEvent::Type::AgentEnd) {
@@ -4124,8 +4124,8 @@ class RpcServer {
       handleReload(id, "reload");
     } else if (type == "render_message") {
       Json data = Json::object();
-      if (piExtensions_) {
-        data = piExtensions_->renderCustomMessage(
+      if (pluginHost_) {
+        data = pluginHost_->renderCustomMessage(
             command.stringOr("customType"), command.find("message") ? *command.find("message") : Json::object(),
             command.find("options") ? *command.find("options") : Json::object(),
             static_cast<int>(command.intOr("width", 80)));
@@ -4133,8 +4133,8 @@ class RpcServer {
       emitSuccess(id, "render_message", &data);
     } else if (type == "render_entry") {
       Json data = Json::object();
-      if (piExtensions_) {
-        data = piExtensions_->renderCustomEntry(
+      if (pluginHost_) {
+        data = pluginHost_->renderCustomEntry(
             command.stringOr("customType"), command.find("entry") ? *command.find("entry") : Json::object(),
             command.find("options") ? *command.find("options") : Json::object(),
             static_cast<int>(command.intOr("width", 80)));
@@ -4142,8 +4142,8 @@ class RpcServer {
       emitSuccess(id, "render_entry", &data);
     } else if (type == "render_tool") {
       Json data = Json::object();
-      if (piExtensions_) {
-        data = piExtensions_->renderTool(
+      if (pluginHost_) {
+        data = pluginHost_->renderTool(
             command.stringOr("toolName"), command.stringOr("phase", "call"),
             command.find("payload") ? *command.find("payload") : Json::object(),
             command.find("options") ? *command.find("options") : Json::object(),
@@ -4154,16 +4154,16 @@ class RpcServer {
     } else if (type == "transform_markdown") {
       Json data = Json::object();
       std::string text = command.stringOr("text");
-      if (piExtensions_) {
-        text = piExtensions_->transformMarkdown(
+      if (pluginHost_) {
+        text = pluginHost_->transformMarkdown(
             text, command.find("context") ? *command.find("context") : Json::object());
       }
       data.set("text", text);
       emitSuccess(id, "transform_markdown", &data);
     } else if (type == "autocomplete_get") {
       Json data = Json();
-      if (piExtensions_) {
-        data = piExtensions_->autocompleteGet(
+      if (pluginHost_) {
+        data = pluginHost_->autocompleteGet(
             command.find("lines") ? *command.find("lines") : Json::array(),
             static_cast<int>(command.intOr("cursorLine", 0)),
             static_cast<int>(command.intOr("cursorCol", 0)),
@@ -4172,8 +4172,8 @@ class RpcServer {
       emitSuccess(id, "autocomplete_get", data.isNull() ? nullptr : &data);
     } else if (type == "autocomplete_apply") {
       Json data = Json::object();
-      if (piExtensions_) {
-        data = piExtensions_->autocompleteApply(
+      if (pluginHost_) {
+        data = pluginHost_->autocompleteApply(
             command.find("lines") ? *command.find("lines") : Json::array(),
             static_cast<int>(command.intOr("cursorLine", 0)),
             static_cast<int>(command.intOr("cursorCol", 0)),
@@ -4183,12 +4183,12 @@ class RpcServer {
       emitSuccess(id, "autocomplete_apply", &data);
     } else if (type == "terminal_input") {
       Json data = Json();
-      if (piExtensions_) data = piExtensions_->terminalInput(command.stringOr("data"));
+      if (pluginHost_) data = pluginHost_->terminalInput(command.stringOr("data"));
       emitSuccess(id, "terminal_input", data.isNull() ? nullptr : &data);
     } else if (type == "render_editor") {
       Json data = Json();
-      if (piExtensions_) {
-        data = piExtensions_->renderEditor(static_cast<int>(command.intOr("width", 80)),
+      if (pluginHost_) {
+        data = pluginHost_->renderEditor(static_cast<int>(command.intOr("width", 80)),
                                            command.find("context") ? *command.find("context") : Json::object());
       }
       Json out = Json::object();
@@ -4196,18 +4196,18 @@ class RpcServer {
       emitSuccess(id, "render_editor", &out);
     } else if (type == "editor_input") {
       Json out = Json::object();
-      out.set("handled", piExtensions_ ? piExtensions_->editorInput(command.stringOr("data")) : false);
+      out.set("handled", pluginHost_ ? pluginHost_->editorInput(command.stringOr("data")) : false);
       emitSuccess(id, "editor_input", &out);
     } else if (type == "custom_ui_input") {
       Json out = Json::object();
-      out.set("handled", piExtensions_ &&
-                              piExtensions_->customInput(command.intOr("customId", 0),
+      out.set("handled", pluginHost_ &&
+                              pluginHost_->customInput(command.intOr("customId", 0),
                                                          command.stringOr("data")));
       emitSuccess(id, "custom_ui_input", &out);
     } else if (type == "custom_ui_cancel") {
       Json out = Json::object();
-      out.set("handled", piExtensions_ &&
-                              piExtensions_->customCancel(command.intOr("customId", 0)));
+      out.set("handled", pluginHost_ &&
+                              pluginHost_->customCancel(command.intOr("customId", 0)));
       emitSuccess(id, "custom_ui_cancel", &out);
     } else {
       emitError(id, type, "Unknown command: " + type);
@@ -4556,7 +4556,7 @@ class RpcServer {
       lock.unlock();
 
       std::string overrideAction;
-      if (piExtensions_) {
+      if (pluginHost_) {
         Json event = Json::object();
         event.set("type", "cache_warming_decision");
         event.set("warmCost", decision.warmCost);
@@ -4564,7 +4564,7 @@ class RpcServer {
         event.set("continuationProbability", decision.continuationProbability);
         event.set("action", decision.action);
         try {
-          Json result = piExtensions_->runHook("cache_warming_decision", event);
+          Json result = pluginHost_->runHook("cache_warming_decision", event);
           if (result.isObject()) {
             const Json* action = result.find("action");
             if (action && action->isString() &&
@@ -4778,7 +4778,7 @@ class RpcServer {
     if (request.timeoutMs <= 0 && config_.retry.providerTimeoutMs > 0) {
       request.timeoutMs = config_.retry.providerTimeoutMs;
     }
-    if (piExtensions_) {
+    if (pluginHost_) {
       auto blockJson = [](const pi::ai::ContentBlock& block) {
         Json item = Json::object();
         switch (block.type) {
@@ -4955,7 +4955,7 @@ class RpcServer {
             break;
           }
         }
-        Json routeResult = piExtensions_->routeVirtualModel(routeRequest);
+        Json routeResult = pluginHost_->routeVirtualModel(routeRequest);
         if (!routeResult.isObject() || routeResult.find("error")) {
           const std::string message = routeResult.isObject()
                                           ? routeResult.stringOr("error", "Virtual model routing failed")
@@ -4996,7 +4996,7 @@ class RpcServer {
       Json contextEvent = Json::object();
       contextEvent.set("type", "context");
       contextEvent.set("messages", *payload.find("messages"));
-      Json contextResult = piExtensions_->runHook("context", contextEvent);
+      Json contextResult = pluginHost_->runHook("context", contextEvent);
       if (contextResult.isObject()) {
         if (const Json* updatedMessages = contextResult.find("messages");
             updatedMessages && updatedMessages->isArray()) {
@@ -5007,7 +5007,7 @@ class RpcServer {
       Json contextWithSystemEvent = Json::object();
       contextWithSystemEvent.set("type", "context_with_system");
       contextWithSystemEvent.set("messages", *payload.find("messages"));
-      Json cwsResult = piExtensions_->runHook("context_with_system", contextWithSystemEvent);
+      Json cwsResult = pluginHost_->runHook("context_with_system", contextWithSystemEvent);
       if (cwsResult.isObject()) {
         if (const Json* updatedMessages = cwsResult.find("messages");
             updatedMessages && updatedMessages->isArray()) {
@@ -5019,7 +5019,7 @@ class RpcServer {
       Json requestEvent = Json::object();
       requestEvent.set("type", "before_provider_request");
       requestEvent.set("payload", payload);
-      Json requestResult = piExtensions_->runHook("before_provider_request", requestEvent);
+      Json requestResult = pluginHost_->runHook("before_provider_request", requestEvent);
       if (requestResult.isObject()) {
         if (const Json* updated = requestResult.find("payload");
             updated && updated->isObject()) {
@@ -5057,7 +5057,7 @@ class RpcServer {
       Json headerEvent = Json::object();
       headerEvent.set("type", "before_provider_headers");
       headerEvent.set("headers", headersJson);
-      Json headerResult = piExtensions_->runHook("before_provider_headers", headerEvent);
+      Json headerResult = pluginHost_->runHook("before_provider_headers", headerEvent);
       if (headerResult.isObject()) {
         if (const Json* headers = headerResult.find("headers");
             headers && headers->isObject()) {
@@ -5082,7 +5082,7 @@ class RpcServer {
       // The transfer itself is cancelled through `options.isCancelled`, so the
       // closing events of an aborted stream still reach the caller. Upstream
       // closes the open content blocks on abort as well.
-      if (piExtensions_) {
+      if (pluginHost_) {
         Json payload = Json::object();
         payload.set("type", "provider_stream_event");
         payload.set("provider", provider.id);
@@ -5096,7 +5096,7 @@ class RpcServer {
         } else {
           payload.set("data", pi::agent::assistantStreamEventToJson(event, nullptr));
         }
-        piExtensions_->emitEvent("provider_stream_event", payload);
+        pluginHost_->emitEvent("provider_stream_event", payload);
       }
       if (callbacks.onEvent) callbacks.onEvent(event);
     };
@@ -5109,7 +5109,7 @@ class RpcServer {
     requestHooks.onHeaders = [&](long status,
                                  const std::vector<std::pair<std::string, std::string>>& headers) {
       handleBillingHeaders(model, status, headers);
-      if (!piExtensions_) return;
+      if (!pluginHost_) return;
       Json responseEvent = Json::object();
       responseEvent.set("type", "after_provider_response");
       responseEvent.set("status", static_cast<int64_t>(status));
@@ -5122,7 +5122,7 @@ class RpcServer {
         headerObj.set(name, header.second);
       }
       responseEvent.set("headers", std::move(headerObj));
-      piExtensions_->emitEvent("after_provider_response", responseEvent);
+      pluginHost_->emitEvent("after_provider_response", responseEvent);
     };
     auto result = client.stream(provider, model, request, sink, options, requestHooks);
     pi::agent::StreamResult out;
@@ -5205,14 +5205,14 @@ class RpcServer {
   }
 
   void runBeforeAgentStartHook(const std::string& prompt) {
-    if (!piExtensions_) return;
+    if (!pluginHost_) return;
     Json event = Json::object();
     event.set("type", "before_agent_start");
     event.set("messageType", "user");
     event.set("prompt", prompt);
     event.set("systemPrompt", renderSystemSections(composeSystemSections()));
     event.set("systemPromptOptions", composeSystemSections());
-    Json result = piExtensions_->runHook("before_agent_start", event);
+    Json result = pluginHost_->runHook("before_agent_start", event);
     if (!result.isObject()) return;
     if (const Json* systemPrompt = result.find("systemPrompt");
         systemPrompt && systemPrompt->isString()) {
@@ -5220,7 +5220,7 @@ class RpcServer {
     }
   }
 
-  Json buildPiExtSnapshot() {
+  Json buildPluginSnapshot() {
     Json patch = Json::object();
     patch.set("cwd", activeCwd().string());
     patch.set("mode", "rpc");
@@ -5332,9 +5332,9 @@ class RpcServer {
     return patch;
   }
 
-  void refreshPiExtSnapshot() {
-    if (!piExtensions_ || !agent_) return;
-    piExtensions_->updateHostSnapshot(buildPiExtSnapshot());
+  void refreshPluginSnapshot() {
+    if (!pluginHost_ || !agent_) return;
+    pluginHost_->updateHostSnapshot(buildPluginSnapshot());
   }
 
   pi::ai::ProviderConfig providerConfigFromJson(const std::string& name, const Json& config) const {
@@ -5383,16 +5383,16 @@ class RpcServer {
   }
 
   void syncExtensionRegistrations() {
-    if (!piExtensions_) return;
+    if (!pluginHost_) return;
     config_.registry = baseRegistry_;
-    for (const auto& entry : piExtensions_->registeredProviders()) {
+    for (const auto& entry : pluginHost_->registeredProviders()) {
       const std::string name = entry.stringOr("name");
       const Json* config = entry.find("config");
       if (name.empty() || !config || !config->isObject()) continue;
       config_.registry.addProvider(providerConfigFromJson(name, *config));
     }
     std::map<std::string, std::vector<Json>> virtualGroups;
-    for (const auto& entry : piExtensions_->registeredVirtualModels()) {
+    for (const auto& entry : pluginHost_->registeredVirtualModels()) {
       const std::string provider = entry.stringOr("provider");
       const std::string id = entry.stringOr("id");
       if (provider.empty() || id.empty()) continue;
@@ -5476,7 +5476,7 @@ class RpcServer {
     if (!session_) return std::nullopt;
     const auto& entries = session_->entries();
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-      if (it->type != "custom" || it->raw.stringOr("customType") != "pi.virtual-model-state") continue;
+      if (it->type != "custom" || it->raw.stringOr("customType") != "pi-cpp.virtual-model-state") continue;
       const Json* data = it->raw.find("data");
       if (!data || !data->isObject()) continue;
       if (data->stringOr("provider") == provider && data->stringOr("modelId") == id) {
@@ -5495,7 +5495,7 @@ class RpcServer {
     data.set("provider", provider);
     data.set("modelId", id);
     data.set("state", state);
-    persistEntry(session_->appendCustom("pi.virtual-model-state", data));
+    persistEntry(session_->appendCustom("pi-cpp.virtual-model-state", data));
   }
 
   struct HostSdkStreamPrepared {
@@ -5510,7 +5510,7 @@ class RpcServer {
   static Json defaultCodingAgentIdentity() {
     Json identity = Json::object();
     identity.set("userAgent", "detailed");
-    identity.set("version", "1.11.0");
+    identity.set("version", pi::ai::kPiCppVersion);
     identity.set("client", "pi-coding-agent");
     Json attribution = Json::object();
     attribution.set("name", "pi");
@@ -6061,7 +6061,7 @@ class RpcServer {
     return Json::object();
   }
 
-  Json piExtHostBridge(const std::string& op, const Json& params) {
+  Json pluginHostBridge(const std::string& op, const Json& params) {
     try {
       if (op == "sdk.streamSimple") return hostStreamSimple(params);
       if (op == "sdk.streamStart") return hostSdkStreamStart(params);
@@ -6075,7 +6075,7 @@ class RpcServer {
         if (!performReload(&error)) {
           return Json::object({{"error", Json(error)}});
         }
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object();
       }
       if (op == "host.shutdown") return Json::object();
@@ -6093,7 +6093,7 @@ class RpcServer {
         }
         ScopedOutputSuppress suppress;
         handleCompact(std::nullopt, command, "compact", false);
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object();
       }
       if (op == "session.new") {
@@ -6106,7 +6106,7 @@ class RpcServer {
         }
         ScopedOutputSuppress suppress;
         handleNewSession(std::nullopt, command, "new_session", false);
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object({{"cancelled", Json(false)}});
       }
       if (op == "session.fork") {
@@ -6116,7 +6116,7 @@ class RpcServer {
         Json command = Json::object();
         command.set("entryId", entryId);
         handleFork(std::nullopt, command);
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object({{"cancelled", Json(false)}});
       }
       if (op == "session.navigateTree") {
@@ -6126,7 +6126,7 @@ class RpcServer {
         Json command = Json::object();
         command.set("entryId", targetId);
         handleSwitchLeaf(std::nullopt, command);
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object({{"cancelled", Json(false)}});
       }
       if (op == "session.switch") {
@@ -6136,7 +6136,7 @@ class RpcServer {
         Json command = Json::object();
         command.set("sessionPath", path);
         handleSwitchSession(std::nullopt, command);
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object({{"cancelled", Json(false)}});
       }
       if (op == "session.setName") {
@@ -6144,7 +6144,7 @@ class RpcServer {
         Json command = Json::object();
         command.set("name", params.stringOr("name"));
         handleSetSessionName(std::nullopt, command);
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object();
       }
       if (op == "session.setLabel") {
@@ -6177,7 +6177,7 @@ class RpcServer {
           const std::string type = params.stringOr("type");
           const Json* data = params.find("data");
           persistEntry(session_->appendCustom(type, data ? *data : Json()));
-          refreshPiExtSnapshot();
+          refreshPluginSnapshot();
         }
         return Json::object();
       }
@@ -6190,7 +6190,7 @@ class RpcServer {
           const Json* usage = params.find("usage");
           persistEntry(session_->appendUsage(kind.empty() ? "extension" : kind, provider, model,
                                              usage && usage->isObject() ? *usage : Json::object(), note));
-          refreshPiExtSnapshot();
+          refreshPluginSnapshot();
         }
         return Json::object();
       }
@@ -6222,7 +6222,7 @@ class RpcServer {
         }
         ScopedOutputSuppress suppress;
         handlePrompt(std::nullopt, command);
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object();
       }
       if (op == "model.set") {
@@ -6243,7 +6243,7 @@ class RpcServer {
         }
         std::string error;
         const bool ok = setModelInternal(provider, modelId, &error);
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json(ok);
       }
       if (op == "thinking.set") {
@@ -6259,7 +6259,7 @@ class RpcServer {
           }
           emitThinkingLevelChanged(effective, previous);
         }
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json(true);
       }
       if (op == "models.generateImages" || op == "models.classify") {
@@ -6297,12 +6297,12 @@ class RpcServer {
       }
       if (op == "provider.register" || op == "provider.unregister") {
         syncExtensionRegistrations();
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object();
       }
       if (op == "model.registerVirtual" || op == "model.unregisterVirtual") {
         syncExtensionRegistrations();
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object();
       }
       if (op == "mcp.register") {
@@ -6318,10 +6318,10 @@ class RpcServer {
             }
           };
           if (agent_) collectReserved(agent_->tools());
-          if (piExtensions_) collectReserved(piExtensions_->tools());
+          if (pluginHost_) collectReserved(pluginHost_->tools());
           mcp_->addServer(name, *config, reserved);
           syncMcpTools();
-          refreshPiExtSnapshot();
+          refreshPluginSnapshot();
         }
         return Json::object();
       }
@@ -6330,7 +6330,7 @@ class RpcServer {
         if (mcp_ && !name.empty()) {
           mcp_->removeServer(name);
           syncMcpTools();
-          refreshPiExtSnapshot();
+          refreshPluginSnapshot();
         }
         return Json::object();
       }
@@ -6351,7 +6351,7 @@ class RpcServer {
           mcp_->reconnectSignedIn();
           mcp_->refreshDirty();
           syncMcpTools();
-          refreshPiExtSnapshot();
+          refreshPluginSnapshot();
           return mcp_->statusJson();
         }
         return Json::object();
@@ -6383,7 +6383,7 @@ class RpcServer {
       }
       if (op == "resources.refresh") {
         loadResources();
-        refreshPiExtSnapshot();
+        refreshPluginSnapshot();
         return Json::object();
       }
       return Json::object();
@@ -6394,7 +6394,7 @@ class RpcServer {
   }
 
   void handleGetState(const std::optional<Json>& id) {
-    refreshPiExtSnapshot();
+    refreshPluginSnapshot();
     Json data = Json::object();
     if (config_.hasModel || !agent_->model().id.empty()) {
       data.set("model", detail::modelToJson(agent_->model()));
@@ -6844,7 +6844,7 @@ class RpcServer {
             for (const auto& value : *values) array.push(value);
             return array;
           };
-          if (pkg.extensions) item.set("extensions", optionalArray(pkg.extensions));
+          if (pkg.plugins) item.set("plugins", optionalArray(pkg.plugins));
           if (pkg.skills) item.set("skills", optionalArray(pkg.skills));
           if (pkg.prompts) item.set("prompts", optionalArray(pkg.prompts));
           if (pkg.themes) item.set("themes", optionalArray(pkg.themes));
@@ -6854,7 +6854,7 @@ class RpcServer {
       data.set("packages", packages);
     }
     data.set("extensionCount", static_cast<int64_t>(
-                                   piExtensions_ ? piExtensions_->commands().size() : 0));
+                                   pluginHost_ ? pluginHost_->commands().size() : 0));
     data.set("skillCount", static_cast<int64_t>(skills_.skills().size()));
     data.set("promptTemplateCount", static_cast<int64_t>(promptTemplates_.templates().size()));
     if (mcp_) {
@@ -7305,12 +7305,12 @@ class RpcServer {
       if (handleBuiltinSlashPrompt(id, rawInput)) {
         return;
       }
-      if (piExtensions_ && !rawInput.empty() && rawInput[0] == '/') {
+      if (pluginHost_ && !rawInput.empty() && rawInput[0] == '/') {
         const size_t spaceIndex = rawInput.find(' ');
         const std::string commandName =
             spaceIndex == std::string::npos ? rawInput.substr(1)
                                             : rawInput.substr(1, spaceIndex - 1);
-        if (piExtensions_ && piExtensions_->hasCommand(commandName)) {
+        if (pluginHost_ && pluginHost_->hasCommand(commandName)) {
           const std::string args =
               spaceIndex == std::string::npos ? std::string() : rawInput.substr(spaceIndex + 1);
           if (!onCommandThread()) {
@@ -7339,12 +7339,12 @@ class RpcServer {
           return;
         }
       }
-      if (piExtensions_) {
+      if (pluginHost_) {
         Json inputEvent = Json::object();
         inputEvent.set("type", "input");
         inputEvent.set("text", rawInput);
         inputEvent.set("source", "rpc");
-        Json hookResult = piExtensions_->runHook("input", inputEvent);
+        Json hookResult = pluginHost_->runHook("input", inputEvent);
         if (hookResult.isObject()) {
           const std::string action = hookResult.stringOr("action");
           if (action == "handled") {
@@ -7499,8 +7499,8 @@ class RpcServer {
         context.set("cwd", config_.cwd);
         context.set("sessionId", config_.sessionId);
         Json result;
-        if (piExtensions_ && piExtensions_->hasCommand(commandName)) {
-          result = piExtensions_->executeCommand(commandName, args, rawInput, context,
+        if (pluginHost_ && pluginHost_->hasCommand(commandName)) {
+          result = pluginHost_->executeCommand(commandName, args, rawInput, context,
                                                  cancel.get());
         }
         std::string promptText;
@@ -7899,7 +7899,7 @@ class RpcServer {
       }
       emitThinkingLevelChanged(level, previousLevel);
     }
-    refreshPiExtSnapshot();
+    refreshPluginSnapshot();
     return true;
   }
 
@@ -9440,7 +9440,7 @@ class RpcServer {
       if (error) *error = ex.what();
       return false;
     }
-    refreshPiExtSnapshot();
+    refreshPluginSnapshot();
     return true;
   }
 
@@ -9463,8 +9463,8 @@ class RpcServer {
 
   void handleGetShortcuts(const std::optional<Json>& id) {
     Json shortcuts = Json::array();
-    if (piExtensions_) {
-      for (const auto& item : piExtensions_->registeredShortcuts()) shortcuts.push(item);
+    if (pluginHost_) {
+      for (const auto& item : pluginHost_->registeredShortcuts()) shortcuts.push(item);
     }
     Json data = Json::object();
     data.set("shortcuts", std::move(shortcuts));
@@ -9481,7 +9481,7 @@ class RpcServer {
     if (const Json* value = command.find("context"); value && value->isObject()) {
       context = *value;
     }
-    Json result = piExtensions_ ? piExtensions_->invokeShortcut(key, context) : Json();
+    Json result = pluginHost_ ? pluginHost_->invokeShortcut(key, context) : Json();
     if (result.isObject()) {
       const std::string error = result.stringOr("error");
       if (!error.empty()) {
@@ -9517,7 +9517,7 @@ class RpcServer {
       persistEntry(session_->appendSessionInfo(name));
     }
     Json event = Json::object();
-    refreshPiExtSnapshot();
+    refreshPluginSnapshot();
     event.set("type", "session_info_changed");
     event.set("name", name);
     emitLine(event);
@@ -9931,8 +9931,8 @@ class RpcServer {
 
   void handleGetCommands(const std::optional<Json>& id) {
     Json commands = Json::array();
-    if (piExtensions_) {
-      for (const auto& command : piExtensions_->commands()) {
+    if (pluginHost_) {
+      for (const auto& command : pluginHost_->commands()) {
         Json item = Json::object();
         item.set("name", command.name);
         if (!command.description.empty()) item.set("description", command.description);
@@ -10322,13 +10322,13 @@ class RpcServer {
           event.set("delta", delta);
           emitLine(event);
         };
-        if (piExtensions_) {
+        if (pluginHost_) {
           Json bashEvent = Json::object();
           bashEvent.set("type", "user_bash");
           bashEvent.set("command", commandText);
           bashEvent.set("cwd", config_.cwd);
           bashEvent.set("excludeFromContext", exclude);
-          Json hookResult = piExtensions_->runUserBashHook(bashEvent);
+          Json hookResult = pluginHost_->runUserBashHook(bashEvent);
           if (hookResult.isObject()) {
             if (const Json* replacement = hookResult.find("result");
                 replacement && replacement->isObject()) {
@@ -10361,7 +10361,7 @@ class RpcServer {
                 rawOutput += cleaned;
                 emitDelta(cleaned);
               };
-              Json opsResult = piExtensions_->executeUserBashOperations(
+              Json opsResult = pluginHost_->executeUserBashOperations(
                   opsHandle->asString(), commandText, config_.cwd, cancel.get(), onChunk);
               const bool cancelled =
                   cancel->isCancelled() || opsResult.boolOr("cancelled", false);
@@ -10773,7 +10773,7 @@ class RpcServer {
       }
       compacting_.store(false);
       emitSuccess(id, responseCommand, &data);
-      refreshPiExtSnapshot();
+      refreshPluginSnapshot();
     });
   }
 
@@ -10807,7 +10807,7 @@ class RpcServer {
   pi::session::SkillRegistry skills_;
   pi::session::PromptTemplateRegistry promptTemplates_;
   pi::session::PromptHistory promptHistory_;
-  std::unique_ptr<detail::PiExtHost> piExtensions_;
+  std::unique_ptr<detail::PluginHost> pluginHost_;
   std::unique_ptr<detail::McpHost> mcp_;
   std::set<std::string> mcpToolNames_;
   std::vector<pi::agent::ToolPtr> toolCatalog_;
@@ -11141,7 +11141,7 @@ int runCli(int argc, char** argv) {
               << "  --use-theme <name>          set the initial interactive theme for this run (recorded, not rendered by pi-cpp)\n"
               << "  --no-themes                 disable configured theme discovery (explicit --theme paths are still recorded)\n"
               << "  --tui-mode regular|fullscreen  TUI mode (fullscreen is accepted but pi-cpp renders regular)\n"
-              << "  --extension-runtime quickjs|node|auto  extension engine (default: auto: QuickJS first, Node fallback)\n"
+
               << "  @path                       include a text file or image in the first prompt\n"
               << "  --no-skills --no-prompt-templates --skill <path> --prompt-template <path>\n"
               << "  --export <input> [output]    export a session JSONL file to HTML, Markdown (.md), or JSONL\n"

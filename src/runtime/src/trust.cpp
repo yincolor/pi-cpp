@@ -201,11 +201,12 @@ std::string canonicalizeTrustPath(const fs::path& path) {
 bool hasTrustRequiringProjectResources(const std::filesystem::path& cwd) {
   const fs::path root = fs::path(canonicalizeTrustPath(cwd));
   const char* names[] = {"settings.json", "mcp.json", "packages.json", "packages",
-                         "extensions", "skills", "prompts", "SYSTEM.md", "APPEND_SYSTEM.md"};
-  for (const char* dir : {".pi", ".pi-cpp"}) {
+                         "plugins", "skills", "prompts", "SYSTEM.md", "APPEND_SYSTEM.md"};
+  {
+    const fs::path dir = root / ".pi-cpp";
     for (const char* name : names) {
       std::error_code ec;
-      if (fs::exists(root / dir / name, ec) && !ec) return true;
+      if (fs::exists(dir / name, ec) && !ec) return true;
     }
   }
   std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";

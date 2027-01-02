@@ -41,17 +41,25 @@ namespace fs = std::filesystem;
 constexpr size_t kMaxCrashRecords = 5;
 constexpr long long kMaxAgeMs = 7LL * 24 * 60 * 60 * 1000;
 
-// Mirrors config.cpp's defaultPiAgentDir() (kept local: that helper lives in
-// an anonymous namespace and the crash path must work before config exists).
+// Mirrors config.cpp's defaultAgentDir() (kept local: that helper lives in an
+// anonymous namespace and the crash path must work before config exists).
 fs::path defaultAgentDirForCrashLog() {
-  const char* override = std::getenv("PI_CODING_AGENT_DIR");
+  const char* override = std::getenv("PI_CPP_AGENT_DIR");
   if (override && *override) return fs::path(override);
-  const char* home = std::getenv("HOME");
 #ifdef _WIN32
-  if (!home || !*home) home = std::getenv("USERPROFILE");
+  const char* appData = std::getenv("APPDATA");
+  if (appData && *appData) return fs::path(appData) / "pi-cpp";
+  const char* home = std::getenv("USERPROFILE");
+  if (!home || !*home) home = std::getenv("HOME");
+  if (!home || !*home) return fs::path("pi-cpp");
+  return fs::path(home) / ".config" / "pi-cpp";
+#else
+  const char* xdg = std::getenv("XDG_CONFIG_HOME");
+  if (xdg && *xdg) return fs::path(xdg) / "pi-cpp";
+  const char* home = std::getenv("HOME");
+  if (!home || !*home) return fs::path("pi-cpp");
+  return fs::path(home) / ".config" / "pi-cpp";
 #endif
-  if (!home || !*home) return fs::path(".pi/agent");
-  return fs::path(home) / ".pi" / "agent";
 }
 
 std::string isoTimestampNow() {

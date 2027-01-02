@@ -89,6 +89,13 @@ class JsModuleSystem {
   size_t bytecodeCacheHits() const { return bytecode_cache_hits_; }
   size_t bytecodeCacheWrites() const { return bytecode_cache_writes_; }
 
+  // TypeScript stripping stats (extension load profiling): total time spent in
+  // TsTranspiler::transpile, number of TypeScript files loaded, and how many of
+  // those came from the on-disk transpile cache.
+  double transpileMs() const { return transpile_ms_; }
+  size_t transpileFiles() const { return transpile_files_; }
+  size_t transpileCacheHits() const { return transpile_cache_hits_; }
+
  private:
   enum class ModuleKind { Esm, Cjs, Json, VirtualSource, VirtualJson };
   struct LoadedModule {
@@ -142,6 +149,9 @@ class JsModuleSystem {
   std::unordered_map<std::string, JSValue> cjs_cache_;
   mutable size_t bytecode_cache_hits_ = 0;
   mutable size_t bytecode_cache_writes_ = 0;
+  mutable double transpile_ms_ = 0;
+  mutable size_t transpile_files_ = 0;
+  mutable size_t transpile_cache_hits_ = 0;
 };
 
 }  // namespace pi::runtime::js

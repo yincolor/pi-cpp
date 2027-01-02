@@ -9,7 +9,7 @@
 | 命令 | 参数 | 行为 / 响应 data |
 | --- | --- | --- |
 | `/help` | 无 | 返回 `commands` 数组与 `message` 说明 |
-| `/reload` | 无 | 重新加载 settings/packages/skills/prompts/extensions/MCP/认证等（见 `docs/reload.md`） |
+| `/reload` | 无 | 重新加载 settings/packages/skills/prompts/plugins/MCP/认证等（见 `docs/reload.md`） |
 | `/compact [instructions]` | 可选自定义摘要指令 | 同步执行 LLM 手动压缩；发出 `compaction_start`/`compaction_end(reason:"manual")`；`data` 含 summary/firstKeptEntryId/tokensBefore/estimatedTokensAfter/usage/details 与 `disposition`。无会话/正在运行/无可压缩内容返回错误 |
 | `/model [<provider>/<model>]` | 无参数查询当前模型；否则切换 | 查询返回 `model`；切换调用 set_model 同等逻辑并持久化 model_change，返回新 `model`；非法参数/模型不存在返回错误 |
 | `/thinking [<level>]` | `off/minimal/low/medium/high/xhigh/max` | 无参数返回当前 `thinkingLevel` 与 `availableLevels`；有参数按模型 clamp 后设置、持久化 thinking_level_change 并发出 `thinking_level_changed`，返回实际级别 |
@@ -68,6 +68,7 @@
 - `/export` 对含空格输出路径不做 shell 引号解析（可改用 TUI 先 cd 或使用简单路径）。
 - `/logout` 只删除写路径 `auth.json`，不清理环境变量/`models.json`；当前活动 provider 凭据需 `/reload` 或重启生效（RPC 侧未自动刷新 agent 凭据）。
 
-测试：`tests/rpc_test.py::test_builtin_slash_commands` 覆盖 help/status/model/thinking/name/
-compact（含事件与响应）/reload/new/export（md/html/jsonl）/mcp/settings/copy/logout/login/
-share/bug/trust 与错误参数。
+测试：历史 `tests/rpc_test.py::test_builtin_slash_commands` 覆盖 help/status/model/thinking/name/
+compact/reload/new/export/mcp/settings/copy/logout/login/share/bug/trust 与错误参数；该用例依赖旧扩展
+夹具，已于 2027-01-02 移除，斜杠命令的完整回归待按自有插件 API 重建（`rpc_conformance` 与其余 RPC
+用例仍覆盖部分命令形状）。

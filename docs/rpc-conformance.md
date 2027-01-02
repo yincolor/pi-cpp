@@ -1,24 +1,8 @@
 # RPC 兼容与 Conformance Fixtures
 
-pi-cpp 的 RPC 模式除覆盖上游 33 个核心命令和扩展 UI 协议外，还提供与
-`@earendil-works/pi-coding-agent` 兼容的 `rpc-entry` / `RpcClient` SDK 虚拟模块。
-
-## RpcClient / rpc-entry
-
-扩展内可用：
-
-```js
-import { RpcClient } from "@earendil-works/pi-coding-agent";
-import { RpcClient as EntryClient, RPC_ENTRY } from "@earendil-works/pi-coding-agent/rpc-entry";
-```
-
-`RpcClient` 支持 `start`/`stop`、`onEvent`、全部核心 RPC 命令方法、请求超时、
-进程退出/错误诊断、`promptAndWait`/`waitForIdle`/`collectEvents`，以及 LF 分帧、
-CRLF 清理、UTF-8 分片和 U+2028/U+2029 安全的 JSONL 行读取。`cliPath` 可指向可执行
-文件或 Node JS 脚本，默认使用 `PI_CPP_BIN` / `pi-cpp`。
-
-`rpc-entry` 模块提供 `RPC_ENTRY = true` 与同一 `RpcClient` 导出，避免在嵌入运行时中
-直接启动 RPC 主循环。
+pi-cpp 的 RPC 模式覆盖上游 33 个核心命令和插件 UI 协议。旧 `@earendil-works/pi-coding-agent`
+兼容的 `rpc-entry` / `RpcClient` SDK 虚拟模块已随 pi 兼容层移除（插件可调用 RPC 原生协议；
+如需插件内嵌 RPC 客户端，后续以自有 `pi-cpp` API 设计）。
 
 ## Conformance fixtures
 
@@ -42,9 +26,9 @@ python3 scripts/rpc_conformance.py --binary ./build/pi-cpp --filter extension-ui
 
 runner 支持 `ui_responses` 映射取消/超时响应、`delayed`/`await_settle` 异步命令步骤，并在 prompt 返回错误时立即结束等待；`04/05/06` 均通过录制与回放验证。
 
-`tests/rpc_test.py` 另外包含 `test_rpc_client_compat`（真实嵌套启动 `pi-cpp --mode rpc` 验证
-RpcClient 全链路）与 `test_extension_ui_details`（验证 pre-abort、input timeout、可选字段省略、
-pasteToEditor 与结果值语义）。`rpc_conformance` 已纳入 ctest。
+`tests/rpc_test.py` 另外包含 `test_extension_ui_details`（验证 pre-abort、input timeout、可选字段省略、
+pasteToEditor 与结果值语义）。旧 `test_rpc_client_compat` 随 `RpcClient` 虚拟模块移除而删除；
+插件夹具位于 `tests/fixtures/rpc/extensions/`（`definePlugin` 自有 API），`rpc_conformance` 已纳入 ctest。
 
 ## 扩展 UI 细节
 
@@ -57,6 +41,6 @@ pasteToEditor 与结果值语义）。`rpc_conformance` 已纳入 ctest。
 
 ## 测试状态
 
-- `ctest --test-dir build --output-on-failure`：14/14 通过（含 `keybindings` 与 `rpc_conformance`）；
+- `ctest --test-dir build --output-on-failure`：20 项（portable 14 项；含 `rpc_conformance`）；
 - `tests/test_keybindings.cpp` 覆盖键位归一化、legacy 迁移、平台默认、覆盖/禁用、冲突与 resolved 映射；
 - 阶段 2 补充 `ExternalSchemaResolver` 真实 HTTP 路径（超时/缓存/大小上限/拒绝非 http(s)）与 provider 边缘测试。

@@ -9,14 +9,14 @@
 
 namespace pi::runtime::detail {
 
-// A `packages` entry from settings.json. Mirrors the pi-agent package source
-// schema: either a plain source string or an object with resource filters.
+// A `packages` entry from settings.json: either a plain source string or an
+// object with resource filters (plugins/skills/prompts/themes).
 struct PackageSourceConfig {
   std::string source;
   std::string scope;  // "user" | "project"
   bool hasFilter = false;
   bool autoload = true;
-  std::optional<std::vector<std::string>> extensions;
+  std::optional<std::vector<std::string>> plugins;
   std::optional<std::vector<std::string>> skills;
   std::optional<std::vector<std::string>> prompts;
   std::optional<std::vector<std::string>> themes;

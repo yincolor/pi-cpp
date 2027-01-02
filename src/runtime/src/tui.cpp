@@ -149,17 +149,16 @@ fs::path defaultConfigDirForTui() {
   if (overrideDir && *overrideDir) return fs::path(overrideDir);
 #ifdef _WIN32
   const char* appData = std::getenv("APPDATA");
-  if (appData && *appData) return fs::path(appData) / ".pi-cpp";
-#elif defined(__APPLE__)
-  const char* home = std::getenv("HOME");
-  if (home && *home) return fs::path(home) / "Library" / "Application Support" / "pi-cpp";
+  if (appData && *appData) return fs::path(appData) / "pi-cpp";
+  const char* home = std::getenv("USERPROFILE");
+  if (home && *home) return fs::path(home) / ".config" / "pi-cpp";
 #else
   const char* xdg = std::getenv("XDG_CONFIG_HOME");
   if (xdg && *xdg) return fs::path(xdg) / "pi-cpp";
   const char* home = std::getenv("HOME");
-  if (home && *home) return fs::path(home) / ".config" / ".pi-cpp";
+  if (home && *home) return fs::path(home) / ".config" / "pi-cpp";
 #endif
-  return fs::path(".pi-cpp");
+  return fs::path("pi-cpp");
 }
 
 fs::path resolveExecutable(const std::string& executablePath) {
@@ -1799,7 +1798,9 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
               state.login.status = "Waiting for authentication...";
               if (!noBrowser && event.openBrowserOnConfirm) {
                 shouldOpen = true;
-                openUrl = event.verificationUri;
+                openUrl = event.verificationUriComplete.empty()
+                              ? event.verificationUri
+                              : event.verificationUriComplete;
               }
               break;
             case OAuthNotify::Type::Progress:

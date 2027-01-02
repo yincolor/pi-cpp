@@ -146,7 +146,10 @@
 
 ## 测试
 
-`tests/rpc_test.py::test_tui_bridge` 使用 pty + mock HTTP/RPC/扩展：
+> 注（2027-01-02）：原 `tests/rpc_test.py::test_tui_bridge`（pty + mock HTTP/RPC/扩展夹具驱动 TUI）
+> 依赖旧扩展 API，已随 pi 兼容层移除；以下清单保留为 TUI 人工验收项与后续按自有插件 API 重建自动化的依据。
+
+TUI 验收清单（原 `test_tui_bridge` 覆盖范围）：
 - 启动横幅、普通 prompt 流式回复 `pong`、`/help`；
 - `/model` 选择器切换模型（`mock-model-2`）；
 - `/thinking` 选择器设置 `low`；
@@ -223,7 +226,9 @@
   结果），按键通过 `custom_ui_input` 转发给组件 `handleInput`，Esc 发送 `custom_ui_cancel`；
   `done(result)` 或取消后发送 `customClose` 并关闭面板。当前为行式面板，不支持真悬浮/鼠标。
 - 明确不做（2026-12-25 用户确认）：真悬浮 overlay/坐标焦点/鼠标、完整 pi-tui 主题与组件库、
-  富自定义编辑器完整交互；扩展渲染器依赖常用 pi-tui/pi-coding-agent 导出兼容 shim。
+  富自定义编辑器完整交互。旧 pi 扩展的自定义渲染协议随 pi 兼容层移除而不再提供：
+  `pi-cpp` 自有插件 API 提供 `ctx.ui.notify/confirm/select/input/editor/setStatus/setWidget/...`，
+  自定义消息/条目渲染与组件协议待真实需求后再以自有方式设计。
 - 自动补全/终端输入/工作指示/页眉页脚/自定义编辑器：RPC 命令
   `autocomplete_get`/`autocomplete_apply`、`terminal_input`、`render_editor`/`editor_input`
   与 `extension_ui_request` 事件（`setWorkingMessage`、`setWorkingVisible`、

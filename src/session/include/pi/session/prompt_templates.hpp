@@ -25,16 +25,16 @@ struct PromptTemplateDiagnostic {
 
 struct LoadPromptTemplatesOptions {
   std::filesystem::path cwd;
-  // User/global config directory (e.g. ~/.config/.pi-cpp or --agent-dir).
+  // User/global config directory (e.g. ~/.config/pi-cpp or --agent-dir).
   std::filesystem::path agentDir;
-  // Optional read-only fallback config directory (e.g. ~/.pi/agent).
+  // Optional secondary config directory (legacy; no implicit fallback).
   std::filesystem::path fallbackAgentDir;
   // Explicit prompt template files/directories (--prompt-template).
   std::vector<std::string> promptPaths;
   std::vector<std::string> excludedPaths;
   std::vector<std::string> excludePatterns;
   bool includeDefaults = true;
-  // When false, project-scoped discovery (cwd .pi/.pi-cpp prompts) is
+  // When false, project-scoped discovery (cwd .pi-cpp prompts) is
   // skipped. Explicit promptPaths still load.
   bool projectTrusted = true;
 };

@@ -101,6 +101,11 @@ class JsLoop {
   void requestInterrupt();
   void clearInterrupt();
 
+  // Default per-task watchdog applied to queued tasks and microtask/timer
+  // pumps when the runtime has no outer deadline armed (0 disables). Guards
+  // against extension infinite loops on the loop thread.
+  void setExecutionTimeoutMs(int64_t timeout_ms);
+
   // Sets the callback invoked for uncaught exceptions from timers/jobs/plain
   // posted tasks. Thread-safe. Without a handler errors are written to stderr.
   void setErrorHandler(std::function<void(const std::string&)> handler);

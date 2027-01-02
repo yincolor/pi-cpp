@@ -10,7 +10,7 @@ pi-cpp 的 `grep` 与 `find` 工具与上游 pi 保持一致，直接调用 `rip
 
 1. `PI_CPP_TOOLS_DIR`（显式覆盖目录，主要用于测试/便携部署）
 2. 随 pi-cpp 安装的内置目录：`<exeDir>/libexec/pi-cpp/bin`（构建树）与 `<exeDir>/../libexec/pi-cpp/bin`（安装后的 `<prefix>/bin/pi-cpp`）
-3. `<agentDir>/bin/` 下的二进制（`agentDir` 由 `PI_CODING_AGENT_DIR` 指定，默认 `~/.pi/agent`）
+3. `<agentDir>/bin/` 下的二进制（`agentDir` 由 `PI_CPP_AGENT_DIR` 指定，默认 `~/.config/pi-cpp`）
 4. `PATH`
 
 内置可执行文件覆盖 Linux/Windows 的 x86_64 与 aarch64 以及 macOS arm64；其他平台（例如 macOS Intel）或内置文件缺失时会继续回退到 `<agentDir>/bin` 与 `PATH`。

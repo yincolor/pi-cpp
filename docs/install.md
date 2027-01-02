@@ -97,8 +97,8 @@ cmake --install build --prefix "$HOME/.local"
   合并并写入 `<agent-dir>/models-store.json`（OpenRouter 额外拉取 `/models/user` 个性化目录）。
   支持 `--json`、`--dry-run`、`--agent-dir`、`--cwd`；`PI_CATALOG_BASE_URL` 可覆盖默认 `https://pi.dev`。
 - `pi-cpp update packages`：委托 `pi-cpp packages update`，更新 settings `packages` 中已配置的
-  npm/git 包（`--extension <source>`/指定 source 可限定目标；本地目录跳过；旧 native
-  `pi-package.json` 包保留兼容更新）。
+  git 包（`--extension <source>`/指定 source 可限定目标；本地目录跳过；npm 源已移除；
+  原生包 CLI 使用 `pi-cpp-package.json` 清单）。
 - `pi-cpp update all`：依次运行已配置的 self、models、packages。
 
 示例：

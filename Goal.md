@@ -1,5 +1,8 @@
 # Goal — pi-cpp
 
+> 注（2027-01-02）：项目已冻结为自有精简 harness，现行范围见 [`docs/scope.md`](docs/scope.md)；本文件保留为历史目标记录，其中提到的 `Done.md`/`GAPS.md`/parity 文档、上游对拍/真实接口脚本、pi 兼容虚拟模块/Node 扩展后端/`pi.extensions` 清单字段与 npm 源均已删除或替换为 pi-cpp 自有插件 API 与 `pi-cpp` 清单。
+
+
 > 任务合约：定义方向、范围、约束与完成标准。本文件不记录进度；进度见 `ToDo.md`，
 > 完成证据见 `Done.md`。除非项目目标变更，本文件不随日常开发修改。
 
@@ -56,9 +59,8 @@ pi agent 实现。
   不执行 `git init`（由用户手动建仓上传）。
 - **平台行为**：Windows `bash` 通过 `bash.path` / `PI_CPP_BASH` 指向 WSL/Git Bash；找不到时明确报错，
   不回退 cmd/PowerShell；Linux/macOS/Windows 行为需一致并有验证。
-- **配置目录**：pi-cpp 保留自己的配置目录（Linux `~/.config/.pi-cpp/`，Windows `%APPDATA%/.pi-cpp/`，
-  macOS `~/Library/Application Support/pi-cpp/`；`PI_CPP_AGENT_DIR` 可覆盖），默认只读回退
-  `~/.pi/agent/`；`--agent-dir` 可显式共享 pi 目录。
+- **配置目录**（2027-01-02 更新）：统一到 `$XDG_CONFIG_HOME/pi-cpp/`（默认 `~/.config/pi-cpp/`；Windows
+  `%APPDATA%\pi-cpp\`），`PI_CPP_AGENT_DIR` 可覆盖；不再读取 `~/.pi/agent/`，`--agent-dir` 可显式指定目录。
 - **明确永不做**：themes、ACP 模式、自研 pi-package 资源包格式与自研远程市场
   （2026-12-27 起改为直接复用原版 pi-agent 插件扩展 package 包，见 §2 与 `docs/packages.md`）；
   native 扩展协议（pi-rust native-protocol.md，`pi.native` 仅输出不支持诊断）。
