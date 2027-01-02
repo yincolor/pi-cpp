@@ -926,7 +926,7 @@ void collectFilesByType(const fs::path& dir, const fs::path& /*root*/, const std
   std::error_code ec;
   if (!fs::exists(dir, ec)) return;
   if (fs::is_regular_file(dir, ec)) {
-    if (type == "extensions" && isExtensionFile(dir)) out->push_back(dir.string());
+    if (type == "plugins" && isExtensionFile(dir)) out->push_back(dir.string());
     else if (type == "skills" && dir.filename() == "SKILL.md") out->push_back(dir.string());
     else if (type == "prompts" && lowerAscii(dir.extension().string()) == ".md")
       out->push_back(dir.string());
@@ -947,7 +947,7 @@ void collectFilesByType(const fs::path& dir, const fs::path& /*root*/, const std
     }
     if (!it->is_regular_file(ec)) continue;
     const fs::path file = it->path();
-    if (type == "extensions") {
+    if (type == "plugins") {
       if (isExtensionFile(file)) out->push_back(file.string());
     } else if (type == "skills") {
       if (name == "SKILL.md") out->push_back(file.string());
@@ -1014,8 +1014,7 @@ std::vector<std::string> collectCandidates(const fs::path& root, const std::stri
   std::vector<std::string> files;
   const bool hasFields = hasManifestResourceFields(manifest, manifestFound);
   if (hasFields) {
-    const std::string manifestKey = type == "extensions" ? "plugins" : type;
-    const Json* field = manifest.find(manifestKey);
+    const Json* field = manifest.find(type);
     if (!field || !field->isArray()) return files;
     std::vector<std::string> entries;
     for (const auto& item : field->asArray()) {
@@ -1033,7 +1032,7 @@ std::vector<std::string> collectCandidates(const fs::path& root, const std::stri
     }
     if (!overrides.empty()) files = applyPatterns(files, overrides, root);
   } else {
-    collectFilesByType(root / (type == "extensions" ? "plugins" : type), root, type, &files);
+    collectFilesByType(root / type, root, type, &files);
   }
   std::sort(files.begin(), files.end());
   files.erase(std::unique(files.begin(), files.end()), files.end());
@@ -1042,7 +1041,7 @@ std::vector<std::string> collectCandidates(const fs::path& root, const std::stri
 
 const std::optional<std::vector<std::string>>* filterFieldFor(const PackageSourceConfig& filter,
                                                               const std::string& type) {
-  if (type == "extensions") return &filter.plugins;
+  if (type == "plugins") return &filter.plugins;
   if (type == "skills") return &filter.skills;
   if (type == "prompts") return &filter.prompts;
   if (type == "themes") return &filter.themes;
@@ -1101,7 +1100,7 @@ void collectPackageResources(const fs::path& root, const PackageSourceConfig* fi
   const struct {
     const char* type;
     std::vector<std::string>* target;
-  } kinds[] = {{"extensions", &resolution->extensionPaths},
+  } kinds[] = {{"plugins", &resolution->extensionPaths},
                {"skills", &resolution->skillPaths},
                {"prompts", &resolution->promptPaths}};
   for (const auto& kind : kinds) {
@@ -1337,7 +1336,7 @@ std::vector<PackageResourceStatus> listPackageResources(
   bool manifestFound = false;
   readPluginManifest(root, &manifest, &manifestFound);
   const PackageSourceConfig* filter = cfg.hasFilter ? &cfg : nullptr;
-  for (const auto& type : {std::string("extensions"), std::string("skills"),
+  for (const auto& type : {std::string("plugins"), std::string("skills"),
                            std::string("prompts"), std::string("themes")}) {
     const auto candidates = collectCandidates(root, type, manifest, manifestFound);
     const auto enabled = collectResourcesForType(root, type, filter, false, manifest, manifestFound);
@@ -1388,9 +1387,8 @@ bool setPackageResourceEnabled(const fs::path& settingsPath, const std::string& 
     if (trimAscii(itemSource) != trimAscii(source)) continue;
     Json obj = item.isObject() ? item : Json::object();
     obj.set("source", itemSource);
-    const std::string settingsKey = type == "extensions" ? "plugins" : type;
     Json array = Json::array();
-    if (const Json* existing = obj.find(settingsKey); existing && existing->isArray()) {
+    if (const Json* existing = obj.find(type); existing && existing->isArray()) {
       for (const auto& entry : existing->asArray()) {
         if (!entry.isString()) continue;
         std::string pattern = normalizePattern(entry.asString());
@@ -1403,7 +1401,7 @@ bool setPackageResourceEnabled(const fs::path& settingsPath, const std::string& 
       }
     }
     array.push(std::string(enabled ? "+" : "-") + rel);
-    obj.set(settingsKey, std::move(array));
+    obj.set(type, std::move(array));
     item = std::move(obj);
     changed = true;
     break;
@@ -1558,9 +1556,9 @@ PackageManagerResolution resolveConfiguredPackages(
         Json manifest = Json::object();
         bool manifestFound = false;
         readPluginManifest(fs::path(installedPath), &manifest, &manifestFound);
-        for (const auto& kind : {std::string("extensions"), std::string("skills"),
+        for (const auto& kind : {std::string("plugins"), std::string("skills"),
                                  std::string("prompts")}) {
-          std::vector<std::string>* target = kind == "extensions"
+          std::vector<std::string>* target = kind == "plugins"
                                                   ? &resolution.extensionPaths
                                                   : (kind == "skills" ? &resolution.skillPaths
                                                                       : &resolution.promptPaths);

@@ -507,10 +507,18 @@ CliOptions parseCli(int argc, char** argv) {
       options.version = true;
     } else if (arg == "-p" || arg == "--print") {
       options.print = true;
-    } else if ((arg == "--extension" || arg == "-e") && i + 1 < argc) {
+    } else if (arg == "--plugin" && i + 1 < argc) {
       options.extensionPaths.push_back(argv[++i]);
-    } else if (arg == "--no-extensions" || arg == "-ne") {
+    } else if (arg == "--plugin") {
+      options.cliDiagnostics.push_back("--plugin requires a path or builtin:<name>");
+    } else if (arg == "--no-plugins") {
       options.noExtensions = true;
+    } else if (arg == "--extension" || arg == "-e") {
+      if (i + 1 < argc) ++i;
+      options.cliDiagnostics.push_back(arg +
+          " was renamed to --plugin; use --plugin <path|builtin:name>");
+    } else if (arg == "--no-extensions" || arg == "-ne") {
+      options.cliDiagnostics.push_back(arg + " was renamed to --no-plugins; use --no-plugins");
     } else if (arg == "--no-mcp") {
       options.noMcp = true;
     } else if (arg == "--offline") {
@@ -1913,7 +1921,7 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
       if (!warnings->isObject()) {
         config.warnings = {
             {"anthropicExtraUsage", true}, {"trust", true}, {"settings", true},
-            {"packages", true}, {"extensions", true}, {"themes", true}, {"tui", true},
+            {"packages", true}, {"plugins", true}, {"themes", true}, {"tui", true},
         };
         config.settingsDiagnostics.push_back(
             std::string("warnings: expected an object, got ") + renderedValue(warnings) +
@@ -2275,7 +2283,11 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
         config.websocketConnectTimeoutMs = static_cast<int64_t>(wsTimeout->asDouble());
       }
     }
-    if (const Json* resources = settings.find("extensions")) {
+    if (settings.find("extensions")) {
+      config.settingsDiagnostics.push_back(
+          "\"extensions\" is no longer supported; use \"plugins\"");
+    }
+    if (const Json* resources = settings.find("plugins")) {
       parseResourceEntries(resources, isProject, config.extensionPaths,
                            config.extensionExcludePaths, &config.extensionExcludePatterns,
                            &config.builtinExtensionToggles);
@@ -2330,9 +2342,9 @@ RuntimeConfig loadConfig(const CliOptions& options, std::string* error) {
   if (userSettingsLoaded) applySettings(userSettings, false);
   if (config.projectTrusted && projectSettingsLoaded) applySettings(projectSettings, true);
 
-  // `-e/--extension` resources: pi treats them as temporary-scope sources.
+  // `--plugin` resources use temporary scope.
   // Relative paths resolve against the cwd (not `.pi`), `builtin:<name>` names
-  // a built-in extension, and explicit resources load even with --no-extensions.
+  // a built-in plugin, and explicit resources load even with --no-plugins.
   for (const auto& rawEntry : options.extensionPaths) {
     const std::string entry = trimValue(rawEntry);
     if (entry.empty()) continue;

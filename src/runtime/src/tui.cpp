@@ -194,7 +194,7 @@ std::vector<std::string> buildRpcArgs(const CliOptions& options) {
   for (const auto& value : options.appendSystemPrompt) add("--append-system-prompt", value);
   for (const auto& value : options.skillPaths) add("--skill", value);
   for (const auto& value : options.promptTemplatePaths) add("--prompt-template", value);
-  for (const auto& value : options.extensionPaths) add("--extension", value);
+  for (const auto& value : options.extensionPaths) add("--plugin", value);
   for (const auto& value : options.themePaths) add("--theme", value);
   add("--use-theme", options.useTheme);
   if (options.noThemes) args.push_back("--no-themes");
@@ -210,7 +210,7 @@ std::vector<std::string> buildRpcArgs(const CliOptions& options) {
   }
   if (options.noSession) args.push_back("--no-session");
   if (options.verbose) args.push_back("--verbose");
-  if (options.noExtensions) args.push_back("--no-extensions");
+  if (options.noExtensions) args.push_back("--no-plugins");
   if (options.noMcp) args.push_back("--no-mcp");
   if (options.noSkills) args.push_back("--no-skills");
   if (options.noPromptTemplates) args.push_back("--no-prompt-templates");
@@ -1484,7 +1484,7 @@ std::vector<SlashEntry> builtinSlashCommands() {
       {"mcp", "Show connected MCP servers and tools"},
       {"login", "Sign in to a provider: /login [provider] [--api-key]"},
       {"logout", "Remove stored credentials: /logout <provider>"},
-      {"reload", "Reload settings, resources, extensions, MCP and packages"},
+      {"reload", "Reload settings, resources, plugins, MCP and packages"},
       {"quit", "Exit the TUI (alias: /exit)"},
   };
 }
@@ -1970,7 +1970,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     warningRow("trust", "Warning: trust");
     warningRow("settings", "Warning: settings");
     warningRow("packages", "Warning: package");
-    warningRow("extensions", "Warning: extension");
+    warningRow("plugins", "Warning: plugin");
     warningRow("themes", "Warning: theme");
     warningRow("tui", "Warning: TUI");
     addEditable("Cache warming: " + data.stringOr("cacheWarming", "idle"),
@@ -2059,7 +2059,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
     addReadOnly("projectTrusted", data.find("projectTrusted"));
     addReadOnly("enabledModels", data.find("enabledModels"));
     addReadOnly("disabledProviders", data.find("disabledProviders"));
-    addReadOnly("extensions", data.find("extensionCount"));
+    addReadOnly("plugins", data.find("extensionCount"));
     addReadOnly("skills", data.find("skillCount"));
     addReadOnly("promptTemplates", data.find("promptTemplateCount"));
     addReadOnly("packages", data.find("packages"));
@@ -4481,7 +4481,7 @@ int runTui(const CliOptions& options, const std::string& executablePath) {
           state.notice.clear();
           addNoticeLocked(
               "This report includes your pi-cpp version, operating system, the current model and "
-              "provider configuration (without API keys), loaded extensions, settings and "
+              "provider configuration (without API keys), loaded plugins, settings and "
               "provider error diagnostics. It is written to this machine and is not uploaded.",
               false);
         }

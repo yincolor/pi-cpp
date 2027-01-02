@@ -8,7 +8,7 @@
 
 - 项目插件：`<cwd>/.pi-cpp/plugins/`（仅在项目受信任时加载；`trust` 敏感资源）。
 - 用户插件：`<agentDir>/plugins/`（默认 `~/.config/pi-cpp/plugins/`）。
-- 显式加载：`-e <path>` / `--extension <path>`（保留现有 CLI 选项）。
+- 显式加载：`--plugin <path|builtin:name>`（可重复；`builtin:<name>` 可显式启用内置能力）；`--no-plugins` 关闭插件发现（显式 `--plugin` 仍生效）。
 - 包内插件：`package.json` 的 `pi-cpp` 清单声明（`plugins` / `skills` / `prompts` 数组），
   或未声明时的 `plugins/` 目录 / `index.{ts,js,mts,cts,mjs,cjs}` 入口约定；
   旧 `package.json` 的 `"pi": {...}` 清单会被拒绝并输出迁移诊断：
@@ -179,4 +179,4 @@ export default definePlugin({
   旧默认函数插件/已移除模块拒绝。
 - `tests/rpc_test.py::test_own_plugin_api`：RPC 端到端命令触发 `ctx.http.fetch`（本地 mock HTTP）、
   `ctx.fs`、`ctx.exec`、`ctx.ui.notify` 与 `session.start` 事件。
-- `tests/rpc_conformance.py` / `tests/fixtures/rpc/extensions/*`：RPC UI 协议插件夹具（自有 API）。
+- `tests/rpc_conformance.py` / `tests/fixtures/rpc/plugins/*`：RPC UI 协议插件夹具（自有 API）。

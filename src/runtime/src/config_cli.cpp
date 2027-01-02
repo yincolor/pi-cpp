@@ -43,11 +43,11 @@ namespace fs = std::filesystem;
 constexpr const char* kConfigHelp =
     "Usage: pi config [-l|--local] [-a|--approve] [-na|--no-approve] [--json]\n"
     "\n"
-    "Open the resource switcher to enable or disable extensions, skills, prompts\n"
+    "Open the resource switcher to enable or disable plugins, skills, prompts\n"
     "and themes. Without --local the changes are written to the user settings;\n"
     "with --local they are written to the project settings.\n";
 
-const char* const kResourceTypes[] = {"extensions", "skills", "prompts", "themes"};
+const char* const kResourceTypes[] = {"plugins", "skills", "prompts", "themes"};
 
 std::string readTextFile(const fs::path& path, bool* ok = nullptr) {
   std::ifstream stream(path, std::ios::binary);
@@ -190,7 +190,7 @@ std::vector<ConfigResource> listConfigResources(const std::string& scope, const 
   // The exclude lists of the scope decide the enabled state.
   std::set<std::string> excluded;
   std::vector<std::string> excludePatterns;
-  for (const auto& entry : readResourceEntries(settingsPath.string(), "extensions")) {
+  for (const auto& entry : readResourceEntries(settingsPath.string(), "plugins")) {
     if (entry.rfind('!', 0) == 0) excludePatterns.push_back(entry.substr(1));
     else if (entry.rfind('-', 0) == 0) excluded.insert(canonicalPath(fs::path(entry.substr(1))));
   }
@@ -220,11 +220,9 @@ std::vector<ConfigResource> listConfigResources(const std::string& scope, const 
     }
     // Then the resources discovered in the standard directories.
     for (const auto& base : baseDirs) {
-      // Plugin resources live in `plugins/` (legacy settings key/type name
-      // remains `extensions` for the explicit path list).
-      const fs::path dir = base / (typeName == "extensions" ? "plugins" : typeName);
+      const fs::path dir = base / typeName;
       std::vector<fs::path> found;
-      if (typeName == "extensions") {
+      if (typeName == "plugins") {
         collectFiles(dir, [](const fs::path& path) { return hasExtensionSuffix(path.filename().string()); },
                      &found);
       } else if (typeName == "skills") {

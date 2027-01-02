@@ -95,7 +95,7 @@ RPC 协议细节与一致性夹具见 [`docs/rpc-conformance.md`](docs/rpc-confo
 
 - settings `packages` 配置：仅支持本地目录与 git 源（npm 源已移除），读取 `package.json` 的 `"pi-cpp"` 清单（`plugins`/`skills`/`prompts`，默认发现 `plugins/`），过滤对象使用 `plugins`/`skills`/`prompts` 与 `PI_OFFLINE`；原生包 CLI 使用 `pi-cpp-package.json`（`resources.plugins`）。
 - `pi-cpp packages add|remove|list|info|enable|disable|update|validate`；`pi-cpp config` 列出并开关包内资源。
-- 常用子命令：`auth`、`mcp`、`packages`、`config`、`extensions`、`sessions`、`stats`、`doctor`、`completion`、`import`、`share`、`bug`、`usage`、`update`。
+- 常用子命令：`auth`、`mcp`、`packages`、`plugins`、`config`、`sessions`、`stats`、`doctor`、`completion`、`import`、`share`、`bug`、`usage`、`update`。
 - 内置 CHANGELOG 数据、`/changelog`、版本更新「What's New」与扩展更新提示；崩溃记录与 `bug` 诊断包。
 
 ### TUI 体验
@@ -306,7 +306,7 @@ cmake --install build --prefix "$HOME/.local"
 ./build/pi-cpp --provider openai --model gpt-4.1-mini --agent-dir ~/.config/pi-cpp
 
 # 加载插件
-./build/pi-cpp -e ./my-plugin.ts
+./build/pi-cpp --plugin ./my-plugin.ts
 
 # 查看模型、诊断、会话与统计
 ./build/pi-cpp --list-models
@@ -334,7 +334,7 @@ cmake --install build --prefix "$HOME/.local"
 - **Windows**：CI 运行 MSVC portable 测试与便携 ZIP 校验；不运行 POSIX `tools`/`plugins`/`rpc` 集成测试；QuickJS socket/server/spawn 能力不完整。
 - **Node.js 与 pi 兼容**：Node 扩展后端、pi 扩展 API/虚拟模块、Node 内置 shim、`packages` 的 npm 源均已移除（2027-01-02 决策）；插件只使用 `pi-cpp` 自有 API 与 QuickJS 能力。
 - **插件 API 边界**：自有插件 API v0.1 的 `ctx.fs` 尚为最小集合、`ctx.http` 为缓冲式（无流式/取消）、不提供 Node 模块仿真、pi SDK 模块、自定义渲染组件/编辑器协议、虚拟模型路由；这些能力待真实需求后以自有协议设计。
-- **术语过渡**：`--extension`/`--no-extensions`、settings `extensions` 路径数组、`extensions list` 子命令与 `pi config` 的资源类型名仍保留历史 `extensions` 命名（清单/目录已统一为 `plugins`）。
+- **旧术语迁移**：`--extension`/`--no-extensions`、settings `extensions`、`pi-cpp extensions` 子命令已替换为 `--plugin`/`--no-plugins`、settings `plugins`、`pi-cpp plugins`；旧名称会返回明确迁移错误/诊断，不静默兼容。
 - **明确不做/延后**：远程自更新与 Homebrew/npm 分发（项目尚未正式发布，本轮不做）；远程 packages 市场；themes 视觉运行时、真正 overlay/坐标焦点、fullscreen 视觉运行时（只接参数/诊断）；ACP 模式；PowerShell 工具；遥测；bug 上传服务；凭据从原版 pi 迁移。
 - **分发**：Linux deb/rpm/tar 与 Windows ZIP 已接入 CI/Release 流程；正式 tag 发布待发版。
 

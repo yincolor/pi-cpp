@@ -55,7 +55,7 @@ pi-cpp 是**自有的 C++ coding harness**，主要作为 **RPC 服务供其他�
   - Windows：`%APPDATA%\pi-cpp`；
   - 覆盖变量：保留 `PI_CPP_AGENT_DIR`，移除 `PI_CODING_AGENT_DIR`。
   - 目录内部布局参考原版 pi-agent 的 agentDir（`settings.json`/`models.json`/`auth.json`/`mcp.json`/
-    `extensions/`/`skills/`/`prompts/`/`sessions/`/`cache/` 等），全部收敛在该根目录下，不再拆出其他家目录项。
+    `plugins/`/`skills/`/`prompts/`/`sessions/`/`cache/` 等），全部收敛在该根目录下，不再拆出其他家目录项。
   - **不保留 `~/.pi/agent` 与 `~/.config/.pi-cpp` 的读取兼容**；不做自动迁移（用户自行拷贝）。
   - 项目级目录：只识别 `.pi-cpp/`，不再扫描项目内 `.pi/`（待确认项，见 §6）。
 
@@ -164,5 +164,18 @@ pi-cpp 是**自有的 C++ coding harness**，主要作为 **RPC 服务供其他�
   `test_cli_extension_resources`、`test_reload_hot_reload`、`test_pi_config_cli`、`test_example_plugin_packages`；
   重写 `plugins.md`、`packages.md`、`acceptance-runbook.md`、`gap-analysis.md`、`ToDo.md`、`CHANGELOG.md`，
   同步 README 与其余文档残留引用。
-- **后续（再议）**：CLI/settings 中剩余的 `extensions` 术语统一为 `plugins`；插件协议扩展（自定义渲染/编辑器、
-  流式 HTTP、虚拟模型路由等）、packages marketplace。
+- **后续（再议）**：插件协议扩展（自定义渲染/编辑器、流式 HTTP、虚拟模型路由等）、packages marketplace。
+
+### 6.7 CLI/settings 术语统一（2027-01-02，已实施）
+
+- CLI：`--plugin <path|builtin:name>`（可重复）与 `--no-plugins` 取代 `--extension`/`-e`、`--no-extensions`/`-ne`；
+  `plugins list|info|validate` 取代 `extensions` 子命令；`pi-cpp update plugins` 取代 `update extensions`；
+  shell completion 与 `--help` 同步更新；旧参数/子命令返回明确的迁移错误（退出码 2）。
+- settings：顶层资源数组键 `extensions` → `plugins`（旧键输出迁移诊断并忽略）；`warnings` 默认键改为 `plugins`；
+  `pi config` 的资源类型与写入键均为 `plugins`（扫描 `plugins/` 目录）。
+- packages：内部资源类型与过滤统一为 `plugins`/`skills`/`prompts`；`pi-cpp plugins list --json` 等输出同步。
+- 日志/诊断：启动 verbose `plugins=`、`pi-cpp: plugins:` 诊断前缀、`pi-cpp: plugin:` / `plugin-profile:` 等改用 plugin 术语；
+  RPC 事件名（`extension_ui_request` 等）与部分协议字段保持兼容暂不改名。
+- 测试：`tests/test_core.cpp` 设置解析改用 `plugins` 并断言旧 `extensions` 迁移诊断；
+  `tests/rpc_test.py` 全部改用 `--plugin`/`--no-plugins`/`plugins` 并新增旧参数与旧子命令拒绝断言；
+  `tests/fixtures/rpc/plugins/` 夹具目录与 conformance `"plugin"` 字段同步。

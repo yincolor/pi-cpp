@@ -28,7 +28,7 @@ runner 支持 `ui_responses` 映射取消/超时响应、`delayed`/`await_settle
 
 `tests/rpc_test.py` 另外包含 `test_extension_ui_details`（验证 pre-abort、input timeout、可选字段省略、
 pasteToEditor 与结果值语义）。旧 `test_rpc_client_compat` 随 `RpcClient` 虚拟模块移除而删除；
-插件夹具位于 `tests/fixtures/rpc/extensions/`（`definePlugin` 自有 API），`rpc_conformance` 已纳入 ctest。
+插件夹具位于 `tests/fixtures/rpc/plugins/`（`definePlugin` 自有 API），`rpc_conformance` 已纳入 ctest。
 
 ## 扩展 UI 细节
 

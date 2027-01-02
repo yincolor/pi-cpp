@@ -1433,10 +1433,10 @@ Json extensionToJson(const ExtensionSummary& summary) {
   return out;
 }
 
-const char* kExtensionsHelp = R"(Usage:
-  pi-cpp extensions list [--json]
-  pi-cpp extensions info <name|path> [--json]
-  pi-cpp extensions validate <path> [--json]
+const char* kPluginsHelp = R"(Usage:
+  pi-cpp plugins list [--json]
+  pi-cpp plugins info <name|path> [--json]
+  pi-cpp plugins validate <path> [--json]
 
 Lists plugin entry points from project (.pi-cpp/plugins), user (agentDir/plugins),
 enabled packages and configured resource paths.
@@ -1451,7 +1451,7 @@ Options:
 
 }  // namespace
 
-int runExtensionsCli(int argc, char** argv) {
+int runPluginsCli(int argc, char** argv) {
   PkgCliOptions options;
   std::string error;
   if (!parsePkgArgs(argc, argv, &options, &error)) {
@@ -1459,7 +1459,7 @@ int runExtensionsCli(int argc, char** argv) {
     return 2;
   }
   if (options.help) {
-    std::cout << kExtensionsHelp;
+    std::cout << kPluginsHelp;
     return 0;
   }
   std::string subcommand = "list";
@@ -1468,7 +1468,7 @@ int runExtensionsCli(int argc, char** argv) {
     options.positional.erase(options.positional.begin());
   }
   if (subcommand == "help") {
-    std::cout << kExtensionsHelp;
+    std::cout << kPluginsHelp;
     return 0;
   }
   CliOptions cli;
@@ -1496,7 +1496,7 @@ int runExtensionsCli(int argc, char** argv) {
 
   if (subcommand == "validate" || subcommand == "check") {
     if (options.positional.empty()) {
-      std::cerr << "pi-cpp: extensions validate requires a path\n";
+      std::cerr << "pi-cpp: plugins validate requires a path\n";
       return 2;
     }
     fs::path path = options.positional.front();
@@ -1516,23 +1516,23 @@ int runExtensionsCli(int argc, char** argv) {
         for (const auto& diagnostic : item.diagnostics) diags.push(diagnostic);
       }
       out.set("diagnostics", std::move(diags));
-      if (!found.empty()) out.set("extension", extensionToJson(found.front()));
+      if (!found.empty()) out.set("plugin", extensionToJson(found.front()));
       std::cout << out.dump() << "\n";
     } else if (ok) {
       const auto& summary = found.front();
-      std::cout << "Valid extension " << summary.name << ": "
+      std::cout << "Valid plugin " << summary.name << ": "
                 << summary.entryPoints.size() << " entry point(s), manifest "
                 << summary.manifestPath.string() << "\n";
     } else {
       if (found.empty() && diagnostics.empty()) {
-        std::cerr << "pi-cpp: extensions: no extension entry point found at " << path.string()
+        std::cerr << "pi-cpp: plugins: no plugin entry point found at " << path.string()
                   << "\n";
       }
       for (const auto& diagnostic : diagnostics)
-        std::cerr << "pi-cpp: extensions: " << diagnostic << "\n";
+        std::cerr << "pi-cpp: plugins: " << diagnostic << "\n";
       for (const auto& item : found) {
         for (const auto& diagnostic : item.diagnostics)
-          std::cerr << "pi-cpp: extensions: " << diagnostic << "\n";
+          std::cerr << "pi-cpp: plugins: " << diagnostic << "\n";
       }
     }
     return ok ? 0 : 1;
@@ -1546,7 +1546,7 @@ int runExtensionsCli(int argc, char** argv) {
       for (const auto& extension : extensions) array.push(extensionToJson(extension));
       std::cout << array.dump() << "\n";
     } else if (extensions.empty()) {
-      std::cout << "No extensions found.\n";
+      std::cout << "No plugins found.\n";
     } else {
       for (const auto& extension : extensions) {
         std::cout << extension.name << (extension.version.empty() ? "" : "@" + extension.version)
@@ -1560,12 +1560,12 @@ int runExtensionsCli(int argc, char** argv) {
     for (const auto& diagnostic : config.packageDiagnostics)
       std::cerr << "pi-cpp: packages: " << diagnostic << "\n";
     for (const auto& diagnostic : globalDiagnostics)
-      std::cerr << "pi-cpp: extensions: " << diagnostic << "\n";
+      std::cerr << "pi-cpp: plugins: " << diagnostic << "\n";
     return 0;
   }
   if (subcommand == "info" || subcommand == "show") {
     if (options.positional.empty()) {
-      std::cerr << "pi-cpp: extensions info requires a name or path\n";
+      std::cerr << "pi-cpp: plugins info requires a name or path\n";
       return 2;
     }
     const std::string target = options.positional.front();
@@ -1588,14 +1588,14 @@ int runExtensionsCli(int argc, char** argv) {
     }
     if (!found && nameMatches.size() == 1) found = nameMatches.front();
     if (!found && nameMatches.size() > 1) {
-      std::cerr << "pi-cpp: extensions: multiple extensions named '" << target
+      std::cerr << "pi-cpp: plugins: multiple plugins named '" << target
                 << "'; use a manifest path\n";
       for (const auto* item : nameMatches)
         std::cerr << "  " << item->manifestPath.string() << "\n";
       return 1;
     }
     if (!found) {
-      std::cerr << "pi-cpp: extensions: extension not found: " << target << "\n";
+      std::cerr << "pi-cpp: plugins: plugin not found: " << target << "\n";
       return 1;
     }
     if (options.json) {
@@ -1616,7 +1616,7 @@ int runExtensionsCli(int argc, char** argv) {
     }
     return 0;
   }
-  std::cerr << "pi-cpp: unknown extensions subcommand: " << subcommand << "\n";
+  std::cerr << "pi-cpp: unknown plugins subcommand: " << subcommand << "\n";
   return 2;
 }
 

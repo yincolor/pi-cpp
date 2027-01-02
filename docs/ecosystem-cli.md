@@ -92,7 +92,7 @@ pi-cpp completion --help
 pi-cpp usage [--all] [--since <duration>] [--json]
 pi-cpp share [session <path|id>] [--output <file.html>] [--gist] [--json]
 pi-cpp bug [message] [--output <file>] [--json]
-pi-cpp update [self|pi|models|packages|extensions|all|<package>] [--dry-run] [--json]
+pi-cpp update [self|pi|models|packages|plugins|all|<package>] [--dry-run] [--json]
 pi-cpp mcp list [--json]
 ```
 
@@ -112,7 +112,7 @@ pi-cpp mcp list [--json]
   `PI_MODELS_UPDATE_COMMAND`/`modelsUpdateCommand` 则执行外部命令，否则内置从 pi.dev 刷新已配置
   内置 provider 的模型目录并原子写入 `<agent-dir>/models-store.json`（ETag/Last-Modified 缓存，
   支持 `--json`/`--dry-run`/`--agent-dir`/`--cwd`，可用 `PI_CATALOG_BASE_URL` 指向测试目录服务）；
-  `packages|extensions|<name>` 委托 `pi-cpp packages update`（`extensions` 为历史子命令别名）；`all` 依次执行。详见 `docs/install.md`。
+  `packages|plugins|<name>` 委托 `pi-cpp packages update`；`all` 依次执行。详见 `docs/install.md`。
 - `mcp list --json`：输出配置条目状态（包含 enabled 与 OAuth 状态）。
 
 ## 已知限制
@@ -121,7 +121,7 @@ pi-cpp mcp list [--json]
 - `doctor` 只做本地静态检查：不验证模型网络连通性、`models.json` 业务字段、provider API key 有效性，
   不启动 MCP 或检查 `pi` 版本。
 - `completion` 为静态+模型动态补全，未覆盖所有选项/子命令参数与 `--` 后文件补全细节。
-- `pi extensions` 与 `pi packages` 已实现（见 `docs/packages.md`、`docs/plugins.md`）。
+- `pi-cpp plugins` 与 `pi-cpp packages` 已实现（见 `docs/packages.md`、`docs/plugins.md`）；CLI/settings 统一使用 `plugins` 术语（`--plugin`/`--no-plugins`、settings `plugins`、`plugins list|info|validate`、`pi config` 资源类型 `plugins`）。
 - 已实现 `pi-cpp import` 与 prompt history 持久化（见 `docs/import-and-history.md`）。
 - 已实现 `--max-turns` / `--max-cost` / `--output-schema`，见 `docs/run-limits.md`。
 - `share` 默认本地 HTML；`--gist` 依赖外部 `gh` CLI；未实现 Radius 上传/短链服务。

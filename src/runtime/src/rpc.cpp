@@ -412,9 +412,9 @@ class RpcServer {
         std::cerr << "pi-cpp: trust: " << diagnostic << "\n";
       }
     }
-    if (config_.warningEnabled("extensions")) {
+    if (config_.warningEnabled("plugins")) {
       for (const auto& diagnostic : config_.extensionDiagnostics) {
-        std::cerr << "pi-cpp: extensions: " << diagnostic << "\n";
+        std::cerr << "pi-cpp: plugins: " << diagnostic << "\n";
       }
     }
     if (config_.warningEnabled("themes")) {
@@ -448,7 +448,7 @@ class RpcServer {
               << " thinking=" << pi::agent::toString(config_.thinkingLevel)
               << " cwd=" << config_.cwd << " agent-dir=" << config_.agentDir
               << " session=" << (sessionFile_.empty() ? "ephemeral" : sessionFile_)
-              << " extensions=" << (pluginHost_ ? pluginHost_->loadedCount() : 0);
+              << " plugins=" << (pluginHost_ ? pluginHost_->loadedCount() : 0);
       std::cerr << details.str() << "\n";
     }
 
@@ -1613,7 +1613,7 @@ class RpcServer {
       return pluginHostBridge(op, params);
     });
     for (const auto& diagnostic : built.pluginHost->applyFlagValues(cliOptions_.extensionFlags)) {
-      std::cerr << "pi-cpp: extension flags: " << diagnostic << "\n";
+      std::cerr << "pi-cpp: plugin flags: " << diagnostic << "\n";
     }
     built.pendingActiveTools = built.pluginHost->takePendingActiveTools();
     for (auto& tool : built.pluginHost->tools()) defaultTools.push_back(tool);
@@ -6388,7 +6388,7 @@ class RpcServer {
       }
       return Json::object();
     } catch (const std::exception& error) {
-      std::cerr << "pi-cpp: extension bridge error (" << op << "): " << error.what() << "\n";
+      std::cerr << "pi-cpp: plugin bridge error (" << op << "): " << error.what() << "\n";
       return Json::object();
     }
   }
@@ -7321,7 +7321,7 @@ class RpcServer {
               try {
                 handleExtensionCommandPrompt(id, commandName, args, rawInput);
               } catch (const std::exception& error) {
-                std::cerr << "pi-cpp: extension command start failed: " << error.what()
+                std::cerr << "pi-cpp: plugin command start failed: " << error.what()
                           << "\n";
               }
               try {
@@ -7552,7 +7552,7 @@ class RpcServer {
               }
             } catch (const std::exception& error) {
               resolveRunReady();
-              std::cerr << "pi-cpp: extension command failed: " << error.what() << "\n";
+              std::cerr << "pi-cpp: plugin command failed: " << error.what() << "\n";
             }
             extensionBarrierActive_ = false;
           });
@@ -7561,7 +7561,7 @@ class RpcServer {
         if (!responseEmitted) {
           emitError(id, "prompt", error.what());
         } else {
-          std::cerr << "pi-cpp: extension command failed: " << error.what() << "\n";
+          std::cerr << "pi-cpp: plugin command failed: " << error.what() << "\n";
         }
       }
       if (!promptScheduled) {
@@ -11099,7 +11099,12 @@ int runCli(int argc, char** argv) {
     return detail::runConfigCli(argc, argv);
   }
   if (argc >= 2 && std::string(argv[1]) == "extensions") {
-    return detail::runExtensionsCli(argc, argv);
+    std::cerr << "pi-cpp: 'extensions' was renamed to 'plugins'; use "
+                 "'pi-cpp plugins <list|info|validate>'\n";
+    return 2;
+  }
+  if (argc >= 2 && std::string(argv[1]) == "plugins") {
+    return detail::runPluginsCli(argc, argv);
   }
   if (argc >= 2 && std::string(argv[1]) == "import") {
     return detail::runImportCli(argc, argv);
@@ -11133,8 +11138,8 @@ int runCli(int argc, char** argv) {
               << "  -c, --continue              continue the most recent session for the current directory\n"
               << "  -r, --resume               pick a session to resume (interactive)\n"
               << "  --fork <path|id>            fork a session into the current directory\n"
-              << "  -n, --name <name> --no-session --no-extensions --no-mcp\n"
-              << "  -e, --extension <path|builtin:name>  load an extension explicitly (repeatable)\n"
+              << "  -n, --name <name> --no-session --no-plugins --no-mcp\n"
+              << "  --plugin <path|builtin:name>  load a plugin explicitly (repeatable)\n"
               << "  --offline                   disable startup network operations (same as PI_OFFLINE=1)\n"
               << "  --verbose                   print startup details (overrides quietStartup)\n"
               << "  --theme <path>              load a theme file or directory (repeatable; recorded, not rendered by pi-cpp)\n"
@@ -11153,9 +11158,9 @@ int runCli(int argc, char** argv) {
               << "  doctor [--json]              check configuration, credentials, and MCP commands\n"
               << "  completion bash|zsh|fish|powershell  print a shell completion script\n"
               << "  packages add|remove|list|info|enable|disable|update|validate ...\n"
-              << "  config [-l]                 enable or disable extensions, skills, prompts, themes\n"
+              << "  config [-l]                 enable or disable plugins, skills, prompts, themes\n"
               << "  install|remove|uninstall|update|list ...  aliases for the package commands\n"
-              << "  extensions list|info|validate ...\n"
+              << "  plugins list|info|validate ...\n"
               << "  import <session.jsonl>       import a session JSONL file\n"
               << "  share [session] [--gist]     export session to shareable HTML (optional gist)\n"
               << "  bug [--json] [--output <f>]  collect redacted local bug report\n"

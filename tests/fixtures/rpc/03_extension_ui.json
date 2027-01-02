@@ -1,6 +1,6 @@
 {
   "name": "extension-ui",
-  "extension": "extensions/rpc_ui_fixture.js",
+  "plugin": "plugins/rpc_ui_fixture.js",
   "ui_timeout_title": "Timeout input",
   "commands": [
     {

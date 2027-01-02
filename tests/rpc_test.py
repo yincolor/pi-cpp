@@ -3952,7 +3952,7 @@ def test_prompt_initial_steering_order(binary: str, server: MockServer) -> None:
     #    it and the initial poll cannot have swallowed it.
     rpc = RpcProc(
         binary, agent_dir, work_dir, no_session=True,
-        extra_args=["--approve", "--no-extensions", "--no-mcp"],
+        extra_args=["--approve", "--no-plugins", "--no-mcp"],
     )
     try:
         before = len(server.request_bodies)
@@ -4021,7 +4021,7 @@ def test_prompt_initial_steering_order(binary: str, server: MockServer) -> None:
     #    a later abort to stop it.
     rpc = RpcProc(
         binary, agent_dir, work_dir, no_session=True,
-        extra_args=["--approve", "--no-extensions", "--no-mcp"],
+        extra_args=["--approve", "--no-plugins", "--no-mcp"],
     )
     try:
         started = time.time()
@@ -4445,9 +4445,9 @@ export default definePlugin({
         return names
 
     try:
-        # -e <relative dir> resolves against the cwd and registers its resources.
+        # --plugin <relative dir> resolves against the cwd and registers its resources.
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                      extra_args=["--extension", "cli-exts"])
+                      extra_args=["--plugin", "cli-exts"])
         try:
             check("cli-ext-cmd" in command_names(rpc), "cli extension command registered")
             server.request_bodies.clear()
@@ -4458,33 +4458,45 @@ export default definePlugin({
         finally:
             rpc.close()
 
-        # --no-extensions disables discovery but keeps explicit -e resources.
+        # --no-plugins disables discovery but keeps explicit -e resources.
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                      extra_args=["--no-extensions", "--extension", ext_dir])
+                      extra_args=["--no-plugins", "--plugin", ext_dir])
         try:
             check("cli-ext-cmd" in command_names(rpc),
-                  "cli extension still loads under --no-extensions")
+                  "cli extension still loads under --no-plugins")
         finally:
             rpc.close()
 
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                      extra_args=["--no-extensions"])
+                      extra_args=["--no-plugins"])
         try:
             check("cli-ext-cmd" not in command_names(rpc),
-                  "cli extension absent without -e under --no-extensions")
+                  "cli extension absent without -e under --no-plugins")
         finally:
             rpc.close()
 
-        # -e builtin:<name> turns a built-in on even with --no-extensions.
+        # -e builtin:<name> turns a built-in on even with --no-plugins.
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                      extra_args=["--no-extensions", "--extension", "builtin:mcp"])
+                      extra_args=["--no-plugins", "--plugin", "builtin:mcp"])
         try:
             r = response_for(rpc, {"id": "cliext-s1", "type": "prompt", "message": "/settings"})
             builtins = (r.get("data") or {}).get("builtinExtensions") or {}
             check(builtins.get("mcp") is True and builtins.get("codemode") is False,
-                  f"cli builtin:mcp forces mcp under --no-extensions {builtins!r}")
+                  f"cli builtin:mcp forces mcp under --no-plugins {builtins!r}")
         finally:
             rpc.close()
+
+        # Renamed CLI terminology: legacy flags/subcommand fail with migration hints.
+        for bad_args, needle in (
+            (["--extension", "cli-exts"], "renamed to --plugin"),
+            (["-e", "cli-exts"], "renamed to --plugin"),
+            (["--no-extensions"], "renamed to --no-plugins"),
+            (["extensions", "list"], "renamed to 'plugins'"),
+        ):
+            r = subprocess.run([binary, *bad_args], cwd=work_dir, capture_output=True,
+                               text=True, timeout=15)
+            check(r.returncode == 2 and needle in r.stderr,
+                  f"legacy CLI {bad_args}: rc={r.returncode} stderr={r.stderr!r}")
     finally:
         shutil.rmtree(temp, ignore_errors=True)
 
@@ -4499,7 +4511,7 @@ def test_verbose_startup_details(binary: str, server: MockServer) -> None:
     try:
         result = subprocess.run(
             [binary, "--mode", "rpc", "--agent-dir", agent_dir, "--no-session",
-             "--no-extensions", "--no-mcp", "--verbose"],
+             "--no-plugins", "--no-mcp", "--verbose"],
             cwd=work_dir,
             input="",
             capture_output=True,
@@ -4515,7 +4527,7 @@ def test_verbose_startup_details(binary: str, server: MockServer) -> None:
         line = startup[0] if startup else ""
         check("provider=" in line and "model=" in line and "session=" in line,
               f"verbose startup details {line!r}")
-        check("extensions=0" in line, f"verbose startup extensions {line!r}")
+        check("plugins=0" in line, f"verbose startup plugins {line!r}")
     finally:
         shutil.rmtree(temp, ignore_errors=True)
 
@@ -4537,7 +4549,7 @@ def test_quiet_startup(binary: str, server: MockServer) -> None:
 
     def ui_quiet() -> Any:
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                      extra_args=["--no-extensions", "--no-mcp"])
+                      extra_args=["--no-plugins", "--no-mcp"])
         try:
             response = response_for(rpc, {"id": "quiet-ui", "type": "get_ui_settings"})
             check(response.get("success") is True, f"get_ui_settings {response!r}")
@@ -4548,7 +4560,7 @@ def test_quiet_startup(binary: str, server: MockServer) -> None:
     def startup_stderr(extra_args: list[str]) -> str:
         result = subprocess.run(
             [binary, "--mode", "rpc", "--agent-dir", agent_dir, "--no-session",
-             "--no-extensions", "--no-mcp", *extra_args],
+             "--no-plugins", "--no-mcp", *extra_args],
             cwd=work_dir,
             input="",
             capture_output=True,
@@ -4632,7 +4644,7 @@ def test_theme_and_tui_mode_cli(binary: str, server: MockServer) -> None:
         request = json.dumps({"id": "ui", "type": "get_ui_settings"}) + "\n"
         result = run_cli(
             ["--mode", "rpc", "--agent-dir", agent_dir, "--no-session",
-             "--no-extensions", "--no-mcp", *extra_args],
+             "--no-plugins", "--no-mcp", *extra_args],
             input_text=request,
         )
         check(result.returncode == 0,
@@ -4796,7 +4808,7 @@ def test_hide_thinking_and_skill_commands(binary: str, server: MockServer) -> No
         return {command.get("name") for command in response.get("data", {}).get("commands", [])}
 
     rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                  extra_args=["--approve", "--no-extensions", "--no-mcp"])
+                  extra_args=["--approve", "--no-plugins", "--no-mcp"])
     try:
         ui = ui_data(rpc)
         check(ui.get("hideThinkingBlock") is False, f"default hideThinkingBlock {ui!r}")
@@ -4856,7 +4868,7 @@ def test_hide_thinking_and_skill_commands(binary: str, server: MockServer) -> No
     # settings.json paths: valid values, deprecated nested form, invalid diagnostics.
     def config_ui() -> tuple[dict[str, Any], set[str]]:
         probe = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                        extra_args=["--approve", "--no-extensions", "--no-mcp"])
+                        extra_args=["--approve", "--no-plugins", "--no-mcp"])
         try:
             return ui_data(probe), command_names(probe)
         finally:
@@ -4865,7 +4877,7 @@ def test_hide_thinking_and_skill_commands(binary: str, server: MockServer) -> No
     def startup_stderr() -> str:
         result = subprocess.run(
             [binary, "--mode", "rpc", "--agent-dir", agent_dir, "--no-session", "--approve",
-             "--no-extensions", "--no-mcp"],
+             "--no-plugins", "--no-mcp"],
             cwd=work_dir,
             input="",
             capture_output=True,
@@ -4934,7 +4946,7 @@ def test_batch_b_settings(binary: str, server: MockServer) -> None:
         approve_args = ["--approve"] if approve else []
         result = subprocess.run(
             [binary, "--mode", "rpc", "--agent-dir", agent_dir, "--no-session",
-             *approve_args, "--no-extensions", "--no-mcp", *(extra_args or [])],
+             *approve_args, "--no-plugins", "--no-mcp", *(extra_args or [])],
             cwd=cwd or work_dir,
             input="\n".join(lines) + "\n",
             capture_output=True,
@@ -4970,7 +4982,7 @@ def test_batch_b_settings(binary: str, server: MockServer) -> None:
               f"default S4/S5 values {ui!r}")
         warnings = ui.get("warnings", {})
         check(all(warnings.get(key) is True for key in
-                  ("anthropicExtraUsage", "trust", "settings", "packages", "extensions",
+                  ("anthropicExtraUsage", "trust", "settings", "packages", "plugins",
                    "themes", "tui")),
               f"default warnings {warnings!r}")
         check(state.get("steeringMode") == "one-at-a-time", f"default steeringMode {state!r}")
@@ -5107,7 +5119,7 @@ def test_batch_b_settings(binary: str, server: MockServer) -> None:
         # Live update_settings for S4/S5/S7/S8 and S12 validation/diagnostics.
         write_settings({"steeringMode": "one-at-a-time"})
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                      extra_args=["--approve", "--no-extensions", "--no-mcp"])
+                      extra_args=["--approve", "--no-plugins", "--no-mcp"])
         try:
             r = response_for(rpc, {
                 "id": "b-set1", "type": "update_settings",
@@ -5216,7 +5228,7 @@ def test_import_session_rpc_and_scoped_models(binary: str, server: MockServer) -
             handle.write(json.dumps(record, separators=(",", ":")) + "\n")
 
     rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                  extra_args=["--no-extensions", "--no-mcp"])
+                  extra_args=["--no-plugins", "--no-mcp"])
     try:
         response = response_for(rpc, {"id": "imp-1", "type": "import_session", "path": source})
         check(response.get("success") is True, f"import_session {response!r}")
@@ -5312,7 +5324,7 @@ def test_pi_messages_provider(binary: str, server: MockServer) -> None:
     try:
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
                       extra_args=["--provider", "radius", "--model", "clef-chat",
-                                  "--no-extensions", "--no-mcp"])
+                                  "--no-plugins", "--no-mcp"])
         try:
             events = prompt_and_collect(rpc, "pm-e2e", "PIMESSAGES_E2E probe")
             text = "".join(
@@ -8709,7 +8721,7 @@ def test_project_settings_and_worktree(binary: str, server: MockServer) -> None:
     with open(os.path.join(work_dir, ".pi-cpp", "SYSTEM.md"), "w", encoding="utf-8") as handle:
         handle.write("PROJECT SETTINGS SYSTEM PROMPT\n")
 
-    common_args = ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"]
+    common_args = ["--no-plugins", "--no-mcp", "--no-skills", "--no-prompt-templates"]
     rpc = RpcProc(binary, agent_dir, work_dir, no_session=False, extra_args=common_args)
     try:
         state = response_for(rpc, {"id": "ps0", "type": "get_state"})
@@ -8980,7 +8992,7 @@ def test_settings_themes_keybindings_builtins_and_session_cwd(
         "defaultModel": "mock-model",
         "defaultTools": ["read", "bash", "edit", "write", "+tool_search"],
         "themes": [theme_a, "-" + theme_b],
-        "extensions": ["-builtin:tool-search", "-builtin:codemode"],
+        "plugins": ["-builtin:tool-search", "-builtin:codemode"],
     }
     with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as handle:
         json.dump(settings, handle)
@@ -9037,7 +9049,7 @@ def test_settings_themes_keybindings_builtins_and_session_cwd(
             "defaultModel": "mock-model",
             "defaultTools": ["read", "bash", "edit", "write", "+tool_search"],
             "themes": [theme_b],
-            "extensions": ["+builtin:tool-search", "-builtin:codemode"],
+            "plugins": ["+builtin:tool-search", "-builtin:codemode"],
         }
         with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as handle:
             json.dump(settings, handle)
@@ -9512,7 +9524,7 @@ def test_example_plugin_packages(binary: str, server: MockServer) -> None:
               all(p.get("effective") is True for p in listed),
               f"example packages list {listed!r}")
 
-        r = run_cli(["extensions", "list", "--agent-dir", agent_dir, "--cwd", work_dir, "--json"])
+        r = run_cli(["plugins", "list", "--agent-dir", agent_dir, "--cwd", work_dir, "--json"])
         ext_list = json.loads(r.stdout)
         squeeze_ext = [e for e in ext_list if e.get("name") == "pi-squeeze"]
         check(len(squeeze_ext) == 1 and squeeze_ext[0].get("source") == "package" and
@@ -9597,7 +9609,7 @@ def test_tui_external_editor_and_commands(binary: str, server: MockServer) -> No
         if extra_env:
             env.update(extra_env)
         proc = subprocess.Popen(
-            [binary, "--agent-dir", agent_dir, "--no-session", "--no-extensions", "--no-mcp"],
+            [binary, "--agent-dir", agent_dir, "--no-session", "--no-plugins", "--no-mcp"],
             cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
         os.close(slave)
         output = bytearray()
@@ -9738,7 +9750,7 @@ def test_tui_settings_batch_b(binary: str, server: MockServer) -> None:
         master, slave = pty.openpty()
         env = dict(os.environ, TERM="xterm-256color")
         proc = subprocess.Popen(
-            [binary, "--agent-dir", agent_dir, "--no-extensions", "--no-mcp"],
+            [binary, "--agent-dir", agent_dir, "--no-plugins", "--no-mcp"],
             cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
         os.close(slave)
         output = bytearray()
@@ -12105,7 +12117,7 @@ def test_tui_scoped_models_actions(binary: str, server: MockServer) -> None:
     master, slave = pty.openpty()
     env = dict(os.environ, TERM="xterm-256color")
     proc = subprocess.Popen(
-        [binary, "--agent-dir", agent_dir, "--no-session", "--no-extensions", "--no-mcp"],
+        [binary, "--agent-dir", agent_dir, "--no-session", "--no-plugins", "--no-mcp"],
         cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
     output = bytearray()
@@ -12263,7 +12275,7 @@ def test_tui_clipboard_image_paste(binary: str, server: MockServer) -> None:
     env = dict(os.environ, TERM="xterm-256color")
     env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
     proc = subprocess.Popen(
-        [binary, "--agent-dir", agent_dir, "--no-session", "--no-extensions", "--no-mcp"],
+        [binary, "--agent-dir", agent_dir, "--no-session", "--no-plugins", "--no-mcp"],
         cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
     output = bytearray()
@@ -12349,7 +12361,7 @@ def test_tui_bug_report_flow(binary: str, server: MockServer) -> None:
     master, slave = pty.openpty()
     env = dict(os.environ, TERM="xterm-256color")
     proc = subprocess.Popen(
-        [binary, "--agent-dir", agent_dir, "--no-session", "--no-extensions", "--no-mcp"],
+        [binary, "--agent-dir", agent_dir, "--no-session", "--no-plugins", "--no-mcp"],
         cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
     output = bytearray()
@@ -12538,7 +12550,7 @@ def test_pi_config_cli(binary: str, server: MockServer) -> None:
         check(result.returncode == 0, f"config json rc={result.returncode} / {result.stderr!r}")
         payload = json.loads(result.stdout)
         names = {(item["type"], item["name"]) for item in payload.get("resources", [])}
-        check(("extensions", "demo.ts") in names, f"config lists extensions {names!r}")
+        check(("plugins", "demo.ts") in names, f"config lists plugins {names!r}")
         check(("skills", "demo-skill") in names, f"config lists skills {names!r}")
         check(("prompts", "hello.md") in names, f"config lists prompts {names!r}")
         check(payload.get("scope") == "user", f"config scope {payload!r}")
@@ -12548,7 +12560,7 @@ def test_pi_config_cli(binary: str, server: MockServer) -> None:
         check(result.returncode == 0, f"config toggle rc={result.returncode} / {result.stderr!r}")
         with open(settings_path, encoding="utf-8") as handle:
             saved = json.load(handle)
-        entries = saved.get("extensions", [])
+        entries = saved.get("plugins", [])
         check(len(entries) == 1 and entries[0].startswith("-"),
               f"config wrote the exclude pattern {saved!r}")
 
@@ -12634,7 +12646,7 @@ def test_cache_warming_and_notices(binary: str, server: MockServer) -> None:
     server.cache_warm_requests.clear()
     try:
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=False,
-                      extra_args=["--no-extensions", "--no-mcp"])
+                      extra_args=["--no-plugins", "--no-mcp"])
         try:
             rpc.send({"id": "ui0", "type": "get_ui_settings"})
             response, _ = rpc.wait_response("ui0")
@@ -12763,7 +12775,7 @@ def test_notices_settings_migration(binary: str, server: MockServer) -> None:
         }, handle)
     try:
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
-                      extra_args=["--no-extensions", "--no-mcp"])
+                      extra_args=["--no-plugins", "--no-mcp"])
         try:
             rpc.send({"id": "ui", "type": "get_ui_settings"})
             response, _ = rpc.wait_response("ui")
@@ -12864,7 +12876,7 @@ def test_billing_labels_and_radius_pool(binary: str, server: MockServer) -> None
     try:
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
                       extra_args=["--provider", "radius", "--model", "clef-chat",
-                                  "--no-extensions", "--no-mcp"])
+                                  "--no-plugins", "--no-mcp"])
         try:
             events = prompt_and_collect(rpc, "r1", "PIMESSAGES_E2E billing plan")
             check(any(e.get("type") == "billing_label" and e.get("label") == "(sub)"
@@ -12953,7 +12965,7 @@ def test_compaction_cost_notice(binary: str, server: MockServer) -> None:
         json.dump(settings, handle)
     try:
         rpc = RpcProc(binary, agent_dir, work_dir, no_session=False,
-                      extra_args=["--no-extensions", "--no-mcp"])
+                      extra_args=["--no-plugins", "--no-mcp"])
         try:
             prompt_and_collect(rpc, "c1", "first message")
             prompt_and_collect(rpc, "c2", "second message")
@@ -13074,7 +13086,7 @@ def test_extension_ui_details(binary: str, server: MockServer) -> None:
     os.makedirs(agent_dir)
     os.makedirs(ext_dir)
     write_config(agent_dir, server.port)
-    fixture = os.path.join(os.path.dirname(__file__), "fixtures", "rpc", "extensions",
+    fixture = os.path.join(os.path.dirname(__file__), "fixtures", "rpc", "plugins",
                            "rpc_ui_fixture.js")
     shutil.copyfile(fixture, os.path.join(ext_dir, "index.js"))
     rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,

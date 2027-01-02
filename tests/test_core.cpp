@@ -60,7 +60,8 @@ void testSettingsKeysParsing(bool* ok) {
   branchSummary.set("reserveTokens", static_cast<int64_t>(5000));
   branchSummary.set("skipPrompt", true);
   settings.set("branchSummary", std::move(branchSummary));
-  settings.set("extensions", Json::array({Json("ext-a"), Json("-ext-b")}));
+  settings.set("plugins", Json::array({Json("ext-a"), Json("-ext-b")}));
+  settings.set("extensions", Json::array({Json("legacy-ext")}));
   settings.set("skills", Json::array({Json("skill-a"), Json("!ignored/*")}));
   settings.set("prompts", Json::array({Json("prompt-a"), Json("-prompt-b")}));
   {
@@ -102,6 +103,11 @@ void testSettingsKeysParsing(bool* ok) {
   check((config.extensionExcludePaths.size()) == (static_cast<size_t>(1)), "config.extensionExcludePaths.size()");
   check((config.skillExcludePatterns.size()) == (static_cast<size_t>(1)), "config.skillExcludePatterns.size()");
   check((config.promptExcludePaths.size()) == (static_cast<size_t>(1)), "config.promptExcludePaths.size()");
+  bool legacyExtensionsDiagnostic = false;
+  for (const auto& diagnostic : config.settingsDiagnostics) {
+    if (diagnostic.find("\"extensions\"") != std::string::npos) legacyExtensionsDiagnostic = true;
+  }
+  check(legacyExtensionsDiagnostic, "settings extensions migration diagnostic");
   fs::current_path(previousCwd, ec);
   testSetEnv("HOME", previousHome.c_str());
   fs::remove_all(temp, ec);

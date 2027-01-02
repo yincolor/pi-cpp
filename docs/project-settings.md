@@ -56,9 +56,9 @@
   `httpIdleTimeoutMs`（数字或 `"disabled"`，`0` 表示禁用）、
   `transport`（`auto`/`sse`/`websocket`/`websocket-cached`，兼容旧 `websockets` 布尔）、
   `websocketConnectTimeoutMs`（默认 15000）、资源数组
-  `extensions` / `skills` / `prompts`（支持 `+path` 精确包含、`-path` 精确排除、`!pattern` glob 排除；
-  相对路径用户级相对配置目录、项目级相对 `<cwd>/.pi-cpp`；settings 中该路径数组键名暂仍为
-  `extensions`，对应插件发现目录为 `plugins/`）。
+  `plugins` / `skills` / `prompts`（支持 `+path` 精确包含、`-path` 精确排除、`!pattern` glob 排除；
+  相对路径用户级相对配置目录、项目级相对 `<cwd>/.pi-cpp`；`plugins` 对应 `plugins/` 目录发现与
+  `package.json` 的 `pi-cpp.plugins` 清单；旧 settings 键 `extensions` 不再支持并输出迁移诊断）。
 - `SYSTEM.md` / `APPEND_SYSTEM.md` 发现顺序：显式 CLI >（受信任时）`.pi-cpp` >
   配置目录 > agent 目录；项目文件不加载时回退到用户级文件（不再回退项目 `.pi`）。
 
@@ -79,8 +79,8 @@
 - 比较基于规范化（canonical）路径，处理 worktree `.git` 中 realpath 与符号链接 cwd 不一致。
 - 普通仓库、sibling worktree、普通 submodule、bare 布局保持原有祖先继承行为。
 - 上下文文件加载不要求项目 trust（与上游 pi 1.11 `loadProjectContextFiles` 一致）。
-- 项目 `.pi-cpp/plugins`（如存在）在未信任时不进入运行时或 `extensions` CLI；
-  未信任时 `extensions list` 会给出忽略诊断（CLI 子命令名仍沿用 `extensions`）。
+- 项目 `.pi-cpp/plugins`（如存在）在未信任时不进入运行时或 `plugins` CLI；
+  未信任时 `plugins list` 会给出忽略诊断。
 - `.agents/skills` 发现：受信任时从 cwd 向上扫描到 git 仓库根（无 git 时到文件系统根），排除用户
   `~/.agents/skills`（按规范化路径比较）；未信任时全部跳过。
 
@@ -118,7 +118,7 @@
   `websocket-cached`/`auto` 复用连接并增量续写）；其他适配器目前仍使用 SSE。
 - `websocketConnectTimeoutMs`：WebSocket 连接超时毫秒数（默认 15000）。
 - 扩展运行时：固定为内嵌 QuickJS；`extensionRuntime` 设置、`--extension-runtime`、`PI_EXTENSION_RUNTIME` 与系统 Node 后端已移除（2027-01-02）。
-- 资源数组：`extensions` 额外插件入口路径或目录（`.ts`/`.js` 文件、含 index 的目录或容器目录），`skills`/`prompts`
+- 资源数组：`plugins` 额外插件入口路径或目录（`.ts`/`.js` 文件、含 index 的目录或容器目录），`skills`/`prompts`
   额外路径；排除项同时作用于默认发现与显式路径。`builtin:` 扩展名尚未处理。`packages` 数组已由
   `packages_manager` 解析并注入插件/skills/prompts 资源（见 `docs/packages.md`）。
 

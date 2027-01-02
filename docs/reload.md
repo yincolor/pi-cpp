@@ -26,8 +26,8 @@ skills、prompt templates、plugins 与 MCP servers，并刷新当前模型/prov
      `images.autoResize`/`images.blockImages`、`compaction`/`compaction.modelOverrides`、
      `branchSummary.*`、`retry`/`autoRetry`、`enabledModels`/`disabledProviders`、
      `modelThinkingLevels`/`patternThinking`/`thinkingBudgets`、`httpProxy`/`httpIdleTimeoutMs`、
-     `transport`、资源数组（`extensions`/`skills`/`prompts` 及排除项；`extensions` 为历史键名，对应
-     `plugins/` 目录发现）、`steeringMode`/`followUpMode`。
+     `transport`、资源数组（`plugins`/`skills`/`prompts` 及排除项，`plugins` 对应 `plugins/` 目录发现）、
+     `steeringMode`/`followUpMode`。
    - 重新加载认证与模型注册表；当前 provider/model 的 API key、headers、baseUrl、OAuth token 刷新，
      但**不切换当前模型选择**。
 

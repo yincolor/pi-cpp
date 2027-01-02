@@ -9,7 +9,7 @@ namespace pi::runtime::detail {
 
 // One configurable resource entry (extension file, skill, prompt or theme).
 struct ConfigResource {
-  std::string type;    // "extensions" | "skills" | "prompts" | "themes"
+  std::string type;    // "plugins" | "skills" | "prompts" | "themes"
   std::string path;    // absolute path of the resource
   std::string display; // human readable label
   std::string source;  // non-empty when the resource belongs to a configured package

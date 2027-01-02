@@ -1,6 +1,6 @@
 {
   "name": "extension-ui-cancel-and-full",
-  "extension": "extensions/rpc_ui_full_fixture.js",
+  "plugin": "plugins/rpc_ui_full_fixture.js",
   "ui_timeout_title": "Timeout select",
   "ui_responses": {
     "Cancel select": {

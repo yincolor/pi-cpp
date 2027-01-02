@@ -15,19 +15,19 @@
 | MCP | stdio + Streamable HTTP/SSE、OAuth、resources/prompts、exposure 覆盖、项目信任门控 | `rpc`、`mock_remote_mcp*` |
 | 插件 | 内嵌 QuickJS 唯一运行时；`pi-cpp` 模块（`definePlugin`、`schema`、工具/命令/快捷键/flag/事件/UI/会话/provider/MCP 注册）；显式 `ctx.fs/env/exec/http/ui/session`；异步宿主调用 `pluginHost.callAsync`；看门狗；TS 剥离与字节码缓存；`PI_CPP_PLUGIN_PROFILE`；`.pi-cpp/plugins` 与 `<agentDir>/plugins` 发现 | `plugins`、`js_*`、`ts_strip`、`rpc_conformance`、`rpc` |
 | Packages | settings `packages`（本地目录 + git，`package.json` `"pi-cpp"` 清单，仅支持 `plugins/skills/prompts` 过滤）；原生包 CLI（`pi-cpp-package.json`、目录/归档）；npm 源已移除 | `rpc`（`test_pi_config_cli`、`test_example_plugin_packages`） |
-| 接口 | RPC（JSONL 命令/事件流）、print/JSON、TUI（子进程桥接 RPC）、CLI（auth/mcp/sessions/stats/doctor/completion/packages/extensions/import/share/bug/usage/update）、C++ SDK 安装导出 | `rpc`、`rpc_conformance`、`sse`、`keybindings` |
+| 接口 | RPC（JSONL 命令/事件流）、print/JSON、TUI（子进程桥接 RPC）、CLI（auth/mcp/sessions/stats/doctor/completion/packages/plugins/import/share/bug/usage/update）、C++ SDK 安装导出 | `rpc`、`rpc_conformance`、`sse`、`keybindings` |
 
 ## 已知限制 / 按需后续
 
 - **插件 API（v0.1）**：当前 `ctx.fs` 为最小集合（无 delete/rename/stat/bytes）；`ctx.http` 为缓冲式
   （无流式、无 AbortSignal 取消）；`ctx.exec`/`ctx.http` 异步但无进度回调；自定义渲染组件/编辑器协议、
-  虚拟模型路由、插件间通信与依赖管理待真实需求出现后以自有协议设计；`extension`/`extensions` 等
-  历史 CLI 术语（`--extension`、`--no-extensions`、`extensions list`、settings `extensions` 路径列表）
-  与 `plugins` 术语暂时并存。
+  虚拟模型路由、插件间通信与依赖管理待真实需求出现后以自有协议设计。CLI/settings 已统一为 `plugins`
+  术语（`--plugin`/`--no-plugins`、settings `plugins`、`plugins list|info|validate`、`pi config` 资源类型
+  `plugins`；旧 `extensions` 名称返回迁移错误/诊断）。
 - **插件实现结构**：`resources/plugins/host_bootstrap.js` 仍为统一宿主 bootstrap（内含部分历史
   通用桥接逻辑），后续可按插件协议裁剪。
-- **Packages**：仅本地目录与 git；无 npm registry、无 marketplace/远程分发/自更新；`packages`
-  过滤对象中的资源类型名仍沿用 `plugins`（清单）与 `extensions`（CLI/配置显示）的过渡命名。
+- **Packages**：仅本地目录与 git；无 npm registry、无 marketplace/远程分发/自更新；清单与过滤对象
+  资源类型统一为 `plugins`/`skills`/`prompts`。
 - **真实环境验收**：其余 provider/外部 MCP 的真实账号验收、macOS/Windows 终端实机验收未自动化，
   需要外部凭据/机器时按 [`acceptance-runbook.md`](acceptance-runbook.md) 执行。
 - **测试环境**：`rpc` 需要 PTY（无 `/dev/pts` 环境用 `ctest -LE pty` 排除）；`mock_remote_mcp`

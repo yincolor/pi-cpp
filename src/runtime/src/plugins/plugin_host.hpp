@@ -172,8 +172,8 @@ class PluginHost {
   std::string cwd_;
   std::string agentDir_;
   bool enabled_ = true;
-  // Explicit `-e/--extension` paths (temporary scope): loaded even when
-  // discovery is disabled and exempt from exclude patterns.
+  // Explicit `--plugin` paths (temporary scope): loaded even when discovery is
+  // disabled and exempt from exclude patterns.
   std::vector<std::string> cliPaths_;
   std::shared_ptr<Core> core_;
   std::unique_ptr<js::JsLoop> loop_;

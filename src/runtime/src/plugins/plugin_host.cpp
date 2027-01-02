@@ -789,7 +789,7 @@ struct PluginHost::Core : std::enable_shared_from_this<PluginHost::Core> {
   std::mutex logMutex;
   void logLine(const std::string& line) {
     std::lock_guard<std::mutex> lock(logMutex);
-    std::cerr << "pi-cpp: extension: " << line << "\n";
+    std::cerr << "pi-cpp: plugin: " << line << "\n";
   }
 
   struct NetServerState {
@@ -4254,7 +4254,7 @@ std::optional<Json> PluginHost::Core::dispatchSync(const std::string& op,
     }
     for (const auto& existing : toolRecords) {
       if (existing.accepted && existing.name == record.name) {
-        logLine("duplicate extension tool '" + record.name + "'; skipped");
+        logLine("duplicate plugin tool '" + record.name + "'; skipped");
         return std::nullopt;
       }
     }
@@ -4286,7 +4286,7 @@ std::optional<Json> PluginHost::Core::dispatchSync(const std::string& op,
     if (record.name.empty()) return std::nullopt;
     for (const auto& existing : commandRecords) {
       if (existing.name == record.name) {
-        logLine("duplicate extension command '" + record.name + "'; skipped");
+        logLine("duplicate plugin command '" + record.name + "'; skipped");
         return std::nullopt;
       }
     }
@@ -4903,7 +4903,7 @@ PluginHost::PluginHost(std::string cwd, std::string agentDir, bool enabled,
     return std::string(buffer);
   };
   const auto profileStart = profileNow();
-  // Explicit CLI paths keep loading under --no-extensions, as in pi.
+  // Explicit CLI paths keep loading under --no-plugins.
   if (!enabled_ && cliPaths_.empty()) return;
   auto makeCore = [&]() {
     auto core = std::make_shared<Core>();
@@ -4923,7 +4923,7 @@ PluginHost::PluginHost(std::string cwd, std::string agentDir, bool enabled,
   if (profile.enabled) profile.discoverMs = profileElapsedMs(discoverStart);
   if (entries.empty()) return;
   auto printLine = [](const std::string& line) {
-    std::cerr << "pi-cpp: extension: " << line << "\n";
+    std::cerr << "pi-cpp: plugin: " << line << "\n";
   };
   auto measureSnapshots = [&]() {
     const auto start = profileNow();
@@ -4947,8 +4947,8 @@ PluginHost::PluginHost(std::string cwd, std::string agentDir, bool enabled,
   profileReport.report = [&]() {
     if (profile.runtime.empty()) return;
     const double total = profileElapsedMs(profileStart);
-    std::cerr << "pi-cpp: ext-profile: runtime=" << profile.runtime
-              << " extensions=" << entries.size() << " loaded=" << loadedCount_
+    std::cerr << "pi-cpp: plugin-profile: runtime=" << profile.runtime
+              << " plugins=" << entries.size() << " loaded=" << loadedCount_
               << " total=" << formatMs(total)
               << "ms discover=" << formatMs(profile.discoverMs)
               << " setup=" << formatMs(profile.setupMs)
@@ -4966,7 +4966,7 @@ PluginHost::PluginHost(std::string cwd, std::string agentDir, bool enabled,
     std::sort(slowest.begin(), slowest.end(),
               [](const auto& a, const auto& b) { return a.second > b.second; });
     if (!slowest.empty()) {
-      std::cerr << "pi-cpp: ext-profile: slowest:";
+      std::cerr << "pi-cpp: plugin-profile: slowest:";
       for (size_t i = 0; i < slowest.size() && i < 5; ++i) {
         std::cerr << " " << slowest[i].first << "=" << formatMs(slowest[i].second) << "ms";
       }
@@ -4980,18 +4980,18 @@ PluginHost::PluginHost(std::string cwd, std::string agentDir, bool enabled,
     loop_->setExecutionTimeoutMs(core_->executionTimeoutMs);
     core_->loop = loop_.get();
     loop_->setErrorHandler([](const std::string& message) {
-      std::cerr << "pi-cpp: extension runtime error: " << message << "\n";
+      std::cerr << "pi-cpp: plugin runtime error: " << message << "\n";
     });
     try {
       loop_->callSync([this, &entries, &loadErrors, &profile](JsRuntime& runtime) {
         loadErrors = loadAll(runtime, entries, &profile);
       });
     } catch (const JsError& error) {
-      std::string message = "extension load failed: " + std::string(error.what());
+      std::string message = "plugin load failed: " + std::string(error.what());
       if (!error.stack().empty() && error.stack() != error.what()) message += "\n" + error.stack();
       loadErrors.push_back(std::move(message));
     } catch (const std::exception& error) {
-      loadErrors.push_back(std::string("extension load failed: ") + error.what());
+      loadErrors.push_back(std::string("plugin load failed: ") + error.what());
     }
     return loadErrors.empty();
   };
@@ -5186,8 +5186,8 @@ std::vector<PluginHost::Entry> PluginHost::discoverEntries(
         }
       }
       if (!hasRootIndex) {
-        // pi package convention: package root with extensions/ directory.
-        scanExtensionsContainer(path / "extensions", scope, project);
+        // Container package: package root with a plugins/ directory.
+        scanExtensionsContainer(path / "plugins", scope, project);
       }
     }
   };
@@ -5213,8 +5213,8 @@ std::vector<PluginHost::Entry> PluginHost::discoverEntries(
       }
     }
   }
-  // `-e/--extension` resources are temporary scope and keep loading under
-  // --no-extensions.
+  // `--plugin` resources use temporary scope and keep loading under
+  // --no-plugins.
   for (const auto& cliPath : cliPaths_) {
     if (cliPath.empty()) continue;
     fs::path path(cliPath);
@@ -5310,7 +5310,7 @@ std::vector<std::string> PluginHost::loadAll(JsRuntime& runtime, const std::vect
         profile->perExtension.emplace_back(profileLabel, importMs + applyMs);
       }
     } catch (const JsError& error) {
-      std::string message = "failed to load extension '" + entry.path + "': " + error.what();
+      std::string message = "failed to load plugin '" + entry.path + "': " + error.what();
       if (!error.stack().empty() && error.stack() != error.what()) message += "\n" + error.stack();
       errors.push_back(std::move(message));
       if (profile && profile->enabled) {
@@ -5324,7 +5324,7 @@ std::vector<std::string> PluginHost::loadAll(JsRuntime& runtime, const std::vect
         profile->perExtension.emplace_back(profileLabel + "(failed)", totalMs);
       }
     } catch (const std::exception& error) {
-      errors.push_back("failed to load extension '" + entry.path + "': " + error.what());
+      errors.push_back("failed to load plugin '" + entry.path + "': " + error.what());
     }
   }
   if (profile && profile->enabled && core_->modules) {
@@ -5552,7 +5552,7 @@ Json callGlobalJsonSync(PluginHost::Core* core, const char* globalName,
     return Json();
   }
   if (!core->loop || core->loop->isStopped()) {
-    if (strict) throw std::runtime_error("QuickJS extension runtime is not running");
+    if (strict) throw std::runtime_error("QuickJS plugin runtime is not running");
     return Json();
   }
   const int watchdogMs = timeoutMs > 0 ? timeoutMs : core->executionTimeoutMs;
@@ -5864,7 +5864,7 @@ bool PluginHost::editorInput(const std::string& data) const {
 Json PluginHost::executeCommand(const std::string& invocationName, const std::string& args,
                                const std::string& rawInput, const Json& context,
                                CancelToken*) {
-  if (!core_ || !loop_) throw std::runtime_error("No extensions loaded");
+  if (!core_ || !loop_) throw std::runtime_error("No plugins loaded");
   int handle = -1;
   {
     std::lock_guard<std::mutex> lock(core_->mutex);
@@ -5875,7 +5875,7 @@ Json PluginHost::executeCommand(const std::string& invocationName, const std::st
       }
     }
   }
-  if (handle < 0) throw std::runtime_error("Unknown extension command: " + invocationName);
+  if (handle < 0) throw std::runtime_error("Unknown plugin command: " + invocationName);
   return core_->executeCommand(handle, args, rawInput, context);
 }
 

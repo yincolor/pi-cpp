@@ -1131,8 +1131,8 @@ int runCompletionCli(int argc, char** argv) {
   local cur prev words cword
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local commands="auth mcp sessions stats doctor completion packages extensions import share bug usage update"
-  local options="--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --max-turns --max-cost --output-schema --theme --use-theme --no-themes --tui-mode"
+  local commands="auth mcp sessions stats doctor completion packages plugins import share bug usage update"
+  local options="--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-plugins --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --max-turns --max-cost --output-schema --theme --use-theme --no-themes --tui-mode"
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$commands $options" -- "$cur") )
     return 0
@@ -1162,8 +1162,8 @@ complete -F _pi_cpp_completion pi-cpp pi
     std::cout << R"ZSH(#compdef pi-cpp pi
 _pi_cpp() {
   local -a commands options
-  commands=(auth mcp sessions stats doctor completion packages extensions import share bug usage update)
-  options=(--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --theme --use-theme --no-themes --tui-mode)
+  commands=(auth mcp sessions stats doctor completion packages plugins import share bug usage update)
+  options=(--help --version --print --mode --provider --model --thinking --api-key --agent-dir --session --session-id --session-dir --continue --resume --fork --name --no-session --no-plugins --no-mcp --no-skills --no-prompt-templates --no-context-files --export --list-models --tools --exclude-tools --no-tools --no-builtin-tools --models --system-prompt --append-system-prompt --approve --no-approve --skill --prompt-template --theme --use-theme --no-themes --tui-mode)
   if (( CURRENT == 2 )); then
     _describe 'command' commands
     _describe 'option' options
@@ -1183,7 +1183,7 @@ _pi_cpp "$@"
   }
   if (shell == "fish") {
     std::cout << R"FISH(complete -c pi-cpp -f
-complete -c pi-cpp -n '__fish_use_subcommand' -a 'auth mcp sessions stats doctor completion packages extensions import share bug usage update'
+complete -c pi-cpp -n '__fish_use_subcommand' -a 'auth mcp sessions stats doctor completion packages plugins import share bug usage update'
 complete -c pi-cpp -l help -s h
 complete -c pi-cpp -l version
 complete -c pi-cpp -l print -s p
@@ -1196,7 +1196,7 @@ complete -c pi-cpp -l session -r
 complete -c pi-cpp -l continue -s c
 complete -c pi-cpp -l resume -s r
 complete -c pi-cpp -l no-session
-complete -c pi-cpp -l no-extensions
+complete -c pi-cpp -l no-plugins
 complete -c pi-cpp -l no-mcp
 complete -c pi-cpp -l export -r
 complete -c pi-cpp -l list-models
@@ -1209,8 +1209,8 @@ complete -c pi-cpp -l tui-mode -xa 'regular fullscreen'
   }
   std::cout << R"POWERSHELL(Register-ArgumentCompleter -Native -CommandName pi-cpp,pi -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
-  $commands = 'auth','mcp','sessions','stats','doctor','completion','packages','extensions','import','share','bug','usage','update'
-  $options = '--help','--version','--print','--mode','--provider','--model','--thinking','--agent-dir','--session','--session-id','--session-dir','--continue','--resume','--fork','--no-session','--no-extensions','--no-mcp','--export','--list-models','--tools','--exclude-tools','--no-tools','--theme','--use-theme','--no-themes','--tui-mode'
+  $commands = 'auth','mcp','sessions','stats','doctor','completion','packages','plugins','import','share','bug','usage','update'
+  $options = '--help','--version','--print','--mode','--provider','--model','--thinking','--agent-dir','--session','--session-id','--session-dir','--continue','--resume','--fork','--no-session','--no-plugins','--no-mcp','--export','--list-models','--tools','--exclude-tools','--no-tools','--theme','--use-theme','--no-themes','--tui-mode'
   $items = if ($wordToComplete.StartsWith('-')) { $options } else { $commands + $options }
   $items | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
@@ -1737,7 +1737,7 @@ as a private GitHub gist using the `gh` CLI when available.
 )";
 
 const char* kUpdateHelp = R"(Usage:
-  pi-cpp update [self|pi|models|packages|extensions|all|<package>]
+  pi-cpp update [self|pi|models|packages|plugins|all|<package>]
                 [--dry-run] [--json] [--agent-dir <dir>] [--cwd <dir>]
 
   self|pi      run PI_SELF_UPDATE_COMMAND or settings selfUpdateCommand
@@ -2405,7 +2405,7 @@ int runUpdateCli(int argc, char** argv) {
   if (target == "self" || target == "pi") return runSelf();
   if (target == "models") return runModels();
   if (target == "packages") return runPackages("");
-  if (target == "extensions") return runPackages("");
+  if (target == "plugins") return runPackages("");
   return runPackages(target);
 }
 

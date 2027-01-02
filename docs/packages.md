@@ -40,7 +40,7 @@ pi-cpp 有两套互补的包机制，均**不依赖 Node.js/npm**（2027-01-02 �
   `git clone`/`fetch`/`checkout`，不再执行 `npm install` 或安装 `node_modules` 依赖。
 - 缺失远端源在 resolve 时自动安装（离线模式 `PI_OFFLINE=1` 或 `--offline` 跳过）；失败记录到
   `installFailures`/配置诊断，不阻塞启动。
-- 启动装配把解析结果追加到插件/skill/prompt 路径（受 `--no-extensions`/`--no-skills`/
+- 启动装配把解析结果追加到插件/skill/prompt 路径（受 `--no-plugins`/`--no-skills`/
   `--no-prompt-templates` 控制）；插件入口交给 `PluginHost`（见 [`plugins.md`](plugins.md)）。
 - `pi-cpp config [-l|--local] [-a|--approve] [--json]` 列出并切换包内资源（写入 settings 对应过滤键，
   如 `"plugins": ["-plugins/pkg.ts"]`）与包外资源；项目作用域配置与存储受项目 trust 门控。
@@ -64,7 +64,7 @@ pi-cpp 有两套互补的包机制，均**不依赖 Node.js/npm**（2027-01-02 �
     省略 `resources` 时自动发现 `plugins/`、`skills/`、`prompts/` 目录。
 - 支持本地目录与 `.zip` / `.tar` / `.tar.gz` 归档；安装到用户/项目作用域 `packages/` 受管目录，
   状态记录在 `packages.json`。`packages validate <dir|pi-cpp-package.json> --json` 校验清单。
-- 包内资源条目通过 `extensions list --json` 与插件宿主可见；`examples/packages/` 提供三个示例包
+- 包内资源条目通过 `plugins list --json` 与插件宿主可见；`examples/packages/` 提供三个示例包
   （`billion-context`、`pi-caveman` 为 skill+prompt 资源包，`pi-squeeze` 为自有 QuickJS 插件）。
 
 ## 3. 测试与验收

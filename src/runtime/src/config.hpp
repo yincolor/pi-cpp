@@ -69,7 +69,7 @@ struct CliOptions {
   std::string tuiMode;
   // Parse-time CLI diagnostics (missing or invalid option values).
   std::vector<std::string> cliDiagnostics;
-  // `-e/--extension` values: extension files/directories or `builtin:<name>`.
+  // `--plugin` values: plugin files/directories or `builtin:<name>`.
   std::vector<std::string> extensionPaths;
   bool help = false;
   bool version = false;
@@ -132,11 +132,11 @@ struct RuntimeConfig {
   std::string transport = "auto";
   int64_t websocketConnectTimeoutMs = 15000;
   std::vector<std::string> extensionPaths;
-  // Explicit `-e/--extension` paths: temporary scope, loaded even under
-  // --no-extensions, and exempt from `extensions` exclude patterns.
+  // Explicit `--plugin` paths: temporary scope, loaded even under
+  // --no-plugins, and exempt from `plugins` exclude patterns.
   std::vector<std::string> cliExtensionPaths;
-  // Built-in extensions named explicitly with `-e builtin:<name>`; they stay
-  // enabled even when `--no-extensions` is passed.
+  // Built-in plugins named explicitly with `--plugin builtin:<name>`; they stay
+  // enabled even when `--no-plugins` is passed.
   std::set<std::string> explicitBuiltinExtensions;
   // Diagnostics for CLI extension resources (unknown builtin, missing path).
   std::vector<std::string> extensionDiagnostics;
@@ -210,7 +210,7 @@ struct RuntimeConfig {
       {"trust", true},
       {"settings", true},
       {"packages", true},
-      {"extensions", true},
+      {"plugins", true},
       {"themes", true},
       {"tui", true},
   };
@@ -266,8 +266,8 @@ std::vector<const pi::ai::Model*> availableModels(const RuntimeConfig& config);
 std::vector<const pi::ai::Model*> availableAllModels(const RuntimeConfig& config);
 bool isBuiltinToolName(const std::string& name);
 bool builtinExtensionEnabled(const RuntimeConfig& config, const std::string& name);
-// Whether a built-in extension actually runs: enabled by settings and not
-// disabled by --no-extensions, or named explicitly with `-e builtin:<name>`.
+// Whether a built-in plugin actually runs: enabled by settings and not
+// disabled by --no-plugins, or named explicitly with `--plugin builtin:<name>`.
 // `--no-mcp` still disables the mcp built-in.
 bool builtinExtensionActive(const RuntimeConfig& config, const std::string& name);
 bool toolPatternMatches(const std::string& pattern, const std::string& name);

@@ -67,7 +67,7 @@ pi-cpp --mode rpc --approve --cwd <workdir> --agent-dir <agentdir>
 ## 3. RPC 协议验收
 
 - 自动化：`ctest --test-dir build -R '^(rpc|rpc_conformance)$'`（夹具位于 `tests/fixtures/rpc/`，
-  插件夹具在 `tests/fixtures/rpc/extensions/`，通过 `.pi-cpp/plugins/rpc-conformance` 加载）。
+  插件夹具在 `tests/fixtures/rpc/plugins/`，通过 `.pi-cpp/plugins/rpc-conformance` 加载）。
 - 手工：通过本地 mock SSE server 运行 `tests/rpc_test.py` 中的核心用例；关注流式事件顺序、
   UI 请求/应答、`reload`/`new_session`、session 持久化与导出。
 
