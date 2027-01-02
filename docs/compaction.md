@@ -1,8 +1,6 @@
 # 上下文压缩与分支摘要
 
 本文件记录 pi-cpp 的 LLM 驱动压缩、overflow/length 恢复与 branch summary 基础设施，
-对应 pi 1.11 `packages/coding-agent/src/core/compaction/`。
-
 ## 摘要生成
 
 - 摘要请求不经过 Agent 状态/事件，直接使用当前 `ProviderConfig` + `Model` 调用 `StreamClient`：
@@ -82,10 +80,10 @@
 - 限制：RPC `switch_leaf` 的摘要 LLM 调用在主循环同步执行，生成期间不能即时处理 `abort`
   （与手动 `/compact` 相同）。
 
-## Extension compact 与摘要重试
+## 插件 compact 与摘要重试
 
 - `session_before_compact` 返回 `{compaction:{summary, firstKeptEntryId?, tokensBefore?, details?, usage?}}`
-  时优先使用 `firstKeptEntryId`/`tokensBefore`（缺省沿用 preparation 值），并标记 `fromExtension`；
+  时优先使用 `firstKeptEntryId`/`tokensBefore`（缺省沿用 preparation 值），并标记来自插件（`fromExtension`）；
   返回 `{cancel:true}` 时发出 abort 的 `compaction_end` 与 `session_compact_failed`。
 - 摘要 LLM 调用复用 `settings.retry` 的 `enabled/maxRetries/baseDelayMs/maxAgentDelayMs`：可重试
   错误会发出 `summarization_retry_scheduled`、`summarization_retry_attempt_start`

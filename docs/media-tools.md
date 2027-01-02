@@ -127,9 +127,8 @@ RPC 与工具都支持以下参数：
 
 ## 已知限制
 
-- 未提供扩展宿主高层 API（`models/generateImages`、`models/classify`）或核心 codemode 脚本入口
-  （上游 pi 1.11 通过 codemode `models.*` 与扩展 `ctx.modelRegistry` 暴露；pi-cpp 不实现核心
-  codemode JS 脚本运行时）。
+- 插件可通过 `ctx.models`、codemode 脚本可通过 `models` 对象调用图像生成/分类；未提供交互式
+  取消/进度事件。
 - RPC 命令为同步调用，长耗时图像生成期间会阻塞 RPC 事件循环，且无 RPC 级取消/进度事件。
 - TUI 专用展示已接入：`generate_images` 工具结果中的图片块（有效 PNG/JPEG/WebP/GIF/BMP）在
   `terminal.showImages` 开启时以 truecolor Unicode 半块字符缩略图展示（宽度

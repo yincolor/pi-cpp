@@ -2,15 +2,13 @@
 
 pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.github/workflows/ci.yml`（macOS 构建已按需求移出 CI）。
 
-当前状态（2026-12-31）：GitHub Actions CI 已全部通过——`linux` 全量 `ctest` 15/15、
-`windows` MSVC portable + 便携 ZIP 校验、`package-debian12` 全量 `ctest` 15/15 与 deb/rpm/tar 打包冒烟。
-**2027-01-02 范围冻结后**：ctest 调整为 **20 项**（CI 与本地一致）；上游 parity/audit/smoke 与真实接口脚本及 `real-provider.yml` 工作流已删除。
-**2027-01-01 增补（2027-01-02 CI 首跑已全部成功，用户确认）**：当时测试全集 23 项（CI 21 项）、新增 `catalog`/`config`/`evals`/`models_refresh`/`mock_remote_mcp_protocol`/`mock_remote_mcp` 等，并新增三个 job：
+当前状态（2027-01-02）：ctest 全集 **20 项**（portable 14 项），CI 与本地一致；
+`linux` 全量 `ctest`、`windows` MSVC portable + 便携 ZIP 校验、`package-debian12` 全量 `ctest` 与
+deb/rpm/tar 打包冒烟均已配置。CI 另含三个辅助 job：
 - `sanitizer`：ASan+UBSan 构建（`-DPI_CPP_SANITIZE=address,undefined`）+ portable 测试集（60 分钟上限）。
 - `coverage`：`scripts/coverage.sh`（gcov/lcov，过滤 third_party/_deps），无阈值门禁，报告上传 artifact。
 - `benchmark`：`scripts/bench.py`（`--version`/`--list-models`/RPC 启动三场景，3 次取中位 wall time 与 maxrss），只记录基线不设阈值，产物上传 artifact。
 - 本地环境限制注记：`rpc`（PTY）在无 `/dev/pts` 的容器不可用（`ctest -LE pty`），`plugins` 运行插件单测（含本地命令执行），`ai_mock_sse` 在代理环境下需 `NO_PROXY=127.0.0.1,localhost`（CTest 已内置该 ENVIRONMENT）。
-本轮同时清理了 Windows MSVC 编译/告警（OpenSSL/FTXUI/simdjson）并修复 Debian 12 缺少 Node 与历史测试时序竞态。
 
 
 ## CI 矩阵
@@ -39,8 +37,8 @@ pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.gith
 - `third_party/fd` 与 `third_party/ripgrep` 内置 Linux/Windows x86_64、aarch64 以及 macOS arm64 的预编译可执行文件；
   构建阶段自动复制到 `build/libexec/pi-cpp/bin/`，测试优先使用这些内置工具，不依赖 CI runner/容器安装
   `ripgrep`/`fd-find`。安装包安装到 `libexec/pi-cpp/bin/`。
-- Windows 后端仍不启用 POSIX Node 子进程；Windows CI 只运行跨平台单元/协议测试。
-  `tools`（依赖 POSIX shell 脚本）、`plugins`、`rpc` 等集成测试在 Linux CI 覆盖。
+- Windows CI 只运行跨平台单元/协议测试；`tools`（依赖 POSIX shell 脚本）、`plugins`、`rpc` 等
+  集成测试在 Linux CI 与 `package-debian12` 中覆盖。
 
 ## CTest 标签
 

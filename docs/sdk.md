@@ -1,7 +1,8 @@
 # pi-cpp C++ SDK — 公开头与 ABI 约定
 
-本文档面向把 pi-cpp 当作库嵌入的 C++ 使用者，覆盖全部五层的公开头、依赖方向、
-线程模型与 ABI 约定。实现细节与内部头（`src/*/src/internal.hpp` 等）不在承诺范围内。
+本文档面向把 pi-cpp 当作库嵌入的 C++ 使用者，覆盖公开头、依赖方向、线程模型与 ABI 约定。
+实现细节与内部头（`src/*/src/internal.hpp` 等）不在承诺范围内；整体模块架构见
+[`architecture.md`](architecture.md)。
 
 - 语言标准：**C++17**（不使用 C++20、`std::stop_source`）
 - 编译器：GCC 8+ / Clang 7+ / MSVC 2019+
@@ -13,10 +14,12 @@
 
 ```
 runtime → session → agent → ai
-tools   → agent  → ai
+runtime → tools   → agent → ai
+runtime → js      → ai
 ```
 
-依赖只能单向向下，**禁止反向包含**。每层产出一个静态库与一个 include 根：
+依赖只能单向向下，**禁止反向包含**。除 `runtime` 应用层外，每层产出一个静态库与一个 include 根
+（`pi-cpp-js` 位于 `src/runtime/src/js`，是 runtime 内部使用的运行时层，不进入 SDK 导出）：
 
 | 层 | 静态库 | include 根 | 命名空间 | `layerVersion()` |
 | --- | --- | --- | --- | --- |
@@ -24,7 +27,8 @@ tools   → agent  → ai
 | agent | `pi-cpp-agent` | `src/agent/include` | `pi::agent` | `pi-cpp-agent/p0-3` |
 | tools | `pi-cpp-tools` | `src/tools/include` | `pi::tools` | `pi-cpp-tools/p0-4` |
 | session | `pi-cpp-session` | `src/session/include` | `pi::session` | `pi-cpp-session/phase-1` |
-| runtime | `pi-cpp-runtime` | `src/runtime/include` | `pi::runtime` | `pi-cpp-runtime/phase-3` |
+| js（内部） | `pi-cpp-js` | `src/runtime/src/js` | `pi::runtime::js` | — |
+| runtime（应用面） | `pi-cpp-runtime` | `src/runtime/include` | `pi::runtime` | `pi-cpp-runtime/phase-3` |
 
 CMake 目标名与库名一致（`pi-cpp-ai` 等），`target_include_directories` 为 `PUBLIC`，
 因此链接上层目标会自动获得下层的 include 路径。
@@ -33,10 +37,10 @@ CMake 目标名与库名一致（`pi-cpp-ai` 等），`target_include_directorie
 target_link_libraries(my_app PRIVATE pi-cpp-agent pi-cpp-tools pi-cpp-session)
 ```
 
-**树外消费**：`cmake --install` 导出五层公开头、`ai/agent/tools/session` 四个静态库
-（runtime 层是应用面，静态库随应用分发、不进入导出集）、CMake package config
-（`find_package(pi-cpp)` → `pi-cpp::pi-cpp-ai/agent/tools/session`）与 pkg-config
-（`lib/pkgconfig/pi-cpp.pc`）。被 SDK 归档符号引用的 vendored 静态库
+**树外消费**：`cmake --install` 导出五套公开头（`ai`/`agent`/`tools`/`session`/`runtime`）、
+`ai/agent/tools/session` 四个静态库（runtime 层是应用面，静态库随应用分发、不进入导出集）、CMake
+package config（`find_package(pi-cpp)` → `pi-cpp::pi-cpp-ai/agent/tools/session`）与 pkg-config
+（`lib/pkgconfig/pi-cpp.pc`）。`pi-cpp-js` 不安装。被 SDK 归档符号引用的 vendored 静态库
 （`libpi_simdjson.a`、`libpi_asio.a`、`libreproc.a`、`libreproc++.a`）随之安装，
 由 package config 以 `pi_cpp_extern::*` imported target 解析；系统依赖
 （CURL/OpenSSL/PNG/JPEG/Threads/zstd/webp）在 config 内解析。

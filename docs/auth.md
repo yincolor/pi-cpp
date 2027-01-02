@@ -568,7 +568,7 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
   high/off 映射、`max_tokens`、无 store）、错误 catalog 与不可达错误；
   `tests/rpc_test.py::test_llama_cpp` 覆盖基于 auth.json 的自动发现、RPC prompt（off/high 请求校验）、
   `--list-models`、`auth check/print-api-key`、`auth login llama.cpp` 与空 key 默认 `local`。
-- **已知限制**：未实现上游内置扩展的 `/llama` 下载/加载/卸载管理 UI 与 `llama-cpp-classify`/
+- **已知限制**：未实现 llama.cpp 服务器的下载/加载/卸载管理 UI 与 `llama-cpp-classify`/
   `typesafe-system-one` 分类模型；模型目录仅在加载配置时刷新、无 SSE 实时刷新/持久化缓存；
   `/props` 失败时该模型降级为非 reasoning；`chat_template_kwargs` 仅支持当前内置的两种格式。
 
@@ -674,9 +674,8 @@ text/secret/manual-code 输入）或 API key 输入；成功写入同一 `auth.j
 
 ### 已知限制
 
-- 图像/分类 API 已接入 RPC 命令（`generate_images`/`classify`）与 Agent 工具（见
-  `docs/media-tools.md`）；尚未接入扩展宿主高层 API 或核心 codemode 脚本入口（pi-cpp 不实现核心
-  codemode JS 脚本运行时；上游通过扩展/codemode 的 `models.*` 调用这些模型）。
+- 图像/分类 API 已接入 RPC 命令（`generate_images`/`classify`）、Agent 工具、插件 `ctx.models` 与
+  codemode `models.*`（见 [`media-tools.md`](media-tools.md)）。
 - 未内置完整图像/分类模型目录回退（依赖 models-store/models.json 自定义条目）；未实现
   `openrouter-chat-images` 的 `onPayload`/`onResponse` hooks 与请求级重试（默认 0 次）；
   System One 对 OpenRouter/Vercel/OpenCode 的 provider 专属检测只覆盖 provider/baseUrl 规则；

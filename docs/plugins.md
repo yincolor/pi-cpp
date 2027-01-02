@@ -1,31 +1,299 @@
-# pi-cpp 自有插件 API（v0.2）
+# 插件扩展（QuickJS 自有插件 API v0.2）
 
-> 状态（2027-01-02）：系统 Node 扩展后端、旧 pi 扩展 API/虚拟模块/Node 内置 shim 与
-> `packages` 的 npm 源均已移除；pi-cpp 只提供内嵌 QuickJS 上的自有插件 API（模块名 `pi-cpp`）
-> 与显式宿主能力。旧 pi 默认导出函数插件不会加载（会输出迁移诊断并跳过）。
->
-> v0.2 在 v0.1 基础上补齐 `ctx.fs` 常用操作、`ctx.http` 二进制/流式/取消、`ctx.exec` 进度/取消、
-> `ctx.models` 与 `ctx.executeTool`，以及运行时插件诊断（RPC `get_plugins`、`pi-cpp doctor`）。
+pi-cpp 的插件在**内嵌 quickjs-ng** 中运行，唯一受支持的插件 API 是从虚拟模块 `pi-cpp` 导入的
+`definePlugin`（TypeScript 或 JavaScript）。本页说明插件机制、目录与文件约定、配置方式、编写流程、
+生命周期与诊断；全部 API 的签名、参数、返回值、权限/限制与源码位置见
+[`plugin-api.md`](plugin-api.md)。
 
-## 1. 插件发现与加载
+> 边界：pi-cpp 不再提供系统 Node.js 扩展后端、Node 内置模块仿真或 pi 兼容虚拟模块；旧的默认导出
+> 函数插件不会加载（输出诊断并跳过）。插件只能使用 `pi-cpp` 模块、标准 JavaScript 能力与宿主显式
+> 暴露的 `ctx` 能力。类型剥离、缓存与相关实现位于
+> `resources/plugins/`、`src/runtime/src/js/` 与 `src/runtime/src/plugins/`。
 
-- 项目插件：`<cwd>/.pi-cpp/plugins/`（仅在项目受信任时加载；`trust` 敏感资源）。
-- 用户插件：`<agentDir>/plugins/`（默认 `~/.config/pi-cpp/plugins/`）。
-- 显式加载：`--plugin <path|builtin:name>`（可重复；`builtin:<name>` 可显式启用内置能力）；`--no-plugins` 关闭插件发现（显式 `--plugin` 仍生效）。
-- 包内插件：`package.json` 的 `pi-cpp` 清单声明（`plugins` / `skills` / `prompts` 数组），
-  或未声明时的 `plugins/` 目录 / `index.{ts,js,mts,cts,mjs,cjs}` 入口约定；
-  旧 `package.json` 的 `"pi": {...}` 清单会被拒绝并输出迁移诊断：
+## 1. 插件形态与文件约定
+
+### 1.1 支持的入口
+
+- 单文件插件：`*.ts`、`*.js`、`*.mts`、`*.cts`、`*.mjs`、`*.cjs`。
+- 目录插件：目录下存在 `index.ts` / `index.js` / `index.mts` / `index.cts` / `index.mjs` / `index.cjs`
+  之一；也可在 `package.json` 的 `pi-cpp.plugins` 中显式列出入口文件或含 index 的子目录。
+- 容器目录：直接子项为上述文件或目录，逐一发现（按名称升序）；没有根 index 且没有
+  `pi-cpp.plugins` 的目录，若含 `plugins/` 子目录，则把 `plugins/` 当作容器再扫描一层。
+- 入口名：单文件取文件名去掉扩展名；`index.*` 入口取所在目录名。插件 `definePlugin({ name })`
+  中声明的 `name` 会作为 `api.plugin.name` / `ctx.plugin` 暴露，并用于日志前缀。
+- 模块导入：入口可使用 ESM `import` 导入相对路径的本地模块（`.ts`/`.js`/`.json` 等），也可使用
+  `CommonJS` 入口并 `require` 相对模块；**没有** Node 内置模块（`node:fs`、`node:path` 等）与 pi SDK
+  模块，`import "pi-cpp"` 是唯一由宿主提供的虚拟模块。TS/JS 中不要依赖 npm 安装步骤。
+
+插件内推荐的目录布局：
+
+```text
+<project>/.pi-cpp/plugins/hello/
+├── package.json          # 可选：声明 "pi-cpp": { "plugins": ["index.ts"] }
+├── index.ts              # 入口：默认导出 definePlugin(...)
+└── lib/format.ts         # 插件自己的本地模块（相对导入）
+```
+
+或写成单文件 `<project>/.pi-cpp/plugins/hello.ts`。
+
+### 1.2 发现位置与作用域
+
+`PluginHost::discoverEntries()`（`src/runtime/src/plugins/plugin_host.cpp:5549`）按以下来源发现入口，
+同一绝对路径只加载第一次出现的条目：
+
+| 顺序 | 来源 | 路径 | 说明 |
+| --- | --- | --- | --- |
+| 1 | 项目插件 | `<cwd>/.pi-cpp/plugins/` | 仅在项目受信任时加载（`scope: "project"`）；未受信任时输出 `pi-cpp: plugin: project .pi-cpp/plugins ignored because project is not trusted` |
+| 2 | 用户插件 | `<agentDir>/plugins/` | 默认 `~/.config/pi-cpp/plugins/`（`scope: "user"`） |
+| 3 | 配置/包资源 | settings `plugins`、settings `packages` 解析出的插件路径 | 由 `loadConfig` 传入 `extraPaths`（`scope: "user"`），受 `-path`/`!pattern` 排除规则影响 |
+| 4 | 显式 CLI | `--plugin <path>` / `--plugin <dir>` | 临时作用域（`scope: "temporary"`），不受排除规则影响，且 `--no-plugins` 下仍加载 |
+
+`--no-plugins` 关闭来源 1–3 的自动发现（项目/用户目录与 settings/package 插件），不关闭显式
+`--plugin` 路径。目录扫描对每个容器内条目按文件名排序；目录内的 `package.json` 解析规则：
+
+```json
+{
+  "name": "my-plugin",
+  "version": "1.0.0",
+  "pi-cpp": {
+    "plugins": ["index.ts", "plugins/admin"]
+  }
+}
+```
+
+- `pi-cpp.plugins` 为数组时，其中的相对路径（文件或含 `index.*` 的目录）作为该包的入口；含 `!` 或
+  `*` 的条目在运行时发现中被忽略（排除/通配由包资源过滤处理）。
+- 未声明 `pi-cpp.plugins` 时，若目录有根 `index.*` 则作为单个插件；否则尝试扫描 `plugins/` 容器。
+- 旧 `package.json` 的 `"pi": {...}` 清单不再支持；发现阶段输出
   `package.json "pi" manifest is no longer supported; use "pi-cpp" with plugins/skills/prompts`。
-- 入口文件：`*.ts` / `*.js` / `*.mts` / `*.cts` / `*.mjs` / `*.cjs`；目录入口支持
-  `index.{ts,js,...}` 或 `package.json` 的 `pi-cpp.plugins`。目录入口的插件名取目录名。
-- 运行时：内嵌 QuickJS（唯一运行时）；TS 类型剥离与磁盘/字节码缓存位于
-  `<agentDir>/cache/plugins/`（内容寻址：缓存键包含源码内容 hash 与格式版本，源码变更即失效）；
-  单个插件入口受执行看门狗限制（默认 30000 ms，`PI_CPP_PLUGIN_TIMEOUT_MS` 可覆盖，`0` 关闭）。
-- 插件必须默认导出 `definePlugin(...)`；加载失败或使用旧 API 时输出诊断并跳过该插件，
-  不影响其他插件与宿主。插件加载诊断（来源/耗时/失败原因/跳过原因）可通过 RPC `get_plugins`
-  与 `PI_CPP_PLUGIN_PROFILE=1` 查看，并可通过 `pi-cpp doctor` 做静态清单检查。
+- `pi-cpp.native` 声明会被明确诊断 `pi-cpp.native is not supported by pi-cpp`（无原生插件机制）。
+- 原生包 CLI（`pi-cpp-package.json`）通过 `resources.plugins` 声明插件路径，见 [`packages.md`](packages.md)。
 
-## 2. 最小示例
+### 1.3 内置能力开关（`builtin:`）
+
+`--plugin builtin:<name>` 与 settings `plugins` 中的 `builtin:<name>`/`+builtin:<name>`/
+`-builtin:<name>` 控制内置能力，而不是加载 JS 文件。当前可用名称（`src/runtime/src/config.cpp:2346`、
+`src/runtime/src/config.cpp:3049`）：
+
+| 名称 | 作用 | 相关开关 |
+| --- | --- | --- |
+| `mcp` | 启用 MCP 客户端（stdio/HTTP 服务器连接与工具） | `--no-mcp` 始终优先禁用 |
+| `codemode` | 启用内置 `codemode` 工具 | `--no-plugins` 下默认关闭，显式 `builtin:codemode` 可开启 |
+| `tool-search` | 启用 `tool_search` 延迟工具发现 | 同上 |
+| `llama.cpp` | 记录为内置项开关（`get_state.builtins`）；llama.cpp provider 仍按 auth/models 配置自动发现 | 同上 |
+
+`api.registerMcpServer` 注册的服务器与 MCP 开关相互独立：MCP 被禁用时不会连接。
+
+## 2. 配置方式
+
+### 2.1 CLI
+
+```bash
+pi-cpp --plugin ./my-plugin.ts              # 显式加载单文件（可重复）
+pi-cpp --plugin ./my-plugins/               # 显式加载目录（按容器规则发现）
+pi-cpp --plugin builtin:codemode            # 显式启用内置能力
+pi-cpp --no-plugins                         # 关闭自动发现（显式 --plugin 仍生效）
+```
+
+旧 `--extension`/`-e`、`--no-extensions`/`-ne` 会返回迁移错误（退出码 2），不会静默兼容。
+
+### 2.2 Settings
+
+用户 `<agentDir>/settings.json` 与受信任项目 `<cwd>/.pi-cpp/settings.json` 中的 `plugins` 数组：
+
+```json
+{
+  "plugins": [
+    "./local/extra-plugin.ts",
+    "+/opt/shared/team-plugin",
+    "-./experiments/disabled.ts",
+    "!**/generated/**",
+    "builtin:tool-search"
+  ]
+}
+```
+
+- 普通路径或 `+path`：追加插件入口/目录；相对路径用户级相对配置根、项目级相对 `<cwd>/.pi-cpp`。
+- `-path`：精确排除默认发现或追加路径中的该路径；`!glob`：glob 排除。
+- `builtin:<name>` / `+builtin:<name>`：启用内置能力；`-builtin:<name>`：禁用。
+- 旧键 `extensions` 会被忽略并输出迁移诊断。
+
+### 2.3 包资源
+
+settings `packages` 中的包（本地目录或 git）可通过 `package.json` 的
+`"pi-cpp": {"plugins": [...]}` 贡献插件入口，条目还可用对象形式的过滤字段 `plugins`/`skills`/
+`prompts` 显式包含或排除；原生包 CLI 的 `pi-cpp-package.json` 使用 `resources.plugins`。解析与安装
+规则见 [`packages.md`](packages.md)。
+
+### 2.4 插件自定义命令行 Flag
+
+插件在 `setup` 中调用 `api.registerFlag(name, { description?, type?: "boolean"|"string", default? })`
+后，宿主把未识别的 CLI 选项按插件 flag 解析（`src/runtime/src/config.cpp:657`）：
+
+- `--flag`（boolean）→ `true`；`--flag=value` 或 `--flag value` → 字符串值。
+- 未知 flag 输出 `pi-cpp: plugin flags: Unknown option(s): ...`；`string` 类型缺值输出
+  `--<name> requires a value`。
+- 插件内通过 `api.getFlag(name)` / `api.getFlags()` 读取；`getFlags()` 返回注册声明的元数据数组。
+- flag 在插件 `setup` 之后、插件快照生成前由宿主应用到 `flagValues`，随后对所有插件可见。
+
+### 2.5 环境变量
+
+| 变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `PI_CPP_PLUGIN_TIMEOUT_MS` | 单次插件入口执行预算（毫秒） | `30000`；`0` 关闭看门狗；最大 `3600000` |
+| `PI_CPP_PLUGIN_PROFILE` | 非空且不为 `0` 时输出加载阶段耗时与缓存统计到 stderr | 关闭 |
+| `PI_CPP_AGENT_DIR` | 配置根（决定用户 `plugins/` 与 `cache/plugins/` 位置） | 见 [`architecture.md`](architecture.md) |
+
+## 3. 编写插件：完整流程
+
+### 第 1 步：选择位置
+
+- 项目内开发：`<cwd>/.pi-cpp/plugins/<name>/index.ts`，配合 `--approve`（或信任存储）加载。
+- 个人全局：`<agentDir>/plugins/<name>/index.ts`，自动加载，适合本机工具。
+- 临时试验：任意路径 + `--plugin`，不污染项目目录。
+
+### 第 2 步：创建入口并声明 `definePlugin`
+
+入口必须**默认导出** `definePlugin({ setup(api) { ... } })`。`name` 可选，仅用于展示/日志；
+`setup(api)` 可以是同步函数，也可以返回 Promise（宿主等待其完成，最长 300000 ms）。
+
+```ts
+// .pi-cpp/plugins/hello/index.ts
+import { definePlugin, schema } from "pi-cpp";
+
+export default definePlugin({
+  name: "hello",
+  setup(api) {
+    // 注册发生在 setup 内（同步或 await 之前/之后均可，加载会等到 setup 完成）
+  },
+});
+```
+
+TypeScript 采用**类型剥离**而非完整 `tsc`：支持接口/类型注解/泛型/`enum`/`namespace` 等常见语法，
+不执行类型检查；装饰器、JSX 等不支持的语法会产生诊断并以加载失败处理（`skipped` 或 `failed`）。
+详见 [`plugin-api.md`](plugin-api.md) §7。
+
+### 第 3 步：在 `setup(api)` 中注册能力
+
+```ts
+import { definePlugin, schema } from "pi-cpp";
+
+export default definePlugin({
+  name: "hello",
+  setup(api) {
+    api.on("session.start", (event, ctx) => {
+      ctx.log("session started: " + String(event.reason || ""));
+    });
+
+    api.registerTool({
+      name: "hello_file",
+      description: "Read a file and report its size",
+      parameters: schema.object({ path: schema.string({ description: "file path" }) }, ["path"]),
+      async execute(input, ctx) {
+        const text = ctx.fs.readText(input.path);
+        const info = ctx.fs.stat(input.path);
+        return {
+          text: text.slice(0, 200),
+          details: { path: input.path, bytes: info ? info.size : 0 },
+        };
+      },
+    });
+
+    api.registerCommand("hello", {
+      description: "Greet and continue with a prompt",
+      handler: async (args, ctx) => {
+        ctx.ui.notify("hello " + args.trim(), "info");
+        return "Continue with: " + args.trim(); // 字符串返回值会作为新的用户 prompt
+      },
+    });
+  },
+});
+```
+
+可选能力（命令、快捷键、flag、MCP server、provider、事件钩子、`ctx.fs/exec/http/models/...`）
+按需添加；完整字段见 [`plugin-api.md`](plugin-api.md)。
+
+### 第 4 步：本地验证
+
+```bash
+# 静态检查清单与入口（不执行插件代码）
+pi-cpp plugins validate .pi-cpp/plugins/hello
+pi-cpp plugins list
+pi-cpp doctor --json            # 含 plugins 静态检查
+
+# 用 RPC 实际加载（需要项目可信）
+pi-cpp --mode rpc --approve --cwd <workdir> --agent-dir <agentdir>
+# 发送 {"id":"1","type":"get_plugins"} 查看 loaded/status/loadMs/error
+# 发送 {"id":"2","type":"prompt","message":"/hello world"}
+```
+
+`pi-cpp plugins info <name|path>` 输出清单、入口与诊断；`get_plugins`（RPC）返回运行时每个条目的
+`name/path/scope/project/status/loadMs/error` 与缓存统计。更多诊断见 §6。
+
+### 第 5 步：打包分发（可选）
+
+- 工具/命令类插件可做成资源包：`package.json` 使用 `pi-cpp.plugins`（配合 settings `packages`），
+  或做成 `pi-cpp-package.json` 原生包（`pi-cpp packages add <dir>`）。示例见
+  `examples/packages/pi-squeeze`。
+- 分发给团队时可直接提交到仓库 `.pi-cpp/plugins/`，或放到用户配置根的 `plugins/` 目录。
+
+## 4. 生命周期
+
+```text
+启动 / reload
+  │
+  ├─ 1. 发现：项目 .pi-cpp/plugins（受信任）→ 用户 plugins/ → settings/包路径 → --plugin
+  │       按文件/目录约定解析入口，按绝对路径去重
+  ├─ 2. 加载（逐插件、相互隔离）：
+  │       模块导入（TS 类型剥离 + 缓存）→ 校验默认导出 definePlugin
+  │       → 调用 __pi_cpp_activate_plugin → 构造 api/ctx → setup(api)（等待 Promise）
+  │       失败/超时/旧格式：记录 diagnostics，跳过该插件，不影响其他插件
+  ├─ 3. 注册生效：工具/命令/快捷键/flag/事件/MCP/provider 进入宿主记录；
+  │       重名工具/命令保留先注册者；保留名（内置工具、generate_images/classify、codemode）拒绝
+  ├─ 4. 装配：应用 CLI flag 值 → 生成工具与命令快照 → 构造 MCP → 生成 Agent 工具集
+  └─ 5. 运行期：
+          · 事件/钩子（session.start、tool.before/after、input、provider.* …）
+          · 工具调用、命令（/name）、快捷键、UI 请求与响应
+          · 会话/模型/设置变化时宿主刷新快照（refreshPluginSnapshot）
+          · /reload 或 RPC reload：先向旧宿主派发 session.end（reason:"reload"）
+            → 销毁旧 PluginHost 并重新发现/加载新插件 → 新宿主派发 session.start(reason:"reload")
+```
+
+要点：
+
+- **`setup` 只执行一次**（每次加载/重载各一次）；在其中完成注册即可。事件回调可随时异步等待，
+  但每次回调本身受看门狗约束。
+- **回调隔离**：事件处理器抛出的异常被记录到 stderr（`pi-cpp: plugin:` 前缀），不会中止其他插件；
+  工具抛错会转为工具错误结果；命令抛错返回 RPC 错误。
+- **异步宿主调用**：`ctx.exec` 与 `ctx.http.fetch` 在宿主工作线程执行，`await` 期间插件 JS 线程
+  可继续处理定时器与其他回调，看门狗预算暂停；等待 Promise 上限 300000 ms。
+- **宿主可随时变化**：会话切换、`/reload`、模型/工具集更新后，旧 `api` 上的读取（`getModel()`、
+  `getSettings()`、`getAllTools()`、`ctx.session.getEntries()`）看到的是最新宿主快照；注册本身
+  不随会话切换重复执行，只有重载才会重建插件。
+- **信任边界**：项目插件在未受信任时不加载；`--plugin` 显式路径与用户插件直接加载。重载不会重新
+  判定 trust，但会按当前 trust 状态重新扫描项目目录。
+
+## 5. 最小可用示例（可直接运行）
+
+目录：
+
+```text
+<work>/.pi-cpp/plugins/hello/
+├── package.json
+└── index.ts
+```
+
+`package.json`（可选；不写时也能通过根 `index.ts` 发现）：
+
+```json
+{
+  "name": "hello-plugin",
+  "version": "0.1.0",
+  "pi-cpp": { "plugins": ["index.ts"] }
+}
+```
+
+`index.ts`：
 
 ```ts
 import { definePlugin, schema, createAbortController } from "pi-cpp";
@@ -33,219 +301,99 @@ import { definePlugin, schema, createAbortController } from "pi-cpp";
 export default definePlugin({
   name: "hello",
   setup(api) {
+    api.registerFlag("hello-prefix", {
+      description: "Prefix used by the hello tool",
+      type: "string",
+      default: "hi",
+    });
+
     api.on("session.start", (event, ctx) => {
-      ctx.log("session started: " + String(event && event.reason || ""));
+      ctx.log("hello plugin loaded (reason=" + String(event.reason || "startup") + ")");
     });
 
     api.registerTool({
-      name: "hello",
-      description: "Read a file and run a command",
-      // 工具参数使用标准 JSON Schema；可用 pi-cpp 导出的 schema 轻量构造器
-      parameters: schema.object({ path: schema.string({ description: "file path" }) }, ["path"]),
+      name: "hello_echo",
+      description: "Echo text with a prefix and the current cwd",
+      parameters: schema.object({ text: schema.string() }, ["text"]),
       async execute(input, ctx) {
-        const text = ctx.fs.readText(input.path);
-        const out = await ctx.exec("printf done", {
-          onStdout: (chunk) => ctx.log(chunk),
-        });
-        ctx.update({ text: "working..." }); // 部分结果更新
+        const prefix = api.getFlag("hello-prefix") || "hi";
+        const file = "hello-output.txt";
+        ctx.fs.writeText(file, prefix + ":" + input.text);
+        const out = await ctx.exec("printf ok", { timeoutMs: 5000 });
         return {
-          text: text + ":" + out.stdout,
-          details: { path: input.path, bytes: ctx.fs.stat(input.path)?.size ?? 0 },
+          text: ctx.fs.readText(file) + " (" + out.stdout.trim() + ")",
+          details: { cwd: ctx.cwd, bytes: ctx.fs.stat(file).size },
         };
       },
     });
 
-    api.registerCommand("hello", {
-      description: "Say hello",
+    api.registerCommand("hello-cmd", {
+      description: "Show a notification and start a prompt",
+      argumentHint: "<name>",
       handler: async (args, ctx) => {
-        const controller = createAbortController();
-        const req = ctx.http.fetch("https://example.com/stream", {
-          stream: true,
-          signal: controller.signal,
-        });
-        ctx.ui.notify("hello " + args.trim(), "info");
-        return "prompt: continue with " + args.trim();
+        const name = args.trim() || "world";
+        ctx.ui.notify("Hello, " + name + "!", "info");
+        return "Say hello to " + name;
+      },
+    });
+
+    api.registerShortcut("ctrl+alt+h", {
+      description: "Notify from hello plugin",
+      handler: (ctx) => {
+        ctx.ui.notify("shortcut fired", "info");
       },
     });
   },
 });
 ```
 
-## 3. 注册 API（`setup(api)`）
+运行与预期：
 
-- `api.plugin`：`{ name, path, cwd }` 只读信息；`api.cwd` 当前工作目录。
-- `api.registerTool(def)`：注册工具。
-  - 字段：`name`（必填）、`label?`、`description?`、`parameters?`（JSON Schema，默认空 object）、
-    `exposure?`（`direct` | `deferred` | `codemode` | `hidden`，默认 `direct`；`deferred` 进入
-    `tool_search`，`hidden` 不暴露给模型，`codemode` 供 codemode 脚本按 namespace/搜索调用）、
-    `namespace?`、`defaultActive?`、`outputSchema?`、`promptSnippet?`、`promptGuidelines?`、
-    `reachesTools?`、`execute(input, ctx)`（必填，可 async）。
-  - 返回值：字符串或 `{ text?, content?, details?, structuredContent?, isError?, terminate?, usage? }`；
-    `content` 为内容块数组（`{type:"text", text}` / `{type:"image", ...}`）。
-  - `ctx.update(partial)` 发送部分结果（同样接受字符串或上述对象）。
-  - 重名工具/命令保留先注册者，并输出 `duplicate plugin tool/command` 日志跳过后续注册。
-- `schema`（从 `pi-cpp` 导入的轻量 JSON Schema 构造器，替代外部 TypeBox 依赖）：
-  `schema.object(properties, required?)`、`schema.string/number/integer/boolean(options?)`、
-  `schema.array(items?, options?)`、`schema.enum(values, options?)`、`schema.any(options?)`。
-- `createAbortController()`（从 `pi-cpp` 导入）：返回 `{ signal, abort(reason?) }`，`signal` 支持
-  `aborted`、`reason`、`addEventListener("abort", fn)`、`removeEventListener("abort", fn)`；
-  传给 `ctx.exec` / `ctx.http.fetch` 的 `options.signal` 可在进行中取消操作。
-- `api.registerCommand(name, { description?, argumentHint?, handler(args, ctx) })`：
-  `handler` 可返回字符串（作为新的 user prompt 继续运行）或命令结果对象（沿用宿主命令协议）。
-- `api.registerShortcut(shortcut, { description?, handler(ctx) })`。
-- `api.registerFlag(name, { description?, type?, default? })`。
-- `api.registerMcpServer(name, config)` / `api.unregisterMcpServer(name)`：注册/注销插件 MCP server
-  配置（与宿主 MCP 管理器集成；注销后清理其资源工具）。
-- `api.on(event, handler)`：订阅事件，返回取消订阅函数；`handler(payload, ctx)`。
-- `api.getActiveTools()` / `api.setActiveTools(names)` / `api.getAllTools()`。
-- `api.getFlag(name)` / `api.getFlags()`；`api.getSettings()`、`api.getModel()`、`api.getMcpServers()`。
-- `api.registerProvider(name, config)` / `api.unregisterProvider(name)`：向模型注册表注册自定义 provider
-  （config 字段与 `models.json` provider 一致：`baseUrl`/`api`/`apiKey`/`headers`/`models` 等）。
-- `api.sendMessage(message, options?)` / `api.sendUserMessage(text, options?)`：向当前 Agent 会话注入消息
-  （忙碌时按宿主队列语义排队）。
-- `api.log(message)`：写入宿主 stderr（带 `pi-cpp: plugin:` 前缀）。
+```bash
+pi-cpp --mode rpc --approve --cwd <work> --agent-dir <agent_dir>
+```
 
-### 事件名
+1. 发送 `{"id":"1","type":"get_plugins"}`：返回 `loaded: 1`，`plugins[0]` 为
+   `name: "hello"`、`status: "loaded"`、`scope: "project"`、`path` 指向 `hello/index.ts`。
+2. 发送 `{"id":"2","type":"prompt","message":"/hello-cmd Bob"}`：先收到
+   `extension_ui_request`（`method: "notify"`），随后以 `"Say hello to Bob"` 作为用户 prompt 继续运行。
+3. 让模型调用 `hello_echo`（或由 `/hello-cmd` 后的对话触发）：工具结果文本为
+   `hi:<text> (ok)`，并在 cwd 下生成 `hello-output.txt`。
+4. 启动时 stderr 出现 `pi-cpp: plugin: hello plugin loaded (reason=startup)`。
 
-自有事件名映射到当前宿主钩子；未列出的名称按原样透传（可用于自定义事件，如
-`session_before_compact`、`session_before_tree`、`session_compact_failed`、
-`ui_prompt_start`/`ui_prompt_end`）：
+## 6. 诊断、日志与测试
 
-| 自有事件 | 宿主钩子/事件 |
-| --- | --- |
-| `session.start` / `session.end` | `session_start` / `session_shutdown` |
-| `tool.before` / `tool.after` | `tool_call` / `tool_result` |
-| `message.end` / `turn.end` | `message_end` / `turn_end` |
-| `agent.start` / `agent.end` / `agent.settled` / `agent.before_settle` | `agent_start` / `agent_end` / `agent_settled` / `agent_before_settle` |
-| `agent.before_start` | `before_agent_start`（可返回 `{systemPrompt?}`） |
-| `context` / `context.with_system` | `context` / `context_with_system`（可返回 `{messages?}`） |
-| `provider.before_request` | `before_provider_request`（返回新的 `payload` 或 `undefined`，可改 systemPrompt/maxTokens/temperature/tools 等） |
-| `provider.before_headers` | `before_provider_headers`（原地修改 `event.headers`，返回 `{headers}` 亦可） |
-| `provider.after_response` / `provider.stream_event` | 通知事件 |
-| `resources.discover` / `user.bash` / `input` | 同名宿主事件 |
+- **stderr 日志**：`ctx.log()`/`api.log()` 输出 `pi-cpp: plugin: <message>`；加载失败、跳过、重名
+  注册、未信任忽略等也带 `pi-cpp: plugin:` 前缀。
+- **运行时诊断**：RPC `get_plugins` 返回 `{loaded, plugins:[{name,path,scope,project,status,loadMs,error?}], cache:{transpileFiles,transpileCacheHits,bytecodeHits,bytecodeWrites}}`
+  （`src/runtime/src/rpc.cpp:6398`）。`status` 为 `loaded` / `failed` / `skipped`。
+- **静态检查**：`pi-cpp plugins list|info|validate [--json]` 与 `pi-cpp doctor` 的 `plugins` 检查
+  （`src/runtime/src/packages_cli.cpp:1360`、`src/runtime/src/ecosystem_cli.cpp:1600`），只做文件/清单
+  发现，不执行插件代码；未受信任项目的 `.pi-cpp/plugins` 给出 warning/忽略诊断。
+- **加载 profiling**：`PI_CPP_PLUGIN_PROFILE=1` 输出 discover/setup/bootstrap/import/apply/snapshots、
+  TS 转译/字节码缓存命中与最慢插件耗时（`src/runtime/src/plugins/plugin_host.cpp:5396`）。
+- **缓存**：TS 转译与 QuickJS 字节码位于 `<agentDir>/cache/plugins/`，按源码内容 hash 与格式版本
+  寻址；修改源码后自动失效，不需要手动清缓存。
+- **测试套件**：`ctest -R '^(plugins|rpc_conformance)$'`；`tests/test_plugins.cpp` 覆盖自有插件 API、
+  `ctx.fs`/`exec`/`http`/`session`、看门狗、异步宿主调用、信任门控、失败隔离与缓存失效；
+  `tests/rpc_test.py::test_plugin_api_v2`、`test_plugin_diagnostics`、`test_plugin_session_persistence`、
+  `test_plugin_hook_semantics`、`test_plugin_flags_shortcuts_active_tools` 等覆盖 RPC 端到端行为。
 
-钩子返回语义（与宿主一致，均已为自有事件名文档化）：
-- `tool.before`：可原地修改 `event.input`，或返回 `{ block?, reason?, terminate? }` 阻止/终止调用。
-- `tool.after`：返回 `{ content?, details?, structuredContent?, isError?, usage? }` 改写工具结果。
-- `message.end`：返回 `{ message }` 替换同 role 消息。
-- `input`：返回 `{ action: "handled" }` 或 `{ action: "transform", text?, images? }`。
-- `resources.discover`：返回 `{ skillPaths?, promptPaths? }` 追加资源路径（`themePaths` 不支持）。
-- `turn.end` / `agent.before_settle`：返回 `{ entries?, continue? }` 注入会话条目或继续一轮。
-- `user.bash`：返回 `undefined` 本地执行，或 `{ operations }` / `{ result }` 接管（fail-closed 校验）。
+## 7. 限制与安全边界
 
-## 4. 宿主能力（`ctx`）
-
-每个回调收到的 `ctx` 提供显式 pi-cpp 宿主能力（不提供 Node 内置模块，也不提供 pi SDK 模块）：
-
-| 能力 | 方法 | 调用方式 |
-| --- | --- | --- |
-| 基本信息 | `ctx.cwd`、`ctx.plugin`（插件名）、`ctx.signal`、`ctx.toolCallId`（工具回调）、`ctx.update(partial)`（工具回调） | 属性/同步 |
-| `ctx.fs` | `readText(path)`、`writeText(path, text, {append?})`（自动创建父目录）、`readBytes(path)` → `Uint8Array`、`writeBytes(path, bytes, {append?})`、`exists(path)`、`readdir(path)`、`stat(path)` → `{size, mtimeMs, isFile, isDirectory, isSymlink}` 或 `null`、`mkdir(path, {recursive?})`、`remove(path, {recursive?})` → 是否删除、`rename(from, to)`；相对路径相对项目 cwd | 同步（快速本地 I/O） |
-| `ctx.env` | `get(name)`（不存在返回 `undefined`） | 同步 |
-| `ctx.exec` | `exec(command, options?)`（shell 命令）或 `exec(argv[], options?)`；`options`: `{cwd?, timeoutMs?, env?, input?, signal?, onStdout?(chunk), onStderr?(chunk)}`，默认超时 30000 ms；返回 `{code, stdout, stderr}` | **异步**（返回 Promise） |
-| `ctx.http` | `fetch(url, {method?, headers?, body?, timeoutMs?, signal?, stream?})`：返回 `{ok, status, headers, body, text(), bytes(), json()}`；`body` 为异步流（`for await (const chunk of res.body)` 或 `res.body.getReader().read()`，chunk 为 `Uint8Array`）；`stream: true` 时首部到达即 resolve，后续分块推送；默认缓冲式（单块流）；默认超时 30000 ms | **异步**（返回 Promise） |
-| `ctx.models` | `list(type?, provider?)`、`get(type, provider, id)`、`generateImages(model, request, options?)`、`classify(model, context, options?)`（按模型类型访问图像/分类模型，见 `docs/media-tools.md`） | 同步/异步（`generateImages`/`classify` 返回 Promise） |
-| `ctx.executeTool` | `executeTool(name, args?)`：在工具回调内嵌套调用其它工具（`toolCallId` 自动作为父调用，结果记录 `nestedCalls`） | 返回 Promise |
-| `ctx.ui` | `notify(message, type?)`、`confirm(title, message?, opts?)`、`select(title, options, opts?)`、`input(title, placeholder?, opts?)`、`editor(title, prefill?)`、`setStatus(key, text?)`、`setWidget(key, lines?, opts?)`、`setTitle(title)`、`setWorkingMessage(message?)`、`setWorkingVisible(visible)`、`setEditorText(text)`、`getEditorText()` | 受宿主 TUI/RPC UI 协议驱动 |
-| `ctx.session` | `appendEntry(type, data)`、`appendUsage(record)`、`getEntries()`（读取最新宿主快照）、`getSessionId()`、`setName(name)`、`setLabel(entryId, label)` | 同步/宿主桥 |
-| 日志 | `ctx.log(message)` / `api.log(message)` | 同步 |
-
-### 错误与取消语义
-
-- `ctx.fs` 错误带 Node 风格前缀：`ENOENT: ...`、`EEXIST: file already exists, mkdir '...'`、
-  `ENOTEMPTY: directory not empty, rmdir '...'`、`EIO: ...`；`stat()`/`exists()` 对缺失路径分别返回
-  `null`/`false`（不抛错）；`remove()` 对缺失路径返回 `false`。
-- `ctx.exec` / `ctx.http.fetch` 传入已中止的 `signal` 会立即以 `AbortError` 拒绝；进行中中止由宿主
-  取消当前操作（`plugin.cancel`，终止子进程 / 中止 curl 传输），Promise 以 `AbortError` 拒绝
-  （`error.name === "AbortError"`，`error.message` 取 `signal.reason`）。
-- `ctx.exec` 超时返回 `code: 124`；外部 `kill` 等信号退出返回 `128 + signal`。
-- `ctx.http.fetch` 传输错误（无响应状态）抛出 `HTTP request failed: <error>`；非 2xx 状态仍返回响应
-  对象（`ok: false`，可读取 `body`/`text()`/`bytes()`/`json()`）；流式响应在读取过程中出错（含被取消）
-  时，后续 `body` 读取以 `Error`/`AbortError` 拒绝。
-
-### 宿主调用协议（同步 vs 异步）
-
-插件运行在独立的 `JsLoop` 线程；TS 类型剥离、执行看门狗与字节码缓存均在该线程完成。
-宿主桥暴露两个入口（内部全局 `pluginHost`）：
-
-- `pluginHost.call(kind, op, params)`：同步宿主调用，直接进入 C++ `PluginHost::Core` 处理并返回
-  JSON 结果/异常；用于快速、非阻塞操作（`plugin.sync`：`plugin.fs.*`、`plugin.env.get`、
-  `plugin.host.info`、`plugin.session.info`、`plugin.log`、`plugin.cancel` 以及插件 API 内部的
-  注册/UI/会话桥操作）。调用期间占用 JS 线程。
-- `pluginHost.callAsync(kind, op, params)`：异步宿主调用，返回 Promise。当前只开放
-  `plugin.exec` 与 `plugin.http.request`：C++ 在工作线程中执行阻塞 I/O，完成后通过
-  `JsLoop::PromiseResolver` 在 loop 线程 resolve（结果 JSON）或 reject（`Error`）。
-  因此 `await ctx.exec(...)` / `await ctx.http.fetch(...)` 不会阻塞插件线程上的其他回调、
-  Promise 续体或 `setTimeout` 定时器；未开放给 `callAsync` 的 op 会 reject。
-- 插件 API 侧为每个异步调用生成 `opId`（随参数 `_opId` 传递）并注册事件处理器；宿主通过
-  `__pi_cpp_plugin_event(opId, kind, payload)` 把进度事件投递回 loop 线程：
-  - `exec.stdout` / `exec.stderr`：base64 编码的输出分块（对应 `onStdout` / `onStderr`）；
-  - `http.chunk`：base64 编码的响应体分块；`http.done`：`{status, error, aborted}` 终止事件
-    （流式处理器保留到该事件后释放）。
-- 取消：`signal` 触发时插件向宿主发送 `plugin.cancel {opId}`，宿主置位对应异步操作状态：
-  `plugin.exec` 在轮询循环中终止子进程，`plugin.http.request` 通过 `HttpOptions::isCancelled`
-  中止传输并返回 `{aborted: true}`。
-
-时序与超时约定：
-- 插件入口（加载/工厂、工具、命令、钩子/事件、UI 渲染回调）默认执行预算 30000 ms，
-  `PI_CPP_PLUGIN_TIMEOUT_MS` 可覆盖（`0` 关闭，上限 3600000）；同步死循环由 QuickJS 中断处理中止，
-  报 `JavaScript execution timed out after N ms (possible infinite loop)`。
-- 在 `await` 一个尚未完成的 Promise 期间，看门狗预算**暂停计时**；Promise settle 后继续消耗剩余预算
-  （即外部 I/O/等待时长不计入 CPU 执行预算）。等待 Promise 本身仍受 300000 ms 的宿主等待上限保护。
-- `plugin.exec` 的 `timeoutMs`（默认 30000）与 `plugin.http.request` 的 `timeoutMs`（默认 30000）
-  由宿主操作自身执行；失败/超时以 Promise rejection 或结果中的错误字段返回给插件。
-- 工作线程任务在插件宿主销毁时不会阻塞关闭：loop 停止后 Promise 结算被忽略，线程自然结束；
-  进行中的流式请求在宿主销毁后不再投递事件。
-
-### 运行时诊断与治理
-
-- `PI_CPP_PLUGIN_PROFILE=1`：启动时向 stderr 输出插件加载阶段耗时（发现/初始化/bootstrap/导入/apply/
-  快照/TS 转译/字节码缓存命中与最慢插件）。
-- 每个插件条目在加载时记录诊断信息：`{name, path, scope, project, status, loadMs, error?}`，
-  `status` 为 `loaded` / `failed` / `skipped`；同时记录模块缓存统计
-  `{transpileFiles, transpileCacheHits, bytecodeHits, bytecodeWrites}`。
-- RPC 命令 `get_plugins` 返回上述运行时诊断（pi-cpp 扩展命令，不属于上游 RPC 协议）：
-  `{"id": "...", "type": "get_plugins"}` →
-  `{"success": true, "data": {"loaded": N, "plugins": [...], "cache": {...}}}`。
-- `pi-cpp doctor` 增加 `plugins` 检查：静态发现 `.pi-cpp/plugins`、`<agentDir>/plugins`、enabled
-  包与配置路径中的插件入口，报告数量、来源/作用域/入口数与清单诊断（不执行插件代码）；
-  项目未受信任时给出 warning。
-- 缓存：TS 转译缓存与 QuickJS 字节码缓存均按源码内容 hash + 格式版本寻址，源码修改后自然失效。
-- 健壮性：插件 `setup` 抛错/超时只使该插件加载失败，其他插件继续加载；重复工具/命令注册保留首个；
-  `/reload` 重新发现并加载（含信任状态变化后的项目插件边界）。
-
-## 5. 源码与资源布局
-
-- `src/runtime/src/plugins/plugin_host.{hpp,cpp}`：插件发现、加载、宿主桥（`pluginHost.call` /
-  `callAsync`）、工具/命令/事件/UI 调度、`plugin.*` 宿主操作与插件加载诊断。
-- `src/runtime/src/plugins/plugin_virtual_modules.{hpp,cpp}`：虚拟模块注册（仅 `pi-cpp`）与宿主 bootstrap 导出。
-- `src/runtime/src/plugins/plugin_codemode_worker.*`、`plugin_sqlite.*`：codemode worker 与 SQLite 桥。
-- `resources/plugins/host_bootstrap.js`：QuickJS 宿主 bootstrap（内部 `__pi_cpp_*` 分发与调用辅助）。
-- `resources/plugins/modules/PiCpp.js`：`pi-cpp` 插件 API 实现（由
-  `cmake/generate_plugin_js_header.cmake` 嵌入为 `plugin_js_sources.hpp` 的 `kPiCpp`/`kBootstrap`）。
-- 环境变量：`PI_CPP_PLUGIN_TIMEOUT_MS`、`PI_CPP_PLUGIN_PROFILE`；缓存：`<agentDir>/cache/plugins/`。
-- 安全与边界：插件以用户权限运行；项目插件受项目 trust 门控；宿主能力为显式白名单，
-  不暴露任意 Node API、`process`、动态原生模块；当前不支持交互式子进程句柄（stdin 仅在 `exec`
-  开始时一次性写入）、worker 线程、自定义渲染组件/编辑器协议（后续按真实需求扩展）。
-
-## 6. 测试
-
-- `tests/test_plugins.cpp`（ctest `plugins`）：`.pi-cpp/plugins` 加载与 TS/JS 入口、`schema` 工具参数、
-  工具/命令注册与执行、`ctx.fs`（含 v0.2 `stat/mkdir/remove/rename/readBytes/writeBytes`）、
-  `ctx.env`、`ctx.exec`（含输出进度与 `AbortController` 取消）、`ctx.http`、快捷键、`session.start`、
-  项目 trust 门控、看门狗（死循环工具/工厂）、异步宿主调用（`await ctx.exec` 期间定时器仍触发；
-  看门狗在 await 期间暂停）、`setup` 抛错隔离、重复工具/命令跳过、源码修改后缓存失效、
-  插件诊断/缓存统计、旧默认函数插件/已移除模块拒绝。
-- `tests/rpc_test.py::test_own_plugin_api`：RPC 端到端命令触发 `ctx.http.fetch`（本地 mock HTTP）、
-  `ctx.fs`、`ctx.exec`、`ctx.ui.notify` 与 `session.start` 事件。
-- `tests/rpc_test.py::test_plugin_api_v2`：`ctx.http` `bytes()`/`text()`/流式 `body` 迭代/取消
-  （`/pi-stream` mock 端点）、`ctx.exec` 输出进度与中止、`ctx.fs` v0.2 操作。
-- `tests/rpc_test.py::test_plugin_session_persistence`：`ctx.session` 的 `appendEntry`/`appendUsage`/
-  `setName`/`setLabel` 落盘与 `switch_session` 恢复。
-- `tests/rpc_test.py::test_plugin_diagnostics`：`get_plugins` 的 loaded/failed/skipped 诊断、缓存统计
-  复用与 `doctor` 的 `plugins` 检查。
-- `tests/rpc_test.py::test_plugin_flags_shortcuts_active_tools`：flags、shortcuts、active tools、
-  `appendUsage`/标签与 tree 标签。
-- `tests/rpc_test.py::test_plugin_hook_semantics`：message/turn/user_bash/resources/compact/provider/UI
-  各类钩子语义与返回协议。
-- `tests/rpc_conformance.py` / `tests/fixtures/rpc/plugins/*`：RPC UI 协议插件夹具（自有 API）。
+- 插件在本进程内以**当前用户权限**运行；宿主 API 白名单是协议边界，不是安全沙箱。不要运行
+  不可信来源的插件，尤其是项目插件（应只在受信任项目启用）。
+- 不提供：Node 内置模块/`node_modules` 依赖安装、pi SDK/旧扩展 API 兼容、自定义渲染组件/编辑器协议、
+  虚拟模型路由、交互式子进程句柄（`ctx.exec` 的 stdin 只在启动时写入一次）、worker 线程、插件间
+  通信。
+- `ctx.fs` 可读写当前用户可访问的任意路径，相对路径以 cwd 为基准；不会做目录沙箱限制。
+- `ctx.exec` 在 POSIX 使用 `/bin/sh -c` 或 `argv` 直接执行；Windows 使用 `_popen`（shell 输出合并到
+  stdout，流式进度/取消/超时等待受平台实现限制）。外部 kill 信号退出码为 `128 + signal`，超时为 `124`。
+- `ctx.http.fetch` 使用 libcurl，继承进程代理配置；缓冲式响应整体读入内存，大响应请用 `stream: true`。
+- `ctx.ui` 的交互式方法在非交互/RPC 模式由客户端应答驱动；`confirm`/`select`/`input`/`editor`
+  超时或取消时返回 `false`/`undefined`。无 UI 能力时交互方法直接返回默认空值。
+- `ctx.session` 写入仅在会话激活时生效；`getEntries()` 返回最近一次宿主快照，刚通过
+  `appendEntry()` 写入的条目可能在下一次快照刷新后才可见。
+- 插件回调里长时间同步阻塞会占用 JS 线程并触发看门狗（默认 30 s）；大量 I/O 应使用 `await
+  ctx.exec`/`ctx.http.fetch` 或拆分到多次回调。
+- 具体 API 的限制与源码位置见 [`plugin-api.md`](plugin-api.md)。

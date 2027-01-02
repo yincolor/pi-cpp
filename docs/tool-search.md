@@ -1,13 +1,12 @@
-# Tool search 与工具暴露（MCP / 扩展）
+# Tool search 与工具暴露（MCP / 插件）
 
 ## 概述
 
-pi-cpp 支持 `tool_search` 工具与 `deferred` / `codemode` 工具暴露级别，使 MCP 和 QuickJS 扩展的工具
-可以延迟声明给模型，由模型按需搜索并加载到下一次模型调用中。
-
-pi-cpp 的扩展宿主已内嵌 QuickJS，但按约定核心**不实现 codemode JS 脚本工具**；带有 `codemode`
-暴露的工具通过 `tool_search` 加载（与上游 tool_search 可加载 codemode/deferred 工具的行为一致）。
-MCP 同样支持 `deferred`/`codemode`/`hidden` 以及 `lazy: true` 延迟连接。
+pi-cpp 支持 `tool_search` 工具与 `deferred` / `codemode` / `hidden` 工具暴露级别，使 MCP 与插件的
+工具可以延迟声明给模型，由模型按需搜索并加载到下一次模型调用中。核心同时内置 `codemode` 工具
+（`CoreCodemodeTool`，由 `plugin_codemode_worker` 在独立 QuickJS worker 中执行脚本）；
+带有 `codemode` 暴露的工具不直接声明给模型，而是进入 codemode 工具目录，也可被 `tool_search`
+搜索加载。MCP 同样支持 `lazy: true` 延迟连接。
 
 ## 暴露级别
 
@@ -15,7 +14,7 @@ MCP 同样支持 `deferred`/`codemode`/`hidden` 以及 `lazy: true` 延迟连接
 
 `mcp.json` 服务条目支持：
 
-- `exposure`: `direct`（默认，保持兼容；上游默认为 `codemode`）、`deferred`、`codemode`、`hidden`
+- `exposure`: `codemode`（默认）、`direct`、`deferred`、`hidden`
 - `toolExposure`: 按工具名或通配符覆盖，如 `{"echo": "deferred", "admin_*": "hidden"}`
 - `codemode-deferred` 作为 `codemode` 别名接受
 
@@ -25,16 +24,16 @@ MCP 同样支持 `deferred`/`codemode`/`hidden` 以及 `lazy: true` 延迟连接
 | --- | --- | --- | --- |
 | `direct` | ✅ | ❌ | 直接声明 |
 | `deferred` | ❌ | ✅ | 搜索后加入下一次模型请求 |
-| `codemode` | ❌ | ✅ | 无 codemode 脚本运行时，由 tool_search 作为兼容入口 |
+| `codemode` | ❌ | ✅ | 默认级别：进入 codemode 工具目录，存在此类工具时自动激活 `codemode` 工具；也可由 `tool_search` 加载 |
 | `hidden` | ❌ | ❌ | 完全不注册 |
 
-### QuickJS 扩展
+### 插件（`pi-cpp` 模块）
 
-`pi.registerTool()` 的工具定义支持可选 `exposure`：
+`api.registerTool()` 的工具定义支持可选 `exposure`（见 [`plugin-api.md`](plugin-api.md) §2.2）：
 
-- `direct`（默认）、`model-only`（按 `direct` 处理）、`deferred`、`codemode`、`hidden`
-- `codemode-deferred` 作为 `codemode` 别名
-- `hidden` 工具不注册；非法值打印诊断并跳过该工具
+- `direct`（默认）、`deferred`、`codemode`、`hidden`
+- `hidden` 工具不进入模型工具集与工具目录；其它未知字符串按 `direct` 处理
+- 与内置工具同名的注册会被跳过（保留内置工具）
 
 ## tool_search 工具
 
@@ -53,8 +52,9 @@ MCP 同样支持 `deferred`/`codemode`/`hidden` 以及 `lazy: true` 延迟连接
 
 ## 激活规则
 
-- 只要存在非 hidden 的 `deferred` / `codemode` 工具，且未使用 `--no-tools` 或显式禁用
-  `tool_search`（`-tool_search` / `--exclude-tools` 匹配），`tool_search` 会自动加入模型工具集。
+- 存在 `deferred` 暴露的工具，且未使用 `--no-tools` / `--no-plugins` 或显式禁用 `tool_search`
+  （`-tool_search` / `--exclude-tools` 匹配，或 `-builtin:tool-search`）时，`tool_search` 自动加入模型工具集。
+- 存在 `codemode` 暴露的工具时，自动启用内置 `codemode` 工具（同样受 `-codemode`/`--no-tools` 抑制）。
 - 也可显式启用：settings `defaultTools: ["+tool_search"]` 或 `--tools ...tool_search...`。
 - 搜索命中后，工具会动态加入当前 Agent 工具集，并在下一次模型请求中声明，可直接调用。
 - 已加载工具在当前进程内保持声明；每次激活会向 session 追加 `custom` entry
@@ -65,17 +65,18 @@ MCP 同样支持 `deferred`/`codemode`/`hidden` 以及 `lazy: true` 延迟连接
 `tests/rpc_test.py::test_tool_search_and_exposure` 覆盖：
 
 - MCP deferred 服务 + `toolExposure` 直接暴露部分工具
-- 扩展 direct / deferred / hidden 工具
+- 插件 direct / deferred / hidden 工具
 - 搜索前 deferred 工具未声明、`tool_search` 自动激活、搜索后下一轮工具被声明
-- 通过 tool_search 加载并调用 MCP 工具与扩展工具
+- 通过 tool_search 加载并调用 MCP 工具与插件工具
 - `--tools +read,-tool_search` 显式禁用自动激活时 deferred 工具不可见
 
 ## 已知限制
 
-- 核心不实现 codemode JS 脚本工具（扩展宿主有 QuickJS）；codemode 暴露工具通过 tool_search 加载。
-- MCP 默认 exposure 仍为 `direct`（上游为 `codemode`），避免破坏已有配置与直接调用体验。
+- MCP 默认 exposure 为 `codemode`（`mcp.json` 可显式改为 `direct`/`deferred`/`hidden`）；
+  插件工具默认 `direct`。
+- `tool_search` 搜索延迟注册表（含 `deferred` 与 `codemode` 条目），不搜索已直接声明的工具。
 - tool_search 加载状态通过 session custom entry 持久化；不会修改既有分支的 deferred 注册表，
   仅恢复当前分支声明的已加载集合。
 - tool_search 仅搜索延迟工具；已声明工具不参与排序。
 - MCP lazy 延迟连接与 `mcp-cache.json` 已实现；`notifications/tools/list_changed` 会触发重新枚举并
-  注册新工具（运行时扩展注册的 pending namespace/动态刷新细节仍有限）。
+  注册新工具（插件 MCP server 注册/注销会同步刷新）。

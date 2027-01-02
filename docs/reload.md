@@ -1,7 +1,7 @@
 # `/reload` 热重载
 
-实现上游 `/reload` 的核心语义：在会话空闲时重新加载 settings、system prompt/context files、
-skills、prompt templates、plugins 与 MCP servers，并刷新当前模型/provider 的认证信息。
+在会话空闲时重新加载 settings、system prompt/context files、skills、prompt templates、plugins 与
+MCP servers，并刷新当前模型/provider 的认证信息。
 
 ## 触发方式
 
@@ -35,9 +35,11 @@ skills、prompt templates、plugins 与 MCP servers，并刷新当前模型/prov
    - 重新发现 skills 与 prompt templates（含 CLI 路径与排除模式），`get_commands` 立即生效。
    - 重新计算 system prompt sections，并更新/持久化新的 system message；下一次模型请求使用新内容。
 
-3. **Extensions**
-   - 重新扫描扩展目录与 extra paths，关闭旧扩展进程并启动新扩展进程。
-   - 新扩展工具/命令/wrapper 立即生效；更新 Agent hooks 与工具集合。
+3. **Plugins**
+   - 向旧插件宿主派发 `session_shutdown`（`reason: "reload"`），销毁旧 `PluginHost`，重新扫描插件目录、
+     包资源与显式路径并加载新插件（TS 转译/字节码缓存命中时复用）。
+   - 新插件工具/命令/快捷键/flag 立即生效；更新 Agent 钩子与工具集合；新宿主就绪后派发
+     `session_start`（`reason: "reload"`），并重新执行 `resources.discover`。
 
 4. **MCP**
    - 重建 `McpHost`，重新读取 `mcp.json`（含受信任项目配置）并连接服务器；
@@ -62,7 +64,7 @@ skills、prompt templates、plugins 与 MCP servers，并刷新当前模型/prov
 
 - 初始 SYSTEM.md、skill/prompt 命令与工具集合；
 - 修改 settings `defaultTools`（新增 `grep`、移除 `read`，验证 `read` 保留且 `grep` 启用）、
-  `steeringMode`、新增 skill/prompt/extension 后 `reload`；
+  `steeringMode`、新增 skill/prompt/plugin 后 `reload`；
 - 下一轮模型请求包含新 system prompt、新 skill index、新工具；
 - 调用重载后的扩展工具 `ext_echo`；
 - 修改 SYSTEM.md 后通过 prompt `/reload` 本地重载，不触发模型请求，下一轮请求包含新内容。
@@ -75,5 +77,5 @@ skills、prompt templates、plugins 与 MCP servers，并刷新当前模型/prov
 - `transport`/`websocketConnectTimeoutMs` 会重新读取并应用到后续请求（Codex Responses 支持 WebSocket；
   其他协议仍走 SSE）。
 - 重载 settings 解析失败沿用加载期的 stderr 诊断与默认回退；不提供结构化诊断事件。
-- 扩展进程无 `session_shutdown(reason=reload)` / `session_start(reason=reload)` 事件协议
-  （当前由 QuickJS 扩展事件/`session_shutdown`/`session_start` 覆盖）。
+- 插件事件 `session.end` / `session.start`（宿主 `session_shutdown` / `session_start`）在 reload 时
+  分别带 `reason: "reload"`；旧插件实例不会收到重载后的新事件。

@@ -4,7 +4,7 @@ pi-cpp 的第三方依赖分两类：
 - `simdjson`、`Asio`、`FTXUI`、`quickjs-ng` 通过 CMake `FetchContent` 在**首次配置**时下载固定版本的源码压缩包
   （`cmake/simdjson.cmake`、`cmake/asio.cmake`、`cmake/ftxui.cmake`、`cmake/quickjs.cmake`，均带 SHA256 校验），
   缓存到 `build/_deps/`；需要能访问 `codeload.github.com`。
-- `reproc`、`ts-strip`、`node-js` 以及预编译的 `fd`/`ripgrep` 可执行文件仍 vendored 在 `third_party/`。
+- `reproc`、`ts-strip`、`md4c` 以及预编译的 `fd`/`ripgrep` 可执行文件 vendored 在 `third_party/`。
 
 首次配置完成后可在无网络环境复用缓存构建：
 
@@ -22,7 +22,11 @@ ctest --test-dir build --output-on-failure
 
 说明：`CMakeLists.txt` 在未指定 `CMAKE_BUILD_TYPE` 时默认配置为 Debug（生成 `.debug_*` 调试信息与完整符号表）；发布构建请显式指定 `-DCMAKE_BUILD_TYPE=Release`，必要时对可执行文件执行 `strip` 以减小分发体积。也可使用 `CMakePresets.json`：`cmake --preset dev`（Debug，`build/`）、`release`（Release，`build-release/`）、`ci`（本地 Release 基线，`build-ci/`）、`sanitizer`（ASan+UBSan，`build-san/`）、`coverage`（gcov，`build-coverage/`）。
 
-**C++ SDK 安装**：`cmake --install build --prefix <dir>` 会安装五层公开头、`ai/agent/tools/session` 四个静态库（runtime 层为应用面，仅装库不导出）、随 SDK 符号引用的 vendored 归档（`libpi_simdjson.a`/`libpi_asio.a`/`libreproc*.a`）、CMake package config（`find_package(pi-cpp)` → `pi-cpp::pi-cpp-ai/agent/tools/session`）与 pkg-config（`lib/pkgconfig/pi-cpp.pc`）。树外消费示例见 `docs/sdk.md` §1。
+**C++ SDK 安装**：`cmake --install build --prefix <dir>` 会安装 `ai`/`agent`/`tools`/`session`/`runtime`
+五套公开头、`ai/agent/tools/session` 四个静态库（runtime 层为应用面，仅装库不导出）、随 SDK 符号引用的
+vendored 归档（`libpi_simdjson.a`/`libpi_asio.a`/`libreproc*.a`）、CMake package config
+（`find_package(pi-cpp)` → `pi-cpp::pi-cpp-ai/agent/tools/session`）与 pkg-config（`lib/pkgconfig/pi-cpp.pc`）。
+`pi-cpp-js` 不安装。树外消费示例见 `docs/sdk.md` §1。
 
 构建必须能找到 libcurl 开发文件及以下开发包（Debian/Ubuntu 示例：
 `libcurl4-openssl-dev`、`libssl-dev`、`zlib1g-dev`、`libzstd-dev`、`libpng-dev`、`libjpeg-dev`；

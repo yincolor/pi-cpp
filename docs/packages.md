@@ -71,6 +71,6 @@ pi-cpp 有两套互补的包机制，均**不依赖 Node.js/npm**（2027-01-02 �
 
 - `tests/rpc_test.py::test_pi_config_cli`：`pi-cpp config` 列表/切换/作用域与包过滤（`plugins` 键）。
 - `tests/rpc_test.py::test_example_plugin_packages`：示例包 `validate` / `add` / `list` 与资源发现。
-- `tests/rpc_test.py::test_cli_extension_resources`、`test_reload_hot_reload`：`-e` 显式插件加载与
+- `tests/rpc_test.py::test_cli_extension_resources`、`test_reload_hot_reload`：`--plugin` 显式插件加载与
   `reload` 后重新发现 `plugins/`。
-- npm 源、旧 `pi` 清单与 git 包 `node_modules` 安装相关的历史验收已随功能移除删除。
+- 插件清单与发现规则详见 [`plugins.md`](plugins.md)，npm 源与旧 `pi` 清单已移除。

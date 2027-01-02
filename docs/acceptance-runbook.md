@@ -1,7 +1,8 @@
 # pi-cpp 验收手册（2027-01-02 版）
 
-> 历史 parity 对拍/真实接口脚本（`real_provider_e2e.py`、`smoke_pi_*.py`、`compare_rpc.py` 等）
-> 已按范围冻结删除；本手册只覆盖当前自有 harness（RPC 主入口 + `pi-cpp` 插件 API）的可执行验收。
+> 本手册覆盖当前 harness（RPC 主入口 + `pi-cpp` 插件 API）的可执行验收步骤。插件机制与完整 API
+清单见 [`plugins.md`](plugins.md) 与 [`plugin-api.md`](plugin-api.md)；能力与已知限制见
+[`capabilities.md`](capabilities.md)。
 
 ## 1. 本地自动化验收（无外部依赖）
 
@@ -20,6 +21,8 @@ ctest --test-dir build -L portable # Windows/受限环境：14 项
 - `mock_remote_mcp*` 的远程 MCP 夹具用 Node 运行（仅测试夹具需要 Node，非插件运行时依赖）。
 
 ## 2. 插件 API 验收（`pi-cpp` 自有 API）
+
+完整编写流程与配置见 [`plugins.md`](plugins.md) §3–§5；以下为最小验收脚本。
 
 1. 建一个项目插件 `<cwd>/.pi-cpp/plugins/accept/index.ts`：
 
@@ -58,7 +61,8 @@ pi-cpp --mode rpc --approve --cwd <workdir> --agent-dir <agentdir>
    发送 `{"id":"1","type":"prompt","message":"/accept-cmd"}`，应收到 `extension_ui_request`
    (`method: notify`) 与 `response`；通过 mock/真实 provider 触发工具调用应返回 `accept:...`。
 3. 验证 trust 门控：去掉 `--approve` 且未记录信任时，项目 `.pi-cpp/plugins` 不加载并输出忽略提示。
-4. 验证旧格式拒绝：默认导出普通函数或导入 `node:fs` 的插件会被跳过并输出诊断。
+4. 验证旧格式拒绝：默认导出普通函数（非 `definePlugin`）的入口会被跳过并输出诊断；`import "node:fs"`
+   因无 Node 内置模块而加载失败并输出诊断。
 5. 看门狗：`PI_CPP_PLUGIN_TIMEOUT_MS=150` 下运行 `while(true){}` 插件工具应报
    `JavaScript execution timed out ... (possible infinite loop)`，后续命令仍可执行。
 6. 包清单：`examples/packages/*` 使用 `pi-cpp-package.json`；`package.json` 使用 `"pi-cpp": {"plugins": [...],

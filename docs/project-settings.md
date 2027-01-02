@@ -1,6 +1,6 @@
 # 项目级配置、信任与 Worktree 上下文回退
 
-对应上游 `docs/configuration.md` / `docs/settings.md` 与 `core/resource-loader.ts`。
+本文说明用户级/项目级 settings 的定位、合并语义、资源加载与项目信任判定。
 
 ## 项目配置位置与信任
 
@@ -9,12 +9,12 @@
 - 项目级配置目录：`<cwd>/.pi-cpp/settings.json`（不再读取项目 `.pi/`）。
 - 项目配置与资源（`settings.json`、项目 `SYSTEM.md` / `APPEND_SYSTEM.md`、项目 `mcp.json`、
   `.pi-cpp/plugins`、`.pi-cpp` `skills`/`prompts`、cwd 及祖先 `.agents/skills`、项目
-  `packages` 配置与项目包存储 `.pi-cpp/npm`/`.pi-cpp/git`、项目 native packages）属于 trust 敏感资源：
+  `packages` 配置与项目包存储 `.pi-cpp/git`、项目原生包 `packages.json`/`packages/`）属于 trust 敏感资源：
   只有 `projectTrusted == true` 时加载；未信任时跳过并在 stderr 输出
   `pi-cpp: trust: <资源> ignored because project is not trusted` 诊断。`pi-cpp packages install/remove -l`
   要求 `--approve` 或 trust store 中已有明确 trust 决策。
-- 上下文文件（`AGENTS.md` / `AGENTS.override.md` / `CLAUDE.md`）按上游 pi 1.11 行为**不**受项目
-  trust 门控，始终按全局/祖先链/worktree shadow 规则加载。
+- 上下文文件（`AGENTS.md` / `AGENTS.override.md` / `CLAUDE.md`）**不**受项目 trust 门控，始终按全局/
+  祖先链/worktree shadow 规则加载。
 - 信任决策顺序：
   1. CLI `--approve/-a`（true）或 `--no-approve/-na`（false）覆盖；
   2. 若 cwd 无任何 trust 需要资源（`.pi-cpp` 下的 settings/mcp/plugins/skills/prompts/
@@ -32,7 +32,7 @@
   - 标量：项目覆盖用户（`defaultProvider`、`defaultModel`、`defaultThinkingLevel`、
     `steeringMode`、`followUpMode` 等）。
   - `defaultTools`：若项目数组包含普通名称（非 `+/-`）则替换用户选择；若只包含 `+name`/`-name`
-    则追加到用户选择之后（上游语义：project list 仅 modifier 时在 user 选择上增删）。
+    则作为对用户选择的增删生效。
   - `thinkingBudgets`、`modelThinkingLevels`：按 key 合并，项目覆盖同名键。
   - `compaction`、`retry`、`retry.provider`：递归对象合并，项目覆盖出现的字段。
   - `enabledModels`、`disabledProviders`：项目出现时替换用户数组。
@@ -42,8 +42,7 @@
   `defaultThinkingLevel`（兼容旧 `thinkingLevel`）、`modelThinkingLevels`、`thinkingBudgets`、
   `enabledModels`、`disabledProviders`、`defaultTools`、`defaultProjectTrust`（仅用户级）、
   `sessionDir`（信任判定前读取）、`compaction.{enabled,reserveTokens,keepRecentTokens,modelOverrides}`、
-  `branchSummary.{reserveTokens,skipPrompt}`（上游无 branchSummary 模型覆盖设置；branch summary
-  使用当前 active model）、`retry.*` 与嵌套 `retry.provider.*`、`packages`（string 或对象
+  `branchSummary.{reserveTokens,skipPrompt}`（branch summary 固定使用当前 active model）、`retry.*` 与嵌套 `retry.provider.*`、`packages`（string 或对象
   `{source, autoload?, plugins?, skills?, prompts?, themes?}`）、
   `steeringMode`、`followUpMode`、`shellPath`（兼容旧键 `bash.path`）、`shellCommandPrefix`、
   `codemode.{mode,inlineBudget,timeoutMs,memoryLimitMb}`、
@@ -62,9 +61,7 @@
 - `SYSTEM.md` / `APPEND_SYSTEM.md` 发现顺序：显式 CLI >（受信任时）`.pi-cpp` >
   配置目录 > agent 目录；项目文件不加载时回退到用户级文件（不再回退项目 `.pi`）。
 
-## Git worktree 上下文文件回退
-
-对应上游 `findShadowedContextFile`：
+## Git worktree 上下文文件回退规则
 
 - 从 cwd 向上查找 `.git`：
   - 目录且含 `HEAD`：普通仓库，`commonGitDir = .git`；
@@ -78,13 +75,13 @@
     上下文重复注入。
 - 比较基于规范化（canonical）路径，处理 worktree `.git` 中 realpath 与符号链接 cwd 不一致。
 - 普通仓库、sibling worktree、普通 submodule、bare 布局保持原有祖先继承行为。
-- 上下文文件加载不要求项目 trust（与上游 pi 1.11 `loadProjectContextFiles` 一致）。
+- 上下文文件加载不要求项目 trust。
 - 项目 `.pi-cpp/plugins`（如存在）在未信任时不进入运行时或 `plugins` CLI；
   未信任时 `plugins list` 会给出忽略诊断。
 - `.agents/skills` 发现：受信任时从 cwd 向上扫描到 git 仓库根（无 git 时到文件系统根），排除用户
   `~/.agents/skills`（按规范化路径比较）；未信任时全部跳过。
 
-## 测试
+## 信任与资源测试
 
 - `tests/rpc_test.py::test_context_and_system_prompt`：项目 `SYSTEM.md` / `APPEND_SYSTEM.md`
   在 `--approve` 下生效；`--system-prompt` / `--append-system-prompt` / `--no-context-files` 覆盖。
@@ -111,19 +108,20 @@
   `Image reading is disabled.`（session 中保留原图，供 get_messages/导出使用）。
 - `compaction.modelOverrides`：按 `provider/modelId` 精确覆盖 `reserveTokens`/`keepRecentTokens`，
   用于手动/自动/overflow 压缩；项目与用户对象按字段合并。
-- `branchSummary.*`：解析并校验（非负整数/布尔）；`reserveTokens` 用于 RPC/TUI branch summary 的 token budget，`skipPrompt` 控制 TUI `/tree` 是否跳过摘要询问；上游没有 branchSummary 模型覆盖设置，摘要固定使用当前 active model（不使用 `compaction.modelOverrides`）。
+- `branchSummary.*`：解析并校验（非负整数/布尔）；`reserveTokens` 用于 RPC/TUI branch summary 的 token budget，`skipPrompt` 控制 TUI `/tree` 是否跳过摘要询问；摘要固定使用当前 active model（不使用 `compaction.modelOverrides`）。
 - `httpProxy`：仅用户级生效，注入 libcurl `CURLOPT_PROXY`（同时也受环境变量代理影响）。
 - `httpIdleTimeoutMs`：设置 libcurl 低速阈值（1 字节/秒）；`0` 或 `"disabled"` 禁用空闲超时并移除总传输超时。
 - `transport`：解析并保存有效值（`auto`/`sse`/`websocket`/`websocket-cached`）。`openai-codex-responses`
   适配器按该值选择 SSE 或 WebSocket（`auto` 优先 WS，流开始前失败回退 SSE 并缓存 session 回退；
   `websocket-cached`/`auto` 复用连接并增量续写）；其他适配器目前仍使用 SSE。
 - `websocketConnectTimeoutMs`：WebSocket 连接超时毫秒数（默认 15000）。
-- 扩展运行时：固定为内嵌 QuickJS；`extensionRuntime` 设置、`--extension-runtime`、`PI_EXTENSION_RUNTIME` 与系统 Node 后端已移除（2027-01-02）。
-- 资源数组：`plugins` 额外插件入口路径或目录（`.ts`/`.js` 文件、含 index 的目录或容器目录），`skills`/`prompts`
-  额外路径；排除项同时作用于默认发现与显式路径。`builtin:` 扩展名尚未处理。`packages` 数组已由
-  `packages_manager` 解析并注入插件/skills/prompts 资源（见 `docs/packages.md`）。
+- 插件运行时固定为内嵌 QuickJS；旧 `extensionRuntime`/`--extension-runtime` 已移除。
+- 资源数组：`plugins` 为额外插件入口路径或目录（也支持 `builtin:<name>` 内置能力开关），`skills`/`prompts`
+  为额外路径；`-path`/`!pattern` 排除项作用于自动发现与追加路径（显式 `--plugin` 不受排除影响）。
+  `packages` 数组由 `packages_manager` 解析并注入插件/skills/prompts 资源（见 [`packages.md`](packages.md)）。
+  插件发现与编写详见 [`plugins.md`](plugins.md)。
 
-## 测试
+## 设置解析测试
 
 - `tests/test_core.cpp::testSettingsKeysParsing`：settings 解析字段、默认值、资源排除数组、
   `terminal.{showImages,imageWidthCells}`。
@@ -136,26 +134,25 @@
 ## 已知限制
 
 - `/reload`/RPC `reload` 热重载已实现，见 `docs/reload.md`。
-- `compaction.modelOverrides` 仅作用于压缩 token 阈值；branchSummary 按上游无模型覆盖设置，使用当前 active model。
+- `compaction.modelOverrides` 仅作用于压缩 token 阈值；branchSummary 使用当前 active model。
 - `transport` 的 WebSocket 仅 `openai-codex-responses` 实际使用；其他 provider 忽略该值并走 SSE。
-- `builtin:` 扩展名与 `bash.path` 旧键已支持；`/settings` 已扩展编辑 codemode、compaction、
-  branchSummary、retry、http/images/transport 等运行时项，完整 TUI settings 分类、主题/键位运行时仍缺；
-  `packages` 已实现（本地目录与 git 源；配置加载有自动化测试，git 真实远端尚无网络验收，npm 源已移除）。
+- `builtin:<name>` 与 `bash.path` 旧键已支持；`/settings` 已覆盖 codemode、compaction、branchSummary、
+  retry、http/images/transport 等运行时项，完整 TUI settings 分类、主题/键位运行时仍缺；
+  `packages` 仅支持本地目录与 git 源（git 真实远端尚无自动化网络验收，npm 源已移除）。
 - 项目 settings 解析错误仅打印 stderr 诊断，不阻止启动；无诊断汇总列表。
 
-- 项目信任要求包含 `.pi-cpp/packages.json` 与 `.pi-cpp/packages/`（旧 native packages，保留兼容）；
-  未信任项目中的 native packages 会被忽略并诊断。新版 settings `packages` 的项目配置与
-  `.pi-cpp/npm`/`.pi-cpp/git` 同样受项目信任门控。
+- 项目信任要求包含 `.pi-cpp/packages.json` 与 `.pi-cpp/packages/`（原生包）以及 settings `packages` 的
+  项目配置与 `.pi-cpp/git` 包存储，均受项目信任门控。
 
 ## TUI `/trust` 与 trust 元数据
 
 - `ProjectTrustStore::getEntry(cwd)` 返回最近决策及来源路径；`setMany(updates)` 在一次锁内应用
   多路径更新（`decision:null` 删除条目），用于「Trust parent folder」同时信任父目录并清除当前目录条目。
-- `projectTrustOptions(cwd, includeSessionOnly)` 生成与上游一致的选项：`Trust`、
+- `projectTrustOptions(cwd, includeSessionOnly)` 生成选项：`Trust`、
   `Trust parent folder (<parent>)`、`Do not trust`（可选 session-only 选项）。
 - RPC `get_trust_status` 返回 `{cwd, projectTrusted, hasTrustRequiringProjectResources,
   savedDecision, options}`；RPC `set_project_trust` 接收 `{trusted, updates}` 写入 `trust.json`。
-  TUI 本地 `/trust` 通过这两条 RPC 展示选择器并保存；保存后按上游提示重启生效。
+  TUI 本地 `/trust` 通过这两条 RPC 展示选择器并保存；保存后提示重启生效。
 - 启动期自动询问：TUI 启动时请求 `get_trust_status`；未受信任、存在 trust 敏感资源且无已保存决定时
   自动展示 `Project Trust` 选择器；已有保存决定时只显示未信任提示（保留 child stderr 通知）。
 - 设置编辑：`/settings` 菜单通过 RPC `update_settings` 合并 patch 到 `<agent-dir>/settings.json`
