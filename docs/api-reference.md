@@ -8,7 +8,7 @@
 
 | 接口面 | 入口 | 说明 |
 | --- | --- | --- |
-| RPC | `pi-cpp --mode rpc` | stdin/stdout JSONL；61 个命令 + 事件流，主集成入口 |
+| RPC | `pi-cpp --mode rpc` | stdin/stdout JSONL；63 个命令 + 事件流，主集成入口 |
 | CLI | `pi-cpp [options] [command]` | 运行模式参数与 14 个子命令 |
 | 内建斜杠命令 | RPC `prompt` / TUI 输入 `/...` | 21 个内建命令 + `/skill:<name>` + 插件命令 |
 | Agent 工具 | 模型工具调用 | 7 个内置工具、`codemode`、`tool_search`、媒体工具、MCP 工具、插件工具 |
@@ -27,7 +27,7 @@
 - 事件：`{"type": "<事件名>", ...}` 无 `id`，与响应交错输出。
 - 客户端响应插件 UI 请求：发送 `{"type": "extension_ui_response", "id": "<UI 请求 id>", ...}`。
 
-### 1.2 命令清单（61 个）
+### 1.2 命令清单（63 个）
 
 **状态、配置与插件**
 
@@ -94,8 +94,10 @@
 | --- | --- | --- |
 | `bash` | 执行用户 shell 命令（受 bash 工具配置约束） | `command`、`excludeFromContext?`；输出经 `bash_execution_update` 事件流式返回 |
 | `abort_bash` | 中止正在执行的 user bash | — |
-| `generate_images` | 图像生成 | `provider?`、`model?`、`prompt?`/`input?`、`aspectRatio?`、`size?`、`sessionId?`、`metadata?`、`timeoutMs?` |
-| `classify` | 分类模型调用 | `provider?`、`model?`、`context?` 或顶层 `state`/`images`/`questions`、`sessionId?`、`temperature?`、`timeoutMs?` |
+| `generate_images` | 图像生成；后台 worker 执行，默认响应半兼容原形状 | `provider?`、`model?`、`prompt?`/`input?`、`aspectRatio?`、`size?`、`sessionId?`、`metadata?`、`timeoutMs?`、`async?`、`progress?` |
+| `classify` | 分类模型调用；后台 worker 执行，默认响应兼容原形状 | `provider?`、`model?`、`context?` 或顶层 `state`/`images`/`questions`、`sessionId?`、`temperature?`、`timeoutMs?`、`async?`、`progress?` |
+| `get_media_task` | 查询媒体任务状态/结果 | `taskId?` 或 `requestId?`；返回 `{taskId, command, status, async, requestId?, createdAt, startedAt?, finishedAt?, durationMs?, result?, error?}` |
+| `cancel_media` | 取消排队/运行中的媒体任务 | `taskId?` 或 `requestId?`；返回 `{taskId, cancelled, status}` |
 | `get_commands` | 列出可用斜杠命令（内建/插件/模板/skills） | — |
 | `get_shortcuts` | 列出插件快捷键 | — |
 | `invoke_shortcut` | 触发插件快捷键 | `shortcut` |
@@ -120,8 +122,9 @@
 | `custom_ui_input` | 自定义 UI 组件输入（固定 `{handled:false}`） | `customId`、`data` |
 | `custom_ui_cancel` | 关闭自定义 UI 组件 | `customId` |
 
-> `render_*`、自定义组件/编辑器等命令属于宿主 UI 桥接钩子；pi-cpp 自有插件 API v0.2 未暴露对应注册方法，
-> 调用时通常返回空结果（见 [`plugin-api.md`](plugin-api.md) §7）。
+> `render_*`、自定义组件/编辑器等命令仅为协议兼容保留；pi-cpp 自有插件 API v0.2 未暴露对应注册
+> 方法，调用时返回固定默认值（见 [`plugin-api.md`](plugin-api.md) §7 与
+> [`plugin-protocol-extensions.md`](plugin-protocol-extensions.md)）。
 
 ### 1.3 事件流
 
@@ -130,7 +133,7 @@
   等，客户端以 `extension_ui_response` 应答）。
 - **Agent 与消息**：`agent_start`、`agent_end`、`agent_settled`、`turn_start`、`turn_end`、
   `message_start`、`message_update`、`message_end`。
-- **工具**：`tool_execution_start`、`tool_execution_update`、`tool_execution_end`、`bash_execution_update`。
+- **工具与媒体**：`tool_execution_start`、`tool_execution_update`、`tool_execution_end`、`bash_execution_update`、`media_task_update`（`generate_images`/`classify` 任务生命周期；`result` 仅在 `completed` 出现）。
 - **队列/模型/会话**：`queue_update`、`model_changed`、`thinking_level_changed`、`session_info_changed`、
   `session_notice`、`session_tree`、`entry_appended`。
 - **压缩与重试**：`compaction_start`、`compaction_end`、`auto_retry_start`、`auto_retry_end`、

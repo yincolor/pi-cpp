@@ -43,6 +43,6 @@ runner 支持 `ui_responses` 映射取消/超时响应、`delayed`/`await_settle
 
 ## 测试状态
 
-- `ctest --test-dir build --output-on-failure`：20 项（portable 14 项；含 `rpc_conformance`）；
+- `ctest --test-dir build --output-on-failure`：21 项（portable 15 项；含 `rpc_conformance`、`api_docs`）；
 - `tests/test_keybindings.cpp` 覆盖键位归一化、legacy 迁移、平台默认、覆盖/禁用、冲突与 resolved 映射；
 - `ExternalSchemaResolver` 覆盖真实 HTTP 路径（超时/缓存/大小上限/拒绝非 http(s)）与 provider 边缘测试。

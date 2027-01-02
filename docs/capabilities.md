@@ -28,7 +28,8 @@
   脚本由 Node 运行（仅测试依赖，不是运行时依赖）。
 - **插件 API**：不提供 Node 内置模块或 `node_modules` 依赖安装、pi SDK/旧扩展 API 兼容、自定义渲染
   组件/编辑器协议、虚拟模型路由、交互式子进程句柄（`ctx.exec` stdin 仅启动时写入一次）、worker
-  线程、插件间通信。插件以用户权限运行，无安全沙箱；项目插件受项目信任门控。详见
+  线程、插件间通信（评估与设计草案见 [`plugin-protocol-extensions.md`](plugin-protocol-extensions.md)）。
+  插件以用户权限运行，无安全沙箱；项目插件受项目信任门控。详见
   [`plugin-api.md`](plugin-api.md) 与 [`plugins.md`](plugins.md) §7。
 - **插件宿主内部**：`resources/plugins/host_bootstrap.js` 已裁剪为自有 API 所需的扩展注册表、工具/
   命令/快捷键调用、事件/钩子分发与 `user_bash` 操作句柄；标准全局由 `resources/plugins/runtime_prelude.js`
@@ -38,8 +39,10 @@
 - **TUI**：行式渲染；不提供主题/键位运行时、全屏 overlay/坐标焦点、鼠标富交互；`/settings` 为行式
   列表；`/resume` 选择器为基础编号列表。
 - **模型目录**：全量内嵌（约 5.8 MB，`--list-models` 峰值约 24 MB），暂不按需裁剪加载。
-- **媒体工具**：RPC `generate_images`/`classify` 为同步调用，期间阻塞 RPC 命令循环，无 RPC 级取消/
-  进度；图像/分类模型需通过 `models.json` 或内置目录配置。
+- **媒体工具**：RPC `generate_images`/`classify` 由后台 worker 执行，支持 `async` 任务、事件、
+  `get_media_task`/`cancel_media` 与默认兼容响应；provider 无增量进度回调（事件仅状态/耗时），
+  任务结果仅保存在内存，插件 `ctx.models` 桥仍为同步调用；图像/分类模型需通过 `models.json` 或
+  内置目录配置。详见 [`media-tools.md`](media-tools.md)。
 - **文档/工具链**：不做 PowerShell 工具（Windows `bash` 走 WSL/Git Bash）、clang 格式化/静态检查
   工具、bug 上传、遥测、远程自更新。
 

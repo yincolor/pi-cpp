@@ -7,7 +7,7 @@ pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.gith
 deb/rpm/tar 打包冒烟均已配置。CI 另含三个辅助 job：
 - `sanitizer`：ASan+UBSan 构建（`-DPI_CPP_SANITIZE=address,undefined`）+ portable 测试集（60 分钟上限）。
 - `coverage`：`scripts/coverage.sh`（gcov/lcov，过滤 third_party/_deps），无阈值门禁，报告上传 artifact。
-- `benchmark`：`scripts/bench.py`（`--version`/`--list-models`/RPC 启动三场景，3 次取中位 wall time 与 maxrss），只记录基线不设阈值，产物上传 artifact。
+- `benchmark`：`scripts/bench.py`（`--version`/`--list-models`/RPC 启动三场景，3 次取中位 wall time 与 maxrss，并记录二进制原体积/去符号体积/section 大小与 sha256），只记录基线不设阈值，产物上传 artifact；本地基线与复现方式见 [`performance-baseline.md`](performance-baseline.md)。
 - 本地环境限制注记：`rpc`（PTY）在无 `/dev/pts` 的容器不可用（`ctest -LE pty`），`plugins` 运行插件单测（含本地命令执行），`ai_mock_sse` 在代理环境下需 `NO_PROXY=127.0.0.1,localhost`（CTest 已内置该 ENVIRONMENT）。
 
 

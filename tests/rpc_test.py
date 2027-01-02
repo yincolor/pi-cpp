@@ -3450,6 +3450,14 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 f"media image: bad auth {self.headers.get('Authorization')!r}")
         if body.get("model") != "media-image":
             self.server.failures.append(f"media image: bad model {body.get('model')!r}")
+        options = body.get("options") if isinstance(body.get("options"), dict) else {}
+        metadata = options.get("metadata") if isinstance(options.get("metadata"), dict) else {}
+        delay_ms = metadata.get("delayMs", 0)
+        if isinstance(delay_ms, (int, float)) and delay_ms > 0:
+            time.sleep(min(float(delay_ms), 10000) / 1000.0)
+        if metadata.get("fail"):
+            self.send_mock_json({"error": {"message": "mock media failure"}}, status=500)
+            return
         inputs = body.get("context", {}).get("input", [])
         tui_image = any(
             isinstance(block, dict) and block.get("type") == "text" and
@@ -3477,6 +3485,14 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
         if body.get("model") != "media-classifier":
             self.server.failures.append(
                 f"media decision: bad model {body.get('model')!r}")
+        state = body.get("context", {}).get("state")
+        if isinstance(state, dict):
+            delay_ms = state.get("delayMs", 0)
+            if isinstance(delay_ms, (int, float)) and delay_ms > 0:
+                time.sleep(min(float(delay_ms), 10000) / 1000.0)
+            if state.get("fail"):
+                self.send_mock_json({"error": {"message": "mock decision failure"}}, status=500)
+                return
         self.send_mock_json({
             "responseId": "media-dec-1",
             "answers": {
@@ -14593,6 +14609,268 @@ export default definePlugin({
     print("media rpc and tools ok")
 
 
+def test_media_rpc_async(binary: str, server: MockServer) -> None:
+    """Media RPC runs off the command loop; async tasks support events, polling and cancel."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-media-async-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    models_path = os.path.join(agent_dir, "models.json")
+    with open(models_path, encoding="utf-8") as handle:
+        models = json.load(handle)
+    media_base = f"http://127.0.0.1:{server.port}/media"
+    models["providers"]["mock"]["models"].extend([
+        {
+            "id": "media-image",
+            "name": "Media Image",
+            "api": "pi-image",
+            "baseUrl": media_base,
+            "input": ["text", "image"],
+            "output": ["image", "text"],
+            "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2},
+            "type": "image",
+        },
+        {
+            "id": "media-classifier",
+            "name": "Media Classifier",
+            "api": "pi-decision",
+            "baseUrl": media_base,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2},
+            "type": "classifier",
+        },
+    ])
+    with open(models_path, "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+
+    question = {
+        "ok": {
+            "type": "bool",
+            "instructions": "Acceptable?",
+            "criteria": {"true": "Yes", "false": "No"},
+        },
+    }
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True)
+
+    def collect_until(predicate, timeout: float = 10.0):
+        records = []
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                record = rpc.next_record(max(0.05, min(2.0, deadline - time.time())))
+            except TimeoutError:
+                continue
+            records.append(record)
+            if predicate(record, records):
+                return record, records
+        return None, records
+
+    try:
+        # 1) A default (no async flag) request keeps the synchronous response shape
+        #    but runs on a worker thread, so other commands are served meanwhile.
+        rpc.send({"id": "slow-sync", "type": "generate_images", "model": "media-image",
+                  "prompt": "slow", "metadata": {"delayMs": 700}})
+        rpc.send({"id": "probe1", "type": "get_state"})
+        responses = {}
+        order = []
+        found, records = collect_until(
+            lambda rec, _: (rec.get("type") == "response" and
+                            rec.get("id") in ("slow-sync", "probe1") and
+                            (responses.setdefault(rec["id"], rec), order.append(rec["id"]),
+                             len(responses) >= 2)[-1]),
+            timeout=10.0,
+        )
+        check(found is not None and len(responses) == 2,
+              f"media sync compatibility responses {records!r}")
+        check("probe1" in order and "slow-sync" in order and
+              order.index("probe1") < order.index("slow-sync"),
+              f"media request blocked RPC command loop: {order!r}")
+        check(responses.get("slow-sync", {}).get("success") is True and
+              responses.get("slow-sync", {}).get("data", {}).get("responseId") == "media-img-1",
+              f"media sync compatibility data {responses.get('slow-sync')!r}")
+        check(all(r.get("type") != "media_task_update" for r in records),
+              "default media request emitted unexpected task events")
+
+        # 2) async generate_images returns immediately with a task id and emits events.
+        rpc.send({"id": "ai1", "type": "generate_images", "async": True,
+                  "model": "media-image", "prompt": "draw a cat"})
+        first_resp, _ = rpc.wait_response("ai1")
+        check(first_resp is not None and first_resp.get("success") is True,
+              f"async generate_images immediate response {first_resp!r}")
+        image_task = first_resp.get("data", {}).get("taskId", "")
+        check(str(image_task).startswith("media-") and
+              first_resp.get("data", {}).get("command") == "generate_images" and
+              first_resp.get("data", {}).get("status") in ("queued", "running"),
+              f"async generate_images task payload {first_resp.get('data')!r}")
+        image_updates = []
+
+        def image_done(rec, _):
+            if rec.get("type") == "media_task_update" and rec.get("taskId") == image_task:
+                image_updates.append(rec)
+                return rec.get("status") == "completed"
+            return False
+
+        done, _ = collect_until(image_done, timeout=10.0)
+        statuses = [u.get("status") for u in image_updates]
+        check("running" in statuses and "completed" in statuses,
+              f"async generate_images lifecycle events {statuses!r}")
+        check(done is not None and done.get("command") == "generate_images" and
+              done.get("result", {}).get("responseId") == "media-img-1" and
+              done.get("result", {}).get("output", [{}])[1].get("data") == "aGVsbG8=",
+              f"async generate_images completed event {done!r}")
+        check("startedAt" in (done or {}) and "finishedAt" in (done or {}) and
+              "durationMs" in (done or {}), f"async generate_images timing fields {done!r}")
+        poll = response_for(rpc, {"id": "poll-img", "type": "get_media_task",
+                                  "taskId": image_task})
+        check(poll.get("success") is True and
+              poll.get("data", {}).get("status") == "completed" and
+              poll.get("data", {}).get("result", {}).get("responseId") == "media-img-1" and
+              poll.get("data", {}).get("command") == "generate_images",
+              f"get_media_task completed {poll!r}")
+
+        # 3) async classify completes with answers + result in both event and poll.
+        rpc.send({"id": "ac1", "type": "classify", "async": True,
+                  "model": "media-classifier",
+                  "context": {"state": {"message": "great"}, "questions": question}})
+        classify_resp, _ = rpc.wait_response("ac1")
+        check(classify_resp is not None and classify_resp.get("success") is True,
+              f"async classify immediate response {classify_resp!r}")
+        classify_task = classify_resp.get("data", {}).get("taskId", "")
+        check(str(classify_task).startswith("media-"),
+              f"async classify task id {classify_resp.get('data')!r}")
+        classify_done, _ = collect_until(
+            lambda rec, _: rec.get("type") == "media_task_update" and
+            rec.get("taskId") == classify_task and rec.get("status") == "completed")
+        check(classify_done is not None and
+              abs(classify_done.get("result", {}).get("answers", {}).get("ok", {}).get("probability", 0) - 0.9) < 1e-9 and
+              classify_done.get("result", {}).get("responseId") == "media-dec-1",
+              f"async classify completed event {classify_done!r}")
+        poll = response_for(rpc, {"id": "poll-cls", "type": "get_media_task",
+                                  "taskId": classify_task})
+        check(poll.get("success") is True and
+              poll.get("data", {}).get("status") == "completed" and
+              poll.get("data", {}).get("result", {}).get("answers", {}).get("ok", {}).get("probability") == 0.9,
+              f"get_media_task classify {poll!r}")
+
+        # 4) Worker-side failure is reported through the task event and polling.
+        rpc.send({"id": "af1", "type": "generate_images", "async": True,
+                  "model": "media-image", "prompt": "fail",
+                  "metadata": {"fail": True}})
+        fail_resp, _ = rpc.wait_response("af1")
+        fail_task = fail_resp.get("data", {}).get("taskId", "")
+        fail_done, _ = collect_until(
+            lambda rec, _: rec.get("type") == "media_task_update" and
+            rec.get("taskId") == fail_task and rec.get("status") == "failed")
+        check(fail_done is not None and "500" in fail_done.get("error", ""),
+              f"async failure event {fail_done!r}")
+        poll = response_for(rpc, {"id": "poll-fail", "type": "get_media_task",
+                                  "taskId": fail_task})
+        check(poll.get("success") is True and poll.get("data", {}).get("status") == "failed" and
+              "500" in poll.get("data", {}).get("error", "") and
+              "result" not in poll.get("data", {}),
+              f"get_media_task failed {poll!r}")
+
+        # 5) Validation errors still fail immediately (no task is created).
+        bad = response_for(rpc, {"id": "ai-bad", "type": "generate_images", "async": True,
+                                 "model": "mock-model", "prompt": "x"})
+        check(bad.get("success") is False and "not an image model" in bad.get("error", ""),
+              f"async invalid model error {bad!r}")
+        bad = response_for(rpc, {"id": "ai-bool", "type": "generate_images", "async": "yes",
+                                 "model": "media-image", "prompt": "x"})
+        check(bad.get("success") is False and "'async' must be a boolean" in bad.get("error", ""),
+              f"async flag validation {bad!r}")
+
+        # 6) cancel_media stops a running async task; abort returns promptly.
+        rpc.send({"id": "acancel", "type": "generate_images", "async": True,
+                  "model": "media-image", "prompt": "slow cancel",
+                  "metadata": {"delayMs": 4000}})
+        cancel_resp, _ = rpc.wait_response("acancel")
+        cancel_task = cancel_resp.get("data", {}).get("taskId", "")
+        cancel_started = time.time()
+        cresp = response_for(rpc, {"id": "cx1", "type": "cancel_media", "taskId": cancel_task})
+        check(cresp.get("success") is True and cresp.get("data", {}).get("taskId") == cancel_task and
+              cresp.get("data", {}).get("cancelled") is True,
+              f"cancel_media response {cresp!r}")
+
+        seen_cancel = []
+        deadline = time.time() + 6.0
+        have_event = False
+        while time.time() < deadline and not have_event:
+            try:
+                rec = rpc.next_record(1.0)
+            except TimeoutError:
+                continue
+            seen_cancel.append(rec)
+            if (rec.get("type") == "media_task_update" and rec.get("taskId") == cancel_task and
+                    rec.get("status") == "cancelled"):
+                have_event = True
+        elapsed = time.time() - cancel_started
+        check(have_event, f"cancel_media final event missing {seen_cancel!r}")
+        check(elapsed < 2.5, f"cancel_media abort latency too slow: {elapsed:.2f}s")
+        final_event = next((r for r in seen_cancel if r.get("type") == "media_task_update" and
+                            r.get("taskId") == cancel_task and r.get("status") == "cancelled"), {})
+        check(final_event.get("error") == "Request cancelled" and "result" not in final_event,
+              f"cancel_media final event payload {final_event!r}")
+        poll = response_for(rpc, {"id": "poll-cancel", "type": "get_media_task",
+                                  "taskId": cancel_task})
+        check(poll.get("success") is True and poll.get("data", {}).get("status") == "cancelled" and
+              poll.get("data", {}).get("error") == "Request cancelled",
+              f"get_media_task cancelled {poll!r}")
+        again = response_for(rpc, {"id": "cx1b", "type": "cancel_media", "taskId": cancel_task})
+        check(again.get("success") is True and again.get("data", {}).get("cancelled") is False and
+              again.get("data", {}).get("status") == "cancelled",
+              f"cancel_media terminal task {again!r}")
+
+        # 7) Sync-compatible requests can opt into progress + cancel by requestId.
+        rpc.send({"id": "sync-cancel", "type": "classify", "progress": True,
+                  "model": "media-classifier",
+                  "context": {"state": {"message": "slow", "delayMs": 4000},
+                              "questions": question}})
+        cancel_req = response_for(rpc, {"id": "cx2", "type": "cancel_media",
+                                        "requestId": "sync-cancel"})
+        check(cancel_req.get("success") is True and
+              cancel_req.get("data", {}).get("cancelled") is True,
+              f"cancel_media by requestId {cancel_req!r}")
+        sync_final = None
+        sync_event = None
+        for _ in range(80):
+            try:
+                rec = rpc.next_record(1.0)
+            except TimeoutError:
+                continue
+            if rec.get("type") == "media_task_update" and rec.get("requestId") == "sync-cancel":
+                if rec.get("status") == "cancelled":
+                    sync_event = rec
+            if rec.get("type") == "response" and rec.get("id") == "sync-cancel":
+                sync_final = rec
+            if sync_final is not None and sync_event is not None:
+                break
+        check(sync_final is not None and sync_final.get("success") is False and
+              sync_final.get("error") == "Request cancelled",
+              f"sync request cancelled response {sync_final!r}")
+        check(sync_event is not None and sync_event.get("status") == "cancelled" and
+              sync_event.get("command") == "classify",
+              f"sync request cancelled progress event {sync_event!r}")
+
+        # 8) Unknown task ids.
+        missing = response_for(rpc, {"id": "miss1", "type": "get_media_task",
+                                     "taskId": "media-999999"})
+        check(missing.get("success") is False and "not found" in missing.get("error", ""),
+              f"get_media_task unknown {missing!r}")
+        missing = response_for(rpc, {"id": "miss2", "type": "cancel_media",
+                                     "taskId": "media-999999"})
+        check(missing.get("success") is False and "not found" in missing.get("error", ""),
+              f"cancel_media unknown {missing!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("media rpc async ok")
+
+
 def test_plugin_tools_and_hooks(binary: str, server: MockServer) -> None:
     temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-tools-")
     agent_dir = os.path.join(temp, "agent")
@@ -17274,6 +17552,7 @@ def main() -> int:
         test_branch_summary(binary, server)
         test_nested_tool_calls(binary, server)
         test_media_rpc_and_tools(binary, server)
+        test_media_rpc_async(binary, server)
         test_plugin_tools_and_hooks(binary, server)
         test_plugin_commands_and_ui(binary, server)
         test_plugin_api_v2(binary, server)

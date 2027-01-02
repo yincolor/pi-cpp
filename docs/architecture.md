@@ -220,6 +220,7 @@ QuickJS 环境中执行用户脚本，并通过宿主桥调用工具目录（`co
 | Agent 运行线程 | `RpcServer::startRunThread` | 执行 `Agent::prompt()`，流式事件经输出队列回写；`abort`/`steer` 跨线程安全 |
 | 插件 JS 线程 | 每个 `PluginHost` 一个 `JsLoop` | 独占 `JsRuntime` 与 `JsModuleSystem`；所有加载、回调、事件经 `callSync`/`post` 序列化 |
 | 插件异步工作线程 | `Core::runAsyncHostOp` | 仅 `plugin.exec`/`plugin.http.request`；完成后通过 `PromiseResolver` 在 JS 线程结算 |
+| 媒体任务 worker | `RpcServer::runMediaTask`（`rpc.cpp`） | `generate_images`/`classify` 的 RPC 请求在 detached 线程执行 provider 调用；状态/结果登记于 `mediaTasks_`，事件/响应经线程安全输出写回；`shutdownMediaTasks` 取消并等待回收 |
 | codemode worker | `plugin_codemode_worker.*` | 独立 `JsLoop` 运行 codemode 脚本，超时/内存限制独立 |
 | 缓存预热/刷新 | `RpcServer` | 模型目录缓存预热、`update models` 等后台任务 |
 | TUI 子进程 | `tui.cpp` | 独立的 `pi-cpp --mode rpc` 进程；TUI 进程本身只做渲染与 RPC 客户端 |

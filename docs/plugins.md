@@ -392,7 +392,8 @@ pi-cpp --mode rpc --approve --cwd <work> --agent-dir <agent_dir>
 - 不提供：Node 内置模块/`node_modules` 依赖安装、pi SDK/旧扩展 API 兼容、自定义渲染组件/编辑器协议、
   虚拟模型路由、交互式子进程句柄（`ctx.exec` 的 stdin 只在启动时写入一次）、worker 线程、插件间
   通信。旧桥接中的渲染/补全/编辑器/自定义 UI 钩子已移除；对应 RPC 命令仅保留协议形状并返回确定性
-  默认值（不会调用插件）。
+  默认值（不会调用插件）。以上扩展方向的需求评估与设计草案见
+  [`plugin-protocol-extensions.md`](plugin-protocol-extensions.md)（当前无明确需求，暂不实现）。
 - `ctx.fs` 可读写当前用户可访问的任意路径，相对路径以 cwd 为基准；不会做目录沙箱限制。
 - `ctx.exec` 在 POSIX 使用 `/bin/sh -c` 或 `argv` 直接执行；Windows 使用 `_popen`（shell 输出合并到
   stdout，流式进度/取消/超时等待受平台实现限制）。外部 kill 信号退出码为 `128 + signal`，超时为 `124`。

@@ -47,7 +47,8 @@ pi-cpp 是**自有的 C++17 coding harness**：以 **RPC 模式为主要对外�
 - PowerShell 工具（Windows 上 `bash` 通过 WSL/Git Bash 执行）、themes 视觉运行时、ACP 模式、
   远程自更新、远程 packages 市场、bug 上传服务、凭据自动迁移。
 - 插件层面的自定义渲染组件/编辑器协议、虚拟模型路由、交互式子进程句柄、worker 线程、插件间通信
-  （有真实需求后再以自有协议设计）。
+  （有真实需求后再以自有协议设计；当前评估与设计草案见
+  [`plugin-protocol-extensions.md`](plugin-protocol-extensions.md)）。
 
 ## 3. 身份与配置
 
@@ -77,4 +78,8 @@ pi-cpp 是**自有的 C++17 coding harness**：以 **RPC 模式为主要对外�
 - **2027-01-02**：自有插件 API v0.1 → v0.2（补齐 fs/流式 HTTP/exec 进度与取消/models/executeTool、
   诊断与看门狗收尾）。
 - **2027-01-02**：CLI/settings/packages 术语统一为 `plugins`（旧 `extensions` 名称返回迁移错误/诊断）。
+- **2027-01-02**：P2 按需演进——RPC `generate_images`/`classify` 异步任务化（`async`/`progress`、
+  `media_task_update`、`get_media_task`、`cancel_media`，默认响应形状兼容）；插件协议扩展六方向
+  评估后无明确需求，暂不进入 L1（设计草案归档）；建立性能与体积基线（见
+  [`performance-baseline.md`](performance-baseline.md)）。
 - 具体变更条目见 [`../CHANGELOG.md`](../CHANGELOG.md)。

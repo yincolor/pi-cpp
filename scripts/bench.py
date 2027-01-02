@@ -12,8 +12,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -90,6 +92,49 @@ def rpc_scenario(binary: str) -> dict:
         return {"wall_s": round(wall, 4), "rc": proc.returncode, "got_state": got_state}
 
 
+def binary_size_metrics(binary: str) -> dict:
+    """Binary footprint baseline (original size, stripped copy size, sections)."""
+    out: dict = {
+        "bytes": os.path.getsize(binary),
+        "stripped_bytes": None,
+        "sha256": None,
+        "sections": None,
+    }
+    try:
+        with open(binary, "rb") as fh:
+            out["sha256"] = hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        pass
+    strip = shutil.which("strip")
+    if strip and sys.platform.startswith("linux"):
+        with tempfile.TemporaryDirectory(prefix="pi-cpp-bench-strip-") as tmp:
+            copy = os.path.join(tmp, "pi-cpp-stripped")
+            try:
+                shutil.copy2(binary, copy)
+                subprocess.run([strip, copy], check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                out["stripped_bytes"] = os.path.getsize(copy)
+            except (OSError, subprocess.CalledProcessError):
+                out["stripped_bytes"] = None
+    size_tool = shutil.which("size")
+    if size_tool and sys.platform.startswith("linux"):
+        try:
+            proc = subprocess.run([size_tool, binary], capture_output=True, text=True, check=True)
+            lines = [line for line in proc.stdout.splitlines() if line.strip()]
+            if len(lines) >= 2:
+                fields = lines[-1].split()
+                if len(fields) >= 4 and all(field.isdigit() for field in fields[:4]):
+                    out["sections"] = {
+                        "text": int(fields[0]),
+                        "data": int(fields[1]),
+                        "bss": int(fields[2]),
+                        "total": int(fields[3]),
+                    }
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            out["sections"] = None
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="./build/pi-cpp")
@@ -101,7 +146,11 @@ def main() -> int:
         print(f"binary not found: {binary}", file=sys.stderr)
         return 2
 
-    result: dict = {"binary": binary, "runs": args.runs}
+    result: dict = {
+        "binary": binary,
+        "runs": args.runs,
+        "binary_size": binary_size_metrics(binary),
+    }
     for name, runner in [
         ("version", lambda: run_with_rusage(binary, ["--version"])),
         ("list_models", lambda: run_with_rusage(binary, ["--list-models"])),

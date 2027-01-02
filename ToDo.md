@@ -2,7 +2,8 @@
 
 > 范围与边界：[`docs/scope.md`](docs/scope.md) ｜ 能力与限制：[`docs/capabilities.md`](docs/capabilities.md)
 > ｜ 对外 API 清单：[`docs/api-reference.md`](docs/api-reference.md) ｜ 插件契约：[`docs/plugins.md`](docs/plugins.md)、
-> [`docs/plugin-api.md`](docs/plugin-api.md) ｜ 架构：[`docs/architecture.md`](docs/architecture.md)
+> [`docs/plugin-api.md`](docs/plugin-api.md) ｜ 插件扩展评估：[`docs/plugin-protocol-extensions.md`](docs/plugin-protocol-extensions.md)
+> ｜ 架构：[`docs/architecture.md`](docs/architecture.md) ｜ 性能基线：[`docs/performance-baseline.md`](docs/performance-baseline.md)
 > ｜ 验收：[`docs/acceptance-runbook.md`](docs/acceptance-runbook.md)
 >
 > 基线（2027-01-02）：构建无新增告警；`ctest` 21 项（portable 15 项）；无 `/dev/pts` 环境
@@ -21,6 +22,18 @@
     斜杠命令清单与代码一致。
   - 测试补强：新增 `test_plugin_host_bridge_commands`（prelude 全局、`ctx.executeTool`、桥命令默认值），
     并为 `get_plugins`、`ctx.models`/`ctx.executeTool` 保留 RPC 端到端覆盖。
+- **P2 完成（2027-01-02）**：
+  - **媒体 RPC 异步化**：`generate_images`/`classify` 在后台 worker 线程执行，不再阻塞 RPC 命令循环；
+    默认响应形状兼容（异步发射、默认不额外发事件），新增 `async`/`progress` 选项、任务事件
+    `media_task_update`、轮询 `get_media_task` 与取消 `cancel_media`（RPC 命令 61 → 63）；参数/模型
+    校验仍在命令线程立即返回；任务注册表上限 32 个终态任务，shutdown 取消并回收 worker。
+  - **插件协议扩展评估**：渲染、编辑器、虚拟模型、交互式子进程句柄、worker 线程、插件间通信六方向
+    检索后均无明确真实需求，本轮不实现、保持插件 API v0.2；设计草案与触发条件归档至
+    [`plugin-protocol-extensions.md`](plugin-protocol-extensions.md)。
+  - **性能与体积基线**：扩展 `scripts/bench.py` 记录二进制体积/strip 后体积/section/sha256；本地
+    Release 基线记录在 [`performance-baseline.md`](performance-baseline.md)（`version` 0.0547 s，
+    `list_models` 0.0940 s，`rpc_startup` 0.1024 s；原始 ELF 15,328,168 bytes，strip 后 13,670,808 bytes）。
+  - 测试：新增 `test_media_rpc_async`（非阻塞兼容模式、async 事件/轮询、失败、参数错误、取消与 latency）。
 
 ## 下一步计划
 
@@ -32,22 +45,18 @@
    外部 MCP/OAuth（含 step-up）；Windows 终端与 macOS 实机抽查；结果按
    [`docs/acceptance-runbook.md`](docs/acceptance-runbook.md) 记录。
 
-### P2 — 按需演进
+### 后续可选（按需）
 
-3. **媒体 RPC 异步化**：`generate_images`/`classify` 当前同步阻塞 RPC 命令循环，改为任务式异步 +
-   取消/进度事件（复用宿主异步 op 模式）。
-4. **插件协议扩展（先设计后实现）**：自定义渲染组件/编辑器、虚拟模型路由、交互式子进程句柄、
-   worker 线程或插件间通信，均有真实需求后再进入 L1。
-5. **性能与体积基线**：持续用 benchmark job 跟踪 `--version`/`--list-models`/RPC 启动的 wall time 与
-   RSS；评估模型目录加载优化（当前全量内嵌，非阻塞项）。
-
-### 后续可选（原 P1 延伸）
-
-6. **Windows 测试子集**：评估在 Windows CI 运行不依赖 POSIX shell 的插件子集（当前仅便携单测）。
-7. **conformance fixture 补充**：把 `get_plugins`、`ctx.models`/`ctx.executeTool` 与桥命令默认值加入
-   `tests/fixtures/rpc/` 快照（当前由 `tests/rpc_test.py` 覆盖）。
+3. **插件协议扩展**：仅在出现明确真实需求时按 [`plugin-protocol-extensions.md`](plugin-protocol-extensions.md)
+   的触发条件与验收标准逐项设计/实现（当前全部暂缓）。
+4. **Windows 测试子集**：评估在 Windows CI 运行不依赖 POSIX shell 的插件子集（当前仅便携单测）。
+5. **conformance fixture 补充**：把 `get_plugins`、`ctx.models`/`ctx.executeTool`、桥命令默认值与
+   媒体异步任务事件加入 `tests/fixtures/rpc/` 快照（当前由 `tests/rpc_test.py` 覆盖）。
+6. **媒体任务增强（仅在有需求时）**：可选的并发上限/队列、任务结果过期清理或 provider 级进度；
+   当前实现为每任务 detached worker + 32 条终态结果保留。
 
 ## 明确不做 / 暂缓
 
 见 [`docs/scope.md`](docs/scope.md) §2 L3：pi 兼容层与 Node 扩展后端、npm 源、durable/chord/telemetry、
-PowerShell 工具、远程 marketplace/自更新、遥测、bug 上传服务。
+PowerShell 工具、远程 marketplace/自更新、遥测、bug 上传服务；插件渲染/编辑器/虚拟模型/交互式子进程/
+worker/插件间通信（评估见 [`plugin-protocol-extensions.md`](plugin-protocol-extensions.md)）。

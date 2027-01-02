@@ -2320,6 +2320,7 @@ class RpcServer {
       std::unique_lock<std::mutex> lock(bashMutex_);
       bashCv_.wait(lock, [this]() { return activeBashCount_ == 0; });
     }
+    shutdownMediaTasks();
     emitSessionLifecycle("session_shutdown", "shutdown");
   }
 
@@ -4080,6 +4081,10 @@ class RpcServer {
       handleGenerateImages(id, command);
     } else if (type == "classify") {
       handleClassify(id, command);
+    } else if (type == "get_media_task") {
+      handleGetMediaTask(id, command);
+    } else if (type == "cancel_media") {
+      handleCancelMedia(id, command);
     } else if (type == "abort_bash") {
       handleAbortBash(id);
     } else if (type == "get_session_stats") {
@@ -10056,11 +10061,40 @@ class RpcServer {
     return text;
   }
 
-  Json performGenerateImages(const Json& command) {
+  struct PreparedMediaJob {
+    bool isImage = false;
+    pi::ai::Model model;
     std::vector<pi::ai::ContentBlock> input;
+    pi::ai::ImagesOptions imagesOptions;
+    pi::ai::ClassifierContext context;
+    pi::ai::ClassifierOptions classifierOptions;
+  };
+
+  struct MediaTask {
+    std::string taskId;
+    std::string command;
+    std::optional<Json> requestId;
+    std::string requestIdText;
+    bool async = false;
+    bool emitEvents = false;
+    PreparedMediaJob prepared;
+    std::shared_ptr<CancelToken> cancel = std::make_shared<CancelToken>();
+    std::string status = "queued";
+    int64_t createdAt = 0;
+    int64_t startedAt = 0;
+    int64_t finishedAt = 0;
+    Json result;
+    std::string error;
+  };
+
+  PreparedMediaJob prepareGenerateImages(const Json& command) {
+    PreparedMediaJob job;
+    job.isImage = true;
     if (const Json* prompt = command.find("prompt"); prompt && !prompt->isNull()) {
       if (!prompt->isString()) throw std::runtime_error("Invalid arguments: 'prompt' must be a string");
-      if (!prompt->asString().empty()) input.push_back(pi::ai::ContentBlock::makeText(prompt->asString()));
+      if (!prompt->asString().empty()) {
+        job.input.push_back(pi::ai::ContentBlock::makeText(prompt->asString()));
+      }
     }
     if (const Json* rawInput = command.find("input"); rawInput && !rawInput->isNull()) {
       std::vector<pi::ai::ContentBlock> parsed;
@@ -10068,9 +10102,9 @@ class RpcServer {
       if (!detail::parseMediaInputBlocks(*rawInput, &parsed, &parseError)) {
         throw std::runtime_error(parseError);
       }
-      input.insert(input.end(), parsed.begin(), parsed.end());
+      job.input.insert(job.input.end(), parsed.begin(), parsed.end());
     }
-    if (input.empty()) {
+    if (job.input.empty()) {
       throw std::runtime_error("Invalid arguments: 'prompt' or non-empty 'input' is required");
     }
     const std::string modelArg = command.has("model") ? command.stringOr("model")
@@ -10082,7 +10116,8 @@ class RpcServer {
                                    &resolveError)) {
       throw std::runtime_error(resolveError);
     }
-    pi::ai::ImagesOptions options;
+    job.model = *selection.model;
+    pi::ai::ImagesOptions& options = job.imagesOptions;
     if (selection.provider) {
       options.apiKey = selection.provider->apiKey.empty()
                            ? pi::ai::resolveApiKey(*selection.provider)
@@ -10112,26 +10147,25 @@ class RpcServer {
       }
       options.timeoutMs = static_cast<long>(timeout->asDouble());
     }
-    pi::ai::AssistantImages images = pi::ai::generateImages(*selection.model, input, options);
-    if (images.stopReason != pi::ai::StopReason::Stop) {
-      throw std::runtime_error(images.errorMessage.value_or("Image generation failed"));
-    }
-    return pi::ai::assistantImagesToJson(images);
+    return job;
   }
 
-  Json performClassify(const Json& command) {
+  PreparedMediaJob prepareClassify(const Json& command) {
+    PreparedMediaJob job;
+    job.isImage = false;
     Json contextJson = Json::object();
     if (const Json* context = command.find("context"); context && !context->isNull()) {
       if (!context->isObject()) throw std::runtime_error("Invalid arguments: 'context' must be an object");
       contextJson = *context;
     } else {
       for (const char* key : {"state", "images", "questions"}) {
-        if (const Json* value = command.find(key); value && !value->isNull()) contextJson.set(key, *value);
+        if (const Json* value = command.find(key); value && !value->isNull()) {
+          contextJson.set(key, *value);
+        }
       }
     }
-    pi::ai::ClassifierContext context;
     std::string parseError;
-    if (!detail::parseClassifierContextJson(contextJson, &context, &parseError)) {
+    if (!detail::parseClassifierContextJson(contextJson, &job.context, &parseError)) {
       throw std::runtime_error(parseError);
     }
     const std::string modelArg = command.has("model") ? command.stringOr("model")
@@ -10143,7 +10177,8 @@ class RpcServer {
                                    &resolveError)) {
       throw std::runtime_error(resolveError);
     }
-    pi::ai::ClassifierOptions options;
+    job.model = *selection.model;
+    pi::ai::ClassifierOptions& options = job.classifierOptions;
     if (selection.provider) {
       options.apiKey = selection.provider->apiKey.empty()
                            ? pi::ai::resolveApiKey(*selection.provider)
@@ -10156,7 +10191,8 @@ class RpcServer {
         !requestedSession.empty() ? requestedSession
                                   : (session_ ? session_->sessionId() : config_.sessionId);
     if (!sessionId.empty()) options.sessionId = sessionId;
-    if (const Json* temperature = command.find("temperature"); temperature && !temperature->isNull()) {
+    if (const Json* temperature = command.find("temperature");
+        temperature && !temperature->isNull()) {
       if (!temperature->isNumber() || temperature->asDouble() <= 0) {
         throw std::runtime_error("Invalid arguments: 'temperature' must be a positive number");
       }
@@ -10168,165 +10204,308 @@ class RpcServer {
       }
       options.timeoutMs = static_cast<long>(timeout->asDouble());
     }
-    pi::ai::ClassifierResult result = pi::ai::classify(*selection.model, context, options);
+    return job;
+  }
+
+  // Blocking provider call; always invoked on a media worker thread for RPC
+  // requests (or inline for the plugin host bridge).
+  Json executePreparedMediaJob(const PreparedMediaJob& job,
+                               const std::function<bool()>& isCancelled) {
+    if (job.isImage) {
+      pi::ai::ImagesOptions options = job.imagesOptions;
+      options.isCancelled = isCancelled;
+      pi::ai::AssistantImages images = pi::ai::generateImages(job.model, job.input, options);
+      if (images.stopReason != pi::ai::StopReason::Stop) {
+        throw std::runtime_error(images.errorMessage.value_or("Image generation failed"));
+      }
+      return pi::ai::assistantImagesToJson(images);
+    }
+    pi::ai::ClassifierOptions options = job.classifierOptions;
+    options.isCancelled = isCancelled;
+    pi::ai::ClassifierResult result = pi::ai::classify(job.model, job.context, options);
     if (result.stopReason != pi::ai::StopReason::Stop) {
       throw std::runtime_error(result.errorMessage.value_or("Classification failed"));
     }
     return result.toJson();
   }
 
-  void handleGenerateImages(const std::optional<Json>& id, const Json& command) {
+  Json performGenerateImages(const Json& command) {
+    PreparedMediaJob job = prepareGenerateImages(command);
+    return executePreparedMediaJob(job, {});
+  }
+
+  Json performClassify(const Json& command) {
+    PreparedMediaJob job = prepareClassify(command);
+    return executePreparedMediaJob(job, {});
+  }
+
+  Json mediaTaskSnapshotLocked(const MediaTask& task) const {
+    Json out = Json::object();
+    out.set("taskId", task.taskId);
+    out.set("command", task.command);
+    out.set("status", task.status);
+    out.set("async", task.async);
+    if (!task.requestIdText.empty()) out.set("requestId", task.requestIdText);
+    out.set("createdAt", task.createdAt);
+    if (task.startedAt > 0) out.set("startedAt", task.startedAt);
+    if (task.finishedAt > 0) {
+      out.set("finishedAt", task.finishedAt);
+      const int64_t started = task.startedAt > 0 ? task.startedAt : task.createdAt;
+      out.set("durationMs", task.finishedAt - started);
+    }
+    if (task.status == "completed") out.set("result", task.result);
+    if (!task.error.empty()) out.set("error", task.error);
+    return out;
+  }
+
+  Json mediaTaskSnapshot(const std::shared_ptr<MediaTask>& task) {
+    std::lock_guard<std::mutex> lock(mediaMutex_);
+    return mediaTaskSnapshotLocked(*task);
+  }
+
+  std::shared_ptr<MediaTask> createMediaTask(const std::string& commandName,
+                                             const std::optional<Json>& id,
+                                             PreparedMediaJob prepared, bool asyncMode,
+                                             bool emitProgress) {
+    auto task = std::make_shared<MediaTask>();
+    task->command = commandName;
+    task->requestId = id;
+    if (id) task->requestIdText = id->isString() ? id->asString() : id->dump();
+    task->async = asyncMode;
+    task->emitEvents = emitProgress;
+    task->prepared = std::move(prepared);
+    std::lock_guard<std::mutex> lock(mediaMutex_);
+    task->taskId = "media-" + std::to_string(nextMediaTaskId_++);
+    task->createdAt = nowMs();
+    // Bound memory/result retention: evict the oldest finished task once the
+    // registry reaches the cap. Running/queued tasks are never evicted.
+    constexpr size_t kMaxRetainedMediaTasks = 32;
+    while (mediaTasks_.size() >= kMaxRetainedMediaTasks) {
+      auto oldest = mediaTasks_.end();
+      for (auto it = mediaTasks_.begin(); it != mediaTasks_.end(); ++it) {
+        const std::string& status = it->second->status;
+        if (status == "queued" || status == "running") continue;
+        if (oldest == mediaTasks_.end() ||
+            it->second->createdAt < oldest->second->createdAt) {
+          oldest = it;
+        }
+      }
+      if (oldest == mediaTasks_.end()) break;
+      mediaTasks_.erase(oldest);
+    }
+    mediaTasks_[task->taskId] = task;
+    ++activeMediaCount_;
+    return task;
+  }
+
+  std::shared_ptr<MediaTask> findMediaTask(const Json& command) {
+    const std::string taskId = command.stringOr("taskId");
+    const std::string requestId = command.stringOr("requestId");
+    std::lock_guard<std::mutex> lock(mediaMutex_);
+    if (!taskId.empty()) {
+      auto it = mediaTasks_.find(taskId);
+      return it == mediaTasks_.end() ? nullptr : it->second;
+    }
+    if (!requestId.empty()) {
+      std::shared_ptr<MediaTask> found;
+      for (const auto& kv : mediaTasks_) {
+        if (kv.second->requestIdText == requestId) {
+          if (!found || kv.second->createdAt >= found->createdAt) found = kv.second;
+        }
+      }
+      return found;
+    }
+    return nullptr;
+  }
+
+  void emitMediaTaskUpdate(const std::shared_ptr<MediaTask>& task) {
+    Json event;
+    {
+      std::lock_guard<std::mutex> lock(mediaMutex_);
+      if (!task->async && !task->emitEvents) return;
+      event = mediaTaskSnapshotLocked(*task);
+    }
+    event.set("type", "media_task_update");
+    emitLine(event);
+  }
+
+  void completeMediaTask(const std::shared_ptr<MediaTask>& task) {
+    const Json snapshot = mediaTaskSnapshot(task);
+    const std::string status = snapshot.stringOr("status");
+    const bool eventsEnabled = task->async || task->emitEvents;
+    if (eventsEnabled) {
+      Json event = snapshot;
+      event.set("type", "media_task_update");
+      emitLine(event);
+    }
+    if (!task->async) {
+      if (status == "completed") {
+        const Json* result = snapshot.find("result");
+        emitSuccess(task->requestId, task->command, result);
+      } else {
+        std::string message = snapshot.stringOr("error");
+        if (message.empty()) {
+          message = status == "cancelled" ? "Request cancelled" : "Media request failed";
+        }
+        emitError(task->requestId, task->command, message);
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(mediaMutex_);
+      --activeMediaCount_;
+    }
+    mediaCv_.notify_all();
+  }
+
+  void runMediaTask(std::shared_ptr<MediaTask> task) {
+    bool startCancelled = false;
+    {
+      std::lock_guard<std::mutex> lock(mediaMutex_);
+      if (task->cancel->isCancelled()) {
+        task->status = "cancelled";
+        task->error = "Request cancelled";
+        task->finishedAt = nowMs();
+        startCancelled = true;
+      } else {
+        task->status = "running";
+        task->startedAt = nowMs();
+      }
+    }
+    if (startCancelled) {
+      completeMediaTask(task);
+      return;
+    }
+    emitMediaTaskUpdate(task);
+    Json result;
+    std::string error;
+    bool cancelled = false;
     try {
-      std::vector<pi::ai::ContentBlock> input;
-      if (const Json* prompt = command.find("prompt"); prompt && !prompt->isNull()) {
-        if (!prompt->isString()) {
-          emitError(id, "generate_images", "Invalid arguments: 'prompt' must be a string");
-          return;
-        }
-        if (!prompt->asString().empty()) {
-          input.push_back(pi::ai::ContentBlock::makeText(prompt->asString()));
-        }
+      result = executePreparedMediaJob(task->prepared,
+                                       [task]() { return task->cancel->isCancelled(); });
+      if (task->cancel->isCancelled()) cancelled = true;
+    } catch (const std::exception& err) {
+      if (task->cancel->isCancelled()) {
+        cancelled = true;
+      } else {
+        error = err.what();
       }
-      if (const Json* rawInput = command.find("input"); rawInput && !rawInput->isNull()) {
-        std::vector<pi::ai::ContentBlock> parsed;
-        std::string parseError;
-        if (!detail::parseMediaInputBlocks(*rawInput, &parsed, &parseError)) {
-          emitError(id, "generate_images", parseError);
-          return;
-        }
-        input.insert(input.end(), parsed.begin(), parsed.end());
+    }
+    {
+      std::lock_guard<std::mutex> lock(mediaMutex_);
+      task->finishedAt = nowMs();
+      if (cancelled) {
+        task->status = "cancelled";
+        task->error = "Request cancelled";
+      } else if (!error.empty()) {
+        task->status = "failed";
+        task->error = error;
+      } else {
+        task->status = "completed";
+        task->result = std::move(result);
       }
-      if (input.empty()) {
-        emitError(id, "generate_images", "Invalid arguments: 'prompt' or non-empty 'input' is required");
-        return;
-      }
-      const std::string modelArg = command.has("model") ? command.stringOr("model")
-                                                         : command.stringOr("modelId");
-      detail::ResolvedMediaModel selection;
-      std::string resolveError;
-      if (!detail::resolveMediaModel(config_.registry, config_.disabledProviders, "image",
-                                     command.stringOr("provider"), modelArg, &selection,
-                                     &resolveError)) {
-        emitError(id, "generate_images", resolveError);
-        return;
-      }
-      pi::ai::ImagesOptions options;
-      if (selection.provider) {
-        options.apiKey = selection.provider->apiKey.empty()
-                             ? pi::ai::resolveApiKey(*selection.provider)
-                             : selection.provider->apiKey;
-        options.headers = detail::mediaProviderHeaders(*selection.provider);
-      }
-      if (const Json* aspect = command.find("aspectRatio"); aspect && aspect->isString() &&
-                                                               !aspect->asString().empty()) {
-        options.aspectRatio = aspect->asString();
-      }
-      if (const Json* size = command.find("size"); size && size->isString() &&
-                                                       !size->asString().empty()) {
-        options.size = size->asString();
-      }
-      const std::string requestedSession = command.stringOr("sessionId");
-      const std::string sessionId =
-          !requestedSession.empty() ? requestedSession
-                                    : (session_ ? session_->sessionId() : config_.sessionId);
-      if (!sessionId.empty()) options.sessionId = sessionId;
-      if (const Json* metadata = command.find("metadata"); metadata && !metadata->isNull()) {
-        if (!metadata->isObject()) {
-          emitError(id, "generate_images", "Invalid arguments: 'metadata' must be an object");
-          return;
-        }
-        options.metadata = *metadata;
-      }
-      if (const Json* timeout = command.find("timeoutMs"); timeout && !timeout->isNull()) {
-        if (!timeout->isNumber() || timeout->asDouble() <= 0) {
-          emitError(id, "generate_images", "Invalid arguments: 'timeoutMs' must be a positive number");
-          return;
-        }
-        options.timeoutMs = static_cast<long>(timeout->asDouble());
-      }
-      pi::ai::AssistantImages images = pi::ai::generateImages(*selection.model, input, options);
-      if (images.stopReason != pi::ai::StopReason::Stop) {
-        emitError(id, "generate_images",
-                  images.errorMessage.value_or("Image generation failed"));
-        return;
-      }
-      Json data = pi::ai::assistantImagesToJson(images);
-      emitSuccess(id, "generate_images", &data);
+    }
+    completeMediaTask(task);
+  }
+
+  void submitMediaTask(const std::shared_ptr<MediaTask>& task, const std::optional<Json>& id) {
+    if (task->async) {
+      Json data = mediaTaskSnapshot(task);
+      emitSuccess(id, task->command, &data);
+    }
+    try {
+      std::thread([this, task]() { runMediaTask(task); }).detach();
     } catch (const std::exception& error) {
-      emitError(id, "generate_images", error.what());
+      {
+        std::lock_guard<std::mutex> lock(mediaMutex_);
+        task->status = "failed";
+        task->error = std::string("Failed to start media worker: ") + error.what();
+        task->finishedAt = nowMs();
+      }
+      completeMediaTask(task);
     }
   }
 
-  void handleClassify(const std::optional<Json>& id, const Json& command) {
-    try {
-      Json contextJson = Json::object();
-      if (const Json* context = command.find("context"); context && !context->isNull()) {
-        if (!context->isObject()) {
-          emitError(id, "classify", "Invalid arguments: 'context' must be an object");
-          return;
-        }
-        contextJson = *context;
-      } else {
-        for (const char* key : {"state", "images", "questions"}) {
-          if (const Json* value = command.find(key); value && !value->isNull()) {
-            contextJson.set(key, *value);
-          }
-        }
+  void shutdownMediaTasks() {
+    {
+      std::lock_guard<std::mutex> lock(mediaMutex_);
+      for (auto& kv : mediaTasks_) {
+        const std::string& status = kv.second->status;
+        if (status == "queued" || status == "running") kv.second->cancel->cancel();
       }
-      pi::ai::ClassifierContext context;
-      std::string parseError;
-      if (!detail::parseClassifierContextJson(contextJson, &context, &parseError)) {
-        emitError(id, "classify", parseError);
-        return;
-      }
-      const std::string modelArg = command.has("model") ? command.stringOr("model")
-                                                         : command.stringOr("modelId");
-      detail::ResolvedMediaModel selection;
-      std::string resolveError;
-      if (!detail::resolveMediaModel(config_.registry, config_.disabledProviders, "classifier",
-                                     command.stringOr("provider"), modelArg, &selection,
-                                     &resolveError)) {
-        emitError(id, "classify", resolveError);
-        return;
-      }
-      pi::ai::ClassifierOptions options;
-      if (selection.provider) {
-        options.apiKey = selection.provider->apiKey.empty()
-                             ? pi::ai::resolveApiKey(*selection.provider)
-                             : selection.provider->apiKey;
-        options.headers = detail::mediaProviderHeaders(*selection.provider);
-        options.env = selection.provider->env;
-      }
-      const std::string requestedSession = command.stringOr("sessionId");
-      const std::string sessionId =
-          !requestedSession.empty() ? requestedSession
-                                    : (session_ ? session_->sessionId() : config_.sessionId);
-      if (!sessionId.empty()) options.sessionId = sessionId;
-      if (const Json* temperature = command.find("temperature");
-          temperature && !temperature->isNull()) {
-        if (!temperature->isNumber() || temperature->asDouble() <= 0) {
-          emitError(id, "classify", "Invalid arguments: 'temperature' must be a positive number");
-          return;
-        }
-        options.temperature = temperature->asDouble();
-      }
-      if (const Json* timeout = command.find("timeoutMs"); timeout && !timeout->isNull()) {
-        if (!timeout->isNumber() || timeout->asDouble() <= 0) {
-          emitError(id, "classify", "Invalid arguments: 'timeoutMs' must be a positive number");
-          return;
-        }
-        options.timeoutMs = static_cast<long>(timeout->asDouble());
-      }
-      pi::ai::ClassifierResult result = pi::ai::classify(*selection.model, context, options);
-      if (result.stopReason != pi::ai::StopReason::Stop) {
-        emitError(id, "classify", result.errorMessage.value_or("Classification failed"));
-        return;
-      }
-      Json data = result.toJson();
-      emitSuccess(id, "classify", &data);
-    } catch (const std::exception& error) {
-      emitError(id, "classify", error.what());
     }
+    std::unique_lock<std::mutex> lock(mediaMutex_);
+    mediaCv_.wait(lock, [this]() { return activeMediaCount_ == 0; });
+  }
+
+  void handleMediaRequest(const std::string& commandName, const std::optional<Json>& id,
+                          const Json& command) {
+    bool asyncMode = false;
+    bool progress = false;
+    if (const Json* value = command.find("async"); value && !value->isNull()) {
+      if (!value->isBool()) {
+        emitError(id, commandName, "Invalid arguments: 'async' must be a boolean");
+        return;
+      }
+      asyncMode = value->asBool();
+    }
+    if (const Json* value = command.find("progress"); value && !value->isNull()) {
+      if (!value->isBool()) {
+        emitError(id, commandName, "Invalid arguments: 'progress' must be a boolean");
+        return;
+      }
+      progress = value->asBool();
+    }
+    PreparedMediaJob job;
+    try {
+      job = commandName == "generate_images" ? prepareGenerateImages(command)
+                                             : prepareClassify(command);
+    } catch (const std::exception& error) {
+      emitError(id, commandName, error.what());
+      return;
+    }
+    auto task = createMediaTask(commandName, id, std::move(job), asyncMode, progress);
+    submitMediaTask(task, id);
+  }
+
+  void handleGenerateImages(const std::optional<Json>& id, const Json& command) {
+    handleMediaRequest("generate_images", id, command);
+  }
+
+  void handleClassify(const std::optional<Json>& id, const Json& command) {
+    handleMediaRequest("classify", id, command);
+  }
+
+  void handleGetMediaTask(const std::optional<Json>& id, const Json& command) {
+    auto task = findMediaTask(command);
+    if (!task) {
+      emitError(id, "get_media_task", "Media task not found");
+      return;
+    }
+    Json data = mediaTaskSnapshot(task);
+    emitSuccess(id, "get_media_task", &data);
+  }
+
+  void handleCancelMedia(const std::optional<Json>& id, const Json& command) {
+    auto task = findMediaTask(command);
+    if (!task) {
+      emitError(id, "cancel_media", "Media task not found");
+      return;
+    }
+    bool active = false;
+    std::string status;
+    {
+      std::lock_guard<std::mutex> lock(mediaMutex_);
+      status = task->status;
+      if (status == "queued" || status == "running") {
+        task->cancel->cancel();
+        active = true;
+      }
+    }
+    Json data = Json::object();
+    data.set("taskId", task->taskId);
+    data.set("cancelled", active);
+    data.set("status", active ? "cancelling" : status);
+    emitSuccess(id, "cancel_media", &data);
   }
 
   void handleBash(const std::optional<Json>& id, const Json& command) {
@@ -10902,6 +11081,11 @@ class RpcServer {
   std::condition_variable bashCv_;
   std::vector<std::shared_ptr<CancelToken>> bashCancels_;
   int activeBashCount_ = 0;
+  std::mutex mediaMutex_;
+  std::condition_variable mediaCv_;
+  std::map<std::string, std::shared_ptr<MediaTask>> mediaTasks_;
+  int64_t nextMediaTaskId_ = 1;
+  int activeMediaCount_ = 0;
   bool systemMessageEmitted_ = false;
   bool systemMessageInTranscript_ = false;
   bool systemEmittedThisRun_ = false;

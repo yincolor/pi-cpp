@@ -48,7 +48,7 @@ cmake --build build -j
 
 | 领域 | 能力 | 文档 |
 | --- | --- | --- |
-| 执行模式 | RPC（主入口，61 个命令 + `extension_ui_response`）、TUI（经 RPC 子进程）、print/text、JSON 事件流 | [`rpc-conformance.md`](docs/rpc-conformance.md)、[`tui.md`](docs/tui.md) |
+| 执行模式 | RPC（主入口，63 个命令 + `extension_ui_response`）、TUI（经 RPC 子进程）、print/text、JSON 事件流 | [`rpc-conformance.md`](docs/rpc-conformance.md)、[`tui.md`](docs/tui.md) |
 | Agent 内核 | steering/follow-up 双循环、并行与嵌套工具调用、取消、重试、压缩/分支摘要、run limits、工具输出 schema 与重试、生命周期钩子 | [`architecture.md`](docs/architecture.md)、[`compaction.md`](docs/compaction.md)、[`retry.md`](docs/retry.md)、[`run-limits.md`](docs/run-limits.md) |
 | 工具系统 | 内置 `read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`；`codemode`、`tool_search`；媒体工具 `generate_images`/`classify`（按模型配置注册）；MCP 工具 `mcp__<server>__<tool>`；插件工具；随包分发 `rg`/`fd` | [`search-backends.md`](docs/search-backends.md)、[`tool-search.md`](docs/tool-search.md)、[`tool-validation.md`](docs/tool-validation.md)、[`media-tools.md`](docs/media-tools.md)、[`edit-and-paths.md`](docs/edit-and-paths.md) |
 | Provider 与 AI | 内嵌模型目录（44 provider）、`models.json` 覆盖、`update models`、多协议流式适配、OAuth/API key/命令凭据、身份 UA、图像与分类模型 | [`auth.md`](docs/auth.md)、[`bedrock.md`](docs/bedrock.md)、[`image-processing.md`](docs/image-processing.md) |
@@ -63,14 +63,14 @@ cmake --build build -j
 
 ### 对外 API 一览
 
-**RPC 命令**（`--mode rpc`，61 个；另接受 `extension_ui_response` 响应）
+**RPC 命令**（`--mode rpc`，63 个；另接受 `extension_ui_response` 响应）
 
 - 状态与配置：`get_state`、`get_ui_settings`、`get_plugins`、`get_messages`、`update_settings`、`reload`
 - 对话与队列：`prompt`、`steer`、`follow_up`、`abort`、`clear_queue`、`set_steering_mode`、`set_follow_up_mode`
 - 模型与思考：`set_model`、`cycle_model`、`get_available_models`、`set_thinking_level`、`cycle_thinking_level`、`get_available_thinking_levels`
 - 会话与树：`switch_session`、`import_session`、`new_session`、`get_session_stats`、`get_entries`、`get_tree`、`switch_leaf`、`set_session_name`、`set_label`、`get_last_assistant_text`、`fork`、`clone`、`get_fork_messages`、`compact`、`set_auto_compaction`、`set_auto_retry`、`abort_retry`
 - 导出/分享/诊断：`export_html`、`share_session`、`create_bug_report`、`get_trust_status`、`set_project_trust`、`get_cache_warming_status`
-- 工具与媒体：`bash`、`abort_bash`、`generate_images`、`classify`、`get_commands`、`get_shortcuts`、`invoke_shortcut`、`get_mcp_status`
+- 工具与媒体：`bash`、`abort_bash`、`generate_images`、`classify`、`get_media_task`、`cancel_media`、`get_commands`、`get_shortcuts`、`invoke_shortcut`、`get_mcp_status`
 - 插件 UI/渲染/补全钩子：`render_message`、`render_entry`、`render_tool`、`transform_markdown`、`autocomplete_get`、`autocomplete_apply`、`terminal_input`、`render_editor`、`editor_input`、`custom_ui_input`、`custom_ui_cancel`
 
 事件流包含流式消息/工具/Agent 事件、命令响应、`extension_ui_request` 及压缩/重载等事件；协议与夹具见
@@ -169,6 +169,8 @@ cmake --preset release && cmake --build build-release -j
 | [`docs/architecture.md`](docs/architecture.md) | 模块划分、职责、依赖与调用关系、线程与存储模型 |
 | [`docs/scope.md`](docs/scope.md) | 定位、L0–L3 范围边界与变更规则 |
 | [`docs/capabilities.md`](docs/capabilities.md) | 能力现状、自动化覆盖与已知限制 |
+| [`docs/plugin-protocol-extensions.md`](docs/plugin-protocol-extensions.md) | 插件协议扩展评估与设计（P2；当前无明确需求，暂不实现） |
+| [`docs/performance-baseline.md`](docs/performance-baseline.md) | 性能与体积基线（环境、基准数据、复现方式） |
 | [`docs/api-reference.md`](docs/api-reference.md) | 对外 API 清单（RPC/CLI/斜杠命令/工具/插件/环境变量/SDK，适合分发） |
 | [`docs/sdk.md`](docs/sdk.md) | C++ SDK 公开头、静态库与嵌入方式 |
 | [`docs/plugins.md`](docs/plugins.md) | 插件机制、目录/文件约定、配置、编写流程、生命周期、诊断 |

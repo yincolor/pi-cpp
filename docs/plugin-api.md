@@ -369,8 +369,9 @@
 | `generateImages(model, request, options?)` | `model` 为 `list("image")` 模型对象；`request`：`{prompt?, input?}`（`input` 为内容块数组，`prompt` 转文本块）；`options?` 透传（如 `aspectRatio`、`size`、`timeoutMs`、`metadata`） | `Promise<ImageResult>` | 异步；`model` 必须含字符串 `provider`/`id`，否则立即 reject；错误结果以 `{stopReason:"error", errorMessage, output:[]}` 返回（网络/参数错误会 reject） |
 | `classify(model, context, options?)` | `model` 为 `list("classifier")` 模型对象；`context`：`{state?, images?, questions}`；`options?` 透传（`temperature`、`timeoutMs` 等） | `Promise<ClassifierResult>` | 异步；`model` 校验同上；错误结果 `{stopReason:"error", errorMessage, answers:{}}` |
 
-限制：模型对象来自快照，过期/未启用模型可能在宿主返回错误；`generateImages`/`classify` 在宿主主
-线程同步执行核心调用（可能阻塞 RPC 命令循环）；无取消参数。
+限制：模型对象来自快照，过期/未启用模型可能在宿主返回错误；插件桥的 `generateImages`/`classify`
+仍在宿主命令线程内同步执行核心调用（`Promise` 在桥接返回后结算）；无取消参数。RPC 命令
+`generate_images`/`classify` 走独立媒体 worker 并支持任务/事件/取消，见 [`media-tools.md`](media-tools.md)。
 
 ### 3.7 `ctx.executeTool(name, args?, options?)`
 
@@ -531,6 +532,9 @@
   `autocomplete_get`/`autocomplete_apply`/`terminal_input`/`render_editor`/`editor_input`/
   `custom_ui_input`/`custom_ui_cancel` 仅为协议形状保留；pi-cpp 不提供插件的自定义渲染/补全/编辑器
   钩子，这些命令返回确定性默认值（见 [`api-reference.md`](api-reference.md) §1.2）。
+
+扩展方向（渲染/编辑器/虚拟模型/子进程句柄/worker/插件间通信）的需求评估与设计草案见
+[`plugin-protocol-extensions.md`](plugin-protocol-extensions.md)；当前无明确需求，插件 API 保持 v0.2。
 
 ## 7. 源码位置索引
 
