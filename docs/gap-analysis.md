@@ -2,7 +2,7 @@
 
 > 基线：pi-cpp 为 C++17 重实现，行为基准 `tmp/pi-1.11.0` / `tmp/pi-1.12.0`（pi-agent）。当前构建无告警、
 > `ctest` 23 项（2027-01-01 起，含 keybindings、rpc_conformance、rpc_upstream_parity、evals、mock_remote_mcp 等）、`rpc_test.py` 全绿（PTY 环境下）、QuickJS 扩展
-> examples 70/70 event_errors=0、静态导出审计 0 missing。阶段1（2026-12-31）已完成 E4 发布物、
+> examples 70/70 加载通过（`smoke_pi_examples.py` 报告 1 个预期 `setTheme` 报错——pi-cpp 不支持主题运行时）、静态导出审计 0 missing。阶段1（2026-12-31）已完成 E4 发布物、
 > E3 终端协议自动矩阵/验收清单、E2/E6 `--dry-run` 流程（真实凭据与真机验收待外部条件）。
 > 阶段3A（2026-12-31）新增 [acceptance-runbook.md](acceptance-runbook.md)：补齐 E2/E3/E4/E6
 > 凭据/平台矩阵、执行命令与验收记录模板；`real_provider_e2e.py` 增加 `--agent-dir` 与 OAuth
@@ -111,4 +111,7 @@
 
 主题运行时子系统（插件/扩展修改主题直接抛错崩溃，用户 m08786）、ACP、PowerShell、MCPApps UI、pi-rust native 扩展协议、
 TUI 真 overlay/坐标焦点/完整主题组件库/富编辑器、
-自研 pi-package 资源包格式与自研远程市场（改为复用原版）。
+自研 pi-package 资源包格式与自研远程市场（改为复用原版）；
+`@earendil-works/chord` 跨进程对象运行时（仅占位抛 `ERR_PI_UNSUPPORTED`）、`pi-durable` 原生持久化引擎与
+`pi-telemetry` 原生 metrics 引擎（维持虚拟导出/存储 shim）（2027-01-01 定案）；全量迁移 Node + 每插件 `vm` +
+预编译内置 JS 扩展 + 删除 QuickJS 的整体改造（2027-01-02 定案）。

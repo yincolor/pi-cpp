@@ -165,7 +165,7 @@ docs/                        各模块行为、协议与验收文档
 ## 测试与验收
 
 - 完整回归：`ctest --test-dir build --output-on-failure -j$(nproc)`，共 **23 项**（core/catalog/config/agent/tools/session/sse/js_*/keybindings/ts_strip/pi_ext/js_runtime/ai_mock_sse/evals/models_refresh/smoke_pi_examples/audit_pi_ext_exports/rpc/rpc_conformance/rpc_upstream_parity/mock_remote_mcp_protocol/mock_remote_mcp）；其中 `smoke_pi_examples`/`audit_pi_ext_exports` 依赖本地 `tmp/` 上游源码条件注册，CI 环境注册 21 项。
-- 开发构建可直接使用 `CMakePresets.json`（`cmake --preset dev|release|ci`）。
+- 开发构建可直接使用 `CMakePresets.json`（`cmake --preset dev|release|ci|sanitizer|coverage`；`ci` 为本地 Release 基线，CI job 不使用 preset）。
 - RPC/PTY 集成：`python3 tests/rpc_test.py build/pi-cpp`。
 - 离线 RPC 基线对比：`python3 scripts/compare_rpc.py --baseline tests/fixtures/rpc-baseline/default.json --pi-cpp-bin ./build/pi-cpp`。
 - CI 矩阵与跨平台说明：[`docs/ci.md`](docs/ci.md)。

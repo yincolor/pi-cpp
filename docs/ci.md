@@ -4,7 +4,7 @@ pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.gith
 
 当前状态（2026-12-31）：GitHub Actions CI 已全部通过——`linux` 全量 `ctest` 15/15、
 `windows` MSVC portable + 便携 ZIP 校验、`package-debian12` 全量 `ctest` 15/15 与 deb/rpm/tar 打包冒烟。
-**2027-01-01 增补（待 CI 首跑确认）**：测试全集 23 项（CI 环境注册 21 项，`smoke_pi_examples`/`audit_pi_ext_exports` 依赖本地 `tmp/` 上游源码仅本地注册；新增 `catalog`/`config`/`evals`/
+**2027-01-01 增补（2027-01-02 CI 首跑已全部成功，用户确认）**：测试全集 23 项（CI 环境注册 21 项，`smoke_pi_examples`/`audit_pi_ext_exports` 依赖本地 `tmp/` 上游源码仅本地注册；新增 `catalog`/`config`/`evals`/
 `models_refresh`/`mock_remote_mcp_protocol`/`mock_remote_mcp`/`audit_pi_ext_exports`/
 `smoke_pi_examples`），并新增三个 job：
 - `sanitizer`：ASan+UBSan 构建（`-DPI_CPP_SANITIZE=address,undefined`）+ portable 测试集（60 分钟上限）。

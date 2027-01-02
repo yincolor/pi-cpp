@@ -21,7 +21,7 @@
   5. **P4 可选加固**：macOS/Windows Terminal 实机终端验收、更大规模上游 parity fixtures、长时间稳定性/性能测试；每次改动同步文档并追加 `Done.md`。
 - **完成定义**：每个后续改动通过构建/测试（无告警；`ctest` 全绿，环境受限时在 CI 复跑并记录）、更新 `docs/parity-status-2026-12-29.md` §2/§4/§6，追加 `Done.md`，并按需同步 `ToDo.md`/`GAPS.md`/`README.md`/`CHANGELOG.md`；`Goal.md` 保持不变。
 
-## 上一状态（2027-01-01：chord 占位诊断落地 + durable/telemetry 范围定案）
+## 状态（2027-01-01：chord 占位诊断落地 + durable/telemetry 范围定案）
 
 - **已完成（本轮，2027-01-01）**：按用户确认落实扩展兼容定案：
   - `@earendil-works/chord`（含旧别名 `@mariozechner/chord`）全部公开子路径注册为 QuickJS 占位虚拟模块，导入即抛出 `ERR_PI_UNSUPPORTED`（带 `api`/`packageName`/`hint` 与 `--extension-runtime node` 回退提示），不再报模糊的 `Cannot find module`；不实现 chord 跨进程对象运行时。
@@ -32,7 +32,7 @@
 - **仍暂缓**：待办二 模型目录按需加载（收益递减，需接受 `ModelRegistry` 指针稳定性改造后重启）；真实 provider/OAuth/MCP 实机验收；marketplace/远程自更新/Homebrew/npm；macOS CI/安装包、Windows 原生扩展运行时。
 - **下一步计划**：先让本次 chord 占位改动经过 CI 复核；随后确认是否有真实扩展依赖 chord/durable/telemetry，若出现真实使用再按实际导出做最小兼容桥接；否则维持当前边界，按用户需求推进长尾兼容或外部环境验收（详见 `docs/parity-status-2026-12-29.md` §6）。
 
-## 最新状态（2027-01-01：内存重构收口 + 死锁修复 + crash-log + SDK 导出 + 测试扩容；后续待办见下）
+## 状态（2027-01-01：内存重构收口 + 死锁修复 + crash-log + SDK 导出 + 测试扩容；后续待办见下）
 
 > 详细实施记录见 [`docs/parity-status-2026-12-29.md`](docs/parity-status-2026-12-29.md) 顶部
 > 「2027-01-01」两条实施记录；文档已同步（README/ci/install/sdk/auth/extension-events/
@@ -63,7 +63,7 @@
 - **环境限制注记**：本地容器 `/dev` 被 tmpfs 覆盖（`rpc` 的 PTY 用例不可用，`ctest -LE pty`）；
   `pi_ext` 需正常证书环境；代理环境下 CTest 已内置 `NO_PROXY=127.0.0.1,localhost`。
 
-## 最新状态（2026-12-31 最终收口：CI 全绿 + mock-remote-mcp 验收）
+## 状态（2026-12-31 最终收口：CI 全绿 + mock-remote-mcp 验收）
 
 - **GitHub Actions 全绿**：`linux` 全量 `ctest` 15/15、`windows` MSVC portable + 便携 ZIP、`package-debian12` 全量 `ctest` 15/15 + deb/rpm/tar 打包冒烟全部通过；`release` 按 `v*` tag 触发。
 - **CI 修复**：清理 Windows MSVC 编译错误/告警（`config_cli` `_fileno(stdin)` 头文件、变量遮蔽/类型收窄/未使用变量/返回类型/隐藏虚函数、OpenSSL deprecated 抑制、FTXUI `/wd4005`、simdjson SYSTEM include、image.cpp pragma）；Debian job 增加 `nodejs`；`test_extension_prompt_order` MockHandler 对 `EXT_ORDER_BASE` 延迟首轮响应消除 slow-runner 时序竞态；`compare_rpc.py --baseline` 用隔离临时 profile 并处理 abort 场景。
@@ -121,7 +121,7 @@
 - **遗留**：真实 provider 凭据（E2）、真实 MCP/OAuth（E6）、真实终端/macOS/Windows（E3）、
   Windows runner ZIP（E4）需外部条件；本轮改动未提交。
 
-## 最新状态（2026-12-31 阶段 2：P1 / P2 / X7 / X8 可行子集）
+## 状态（2026-12-31 阶段 2：P1 / P2 / X7 / X8 可行子集）
 
 - **P1**：`StreamRequest` 增加 `debug` 与请求级 `onPayload`；`pi-messages` 请求在 `debug` 时追加
   `?debug=1`，请求前对组装 payload 调用 `onPayload`（返回 `nullopt` 保持原值）；mock HTTP 与单测覆盖。
@@ -139,7 +139,7 @@
 - **遗留**：完整 worker IPC/Cloudflare 沙箱、T6/S10、真实凭据/终端/平台实机验收（外部条件）。
   本轮改动未提交。
 
-## 最新状态（2026-12-31 阶段 1：E4 发布物 / E3 终端矩阵 / E2·E6 dry-run）
+## 状态（2026-12-31 阶段 1：E4 发布物 / E3 终端矩阵 / E2·E6 dry-run）
 
 - **E4 发布物**：`CMakeLists.txt` Linux CPack 生成 `DEB;RPM;TGZ`、Windows `ZIP`；`ci.yml` 增加 Windows
   便携 ZIP 生成/校验、Debian 12 通用 tar 解压校验、release 汇总双平台产物。本地 `cpack -G TGZ` 验证
@@ -160,7 +160,7 @@
 - **遗留**：Windows CI 首次实际运行与 ZIP 产物确认、真实 terminal/Windows/macOS 人工验收、真实
   provider/MCP/OAuth 凭据验收。本轮改动未提交。
 
-## 最新状态（2026-12-31 阶段 0：macOS arm64 fd/rg + CentOS Stream 9 RPM 验证）
+## 状态（2026-12-31 阶段 0：macOS arm64 fd/rg + CentOS Stream 9 RPM 验证）
 
 - **macOS arm64 内置搜索工具**：`third_party/{fd,ripgrep}/bin/macos-aarch64/` 已纳入仓库；CMake 按
   `Darwin`/`arm64` 复制到 `libexec/pi-cpp/bin/` 并随安装包分发；文档与 CI 说明同步。
@@ -178,7 +178,7 @@
   产生测试间污染，清理后通过，非代码回归。）
 - **文档**：更新 `docs/install.md`、`docs/ci.md`；`Done.md` 追加阶段 0 记录。未提交。
 
-## 最新状态（2026-12-30 晚 内置 fd/ripgrep 集成）
+## 状态（2026-12-30 晚 内置 fd/ripgrep 集成）
 
 已将 `tmp/` 的 `fd` 10.5.2 / `ripgrep` 16.0.0 预编译文件按 `third_party/{fd,ripgrep}/bin/<os>-<arch>/`
 vendored 进仓库（Linux/Windows x86_64 + aarch64），附许可证与 VERSION。`CMakeLists.txt` 构建时复制到
@@ -191,14 +191,14 @@ vendored 进仓库（Linux/Windows x86_64 + aarch64），附许可证与 VERSION
 本地 CPack DEB 包含 `/usr/libexec/pi-cpp/bin/{fd,rg}` 及许可证，`Depends` 不含 ripgrep/fd。macOS 仍回退外部工具；Windows CI 不含 POSIX tools 测试。
 本轮改动未提交。
 
-## 最新状态（2026-12-30 晚 批次 P3：grep/find 改用 ripgrep/fd）
+## 状态（2026-12-30 晚 批次 P3：grep/find 改用 ripgrep/fd）
 
 已完成 `P3`：`grep`/`find` 与上游一致直接调用外部 `ripgrep`（`rg`）与 `fd`（兼容 `fdfind`），
 移除 mtgrep/fnd 原生后端构建与内置回退；同步更新测试、`docs/search-backends.md`、安装/CI 文档与工作流。
 验证：`cmake --build build -j$(nproc)` 成功；`pi-cpp-test-tools` 通过；`ctest -R 'tools|core'` 2/2 通过。
 缺少 `rg`/`fd` 时当前不自动下载（上游有下载器）；Windows 仅静态编译路径，未实机验证。本轮改动未提交。
 
-## 最新状态（2026-12-30 下午 批次 J：`A3` prompt cache warming + `S6` notices + `A6` billing/Radius）
+## 状态（2026-12-30 下午 批次 J：`A3` prompt cache warming + `S6` notices + `A6` billing/Radius）
 
 批次顺序 **G → H → I → J**；本轮完成批次 J（`A3` / `S6` / `A6`，按上游实际范围，不做不存在的 provider composer）。
 
@@ -245,7 +245,7 @@ vendored 进仓库（Linux/Windows x86_64 + aarch64），附许可证与 VERSION
   剩余真实终端/Windows 实机与真实凭据验收；其余详见 `docs/parity-status-2026-12-29.md` §6。
 - **未提交**：本轮与此前所有批次的改动均**未提交**（用户要求直接改、不提交）。
 
-## 最新状态（2026-12-29 晚 批次 G：`X11` enum/namespace 代码生成 + `E1` 基线可复现）
+## 状态（2026-12-29 晚 批次 G：`X11` enum/namespace 代码生成 + `E1` 基线可复现）
 
 批次顺序由用户确认为 **G → H → I → J**；本轮完成批次 G（`X11` + `E1`）。
 
@@ -288,7 +288,7 @@ vendored 进仓库（Linux/Windows x86_64 + aarch64），附许可证与 VERSION
   `T4`（`/bug` consent → 可选 transcript → 可选 LLM 摘要 → **本地 zip 导出**，**不做上传服务**）。
 - **未提交**：本轮改动与此前批次的改动均**未提交**（用户要求直接改、不提交）。
 
-## 最新状态（2026-12-29 晚 批次 H：`T5` `/scoped-models` 交互子集 + `T2` 图片粘贴 + `T4` `/bug` 流程）
+## 状态（2026-12-29 晚 批次 H：`T5` `/scoped-models` 交互子集 + `T2` 图片粘贴 + `T4` `/bug` 流程）
 
 批次顺序 **G → H → I → J**；本轮完成批次 H（`T5` / `T2` / `T4`）。
 
@@ -321,7 +321,7 @@ vendored 进仓库（Linux/Windows x86_64 + aarch64），附许可证与 VERSION
   `A4`（独立 `usage` 汇总模型）；`T6`+`S10`（CHANGELOG）按用户决定暂缓。
 - **未提交**：本轮与此前所有批次的改动均**未提交**（用户要求直接改、不提交）。
 
-## 最新状态（2026-12-30 上午 批次 I：`S9` `/share` 目标分支 + `C3` `pi config` + `A4` usage 汇总模型）
+## 状态（2026-12-30 上午 批次 I：`S9` `/share` 目标分支 + `C3` `pi config` + `A4` usage 汇总模型）
 
 批次顺序 **G → H → I → J**；本轮完成批次 I（`S9` / `C3` / `A4`）。
 
@@ -347,7 +347,7 @@ vendored 进仓库（Linux/Windows x86_64 + aarch64），附许可证与 VERSION
 - **下一批（批次 J）**：`A3`+`S6`（prompt cache warming）、`A6`（按上游实际范围：billing 标签 + radius credit pool）。
 - **未提交**：本轮与此前所有批次的改动均**未提交**（用户要求直接改、不提交）。
 
-## 最新状态（2026-12-30 下午 修复：RPC 响应与初始 steering 轮询）
+## 状态（2026-12-30 下午 修复：RPC 响应与初始 steering 轮询）
 
 - **修复 run-start 握手自锁**（`src/runtime/src/rpc.cpp`）：
   - 去掉 `PendingRun`/`startPendingRun`/`RunPhase`/`pendingAbort_`；`handlePrompt()` 在命令线程
@@ -726,7 +726,7 @@ vendored 进仓库（Linux/Windows x86_64 + aarch64），附许可证与 VERSION
   - 新增 `tests/test_ai_client.cpp::testProviderCompatMatrix` 覆盖上述行为。
 - 当时仍待：剩余 OAuth flows、OpenAI grammar tools/cache_control 全矩阵、Google server-side tools、P0-7 MCP 收尾、TUI 可交付增强、分发/跨平台（剩余 OAuth 已在第二批补齐）。
 
-## 最新状态（2026-12-26 P0-3/P0-4 批次）
+## 状态（2026-12-26 P0-3/P0-4 批次）
 
 - 本轮已完成 **P0-3/P0-4 扩展事件/压缩/重试/校验边缘**：
   - 扩展事件：`message_end` 同步替换（Agent hook + JS 同角色校验，状态/事件/session 同步）；
