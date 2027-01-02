@@ -1,8 +1,8 @@
 # 插件 API 参考（`pi-cpp` v0.2）
 
 本页是插件公共契约的逐项清单：每个导出的用途、参数、返回值、权限/限制与源码位置。
-插件编写流程、目录约定与生命周期见 [`plugins.md`](plugins.md)；架构与线程模型见
-[`architecture.md`](architecture.md)。
+插件编写流程、目录约定与生命周期见 [`plugins.md`](plugins.md)；面向分发的全接口总清单见
+[`api-reference.md`](api-reference.md)；架构与线程模型见 [`architecture.md`](architecture.md)。
 
 **契约范围**：只有从 `pi-cpp` 模块导入的符号、`setup(api)` 的 `api` 对象，以及回调收到的 `ctx`
 属于公共 API。`globalThis` 上的内部辅助（`pluginHost`、`__pi_cpp_*`、bootstrap 注入的

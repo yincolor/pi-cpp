@@ -121,7 +121,7 @@ export default definePlugin({
 
 插件从 `<cwd>/.pi-cpp/plugins/`（项目需受信任）、`<agentDir>/plugins/`、`--plugin <path>`、settings
 `plugins` 与 packages 发现。完整编写流程、配置与生命周期见 [`docs/plugins.md`](docs/plugins.md)，
-全部 API（用途/参数/返回/限制/源码位置）见 [`docs/plugin-api.md`](docs/plugin-api.md)。
+全部 API（用途/参数/返回/限制/源码位置）见 [`docs/plugin-api.md`](docs/plugin-api.md)，完整对外接口清单见 [`docs/api-reference.md`](docs/api-reference.md)。
 
 ## 架构概览
 
@@ -169,6 +169,7 @@ cmake --preset release && cmake --build build-release -j
 | [`docs/architecture.md`](docs/architecture.md) | 模块划分、职责、依赖与调用关系、线程与存储模型 |
 | [`docs/scope.md`](docs/scope.md) | 定位、L0–L3 范围边界与变更规则 |
 | [`docs/capabilities.md`](docs/capabilities.md) | 能力现状、自动化覆盖与已知限制 |
+| [`docs/api-reference.md`](docs/api-reference.md) | 对外 API 清单（RPC/CLI/斜杠命令/工具/插件/环境变量/SDK，适合分发） |
 | [`docs/sdk.md`](docs/sdk.md) | C++ SDK 公开头、静态库与嵌入方式 |
 | [`docs/plugins.md`](docs/plugins.md) | 插件机制、目录/文件约定、配置、编写流程、生命周期、诊断 |
 | [`docs/plugin-api.md`](docs/plugin-api.md) | 插件 API 参考（用途/参数/返回值/限制/源码位置） |
