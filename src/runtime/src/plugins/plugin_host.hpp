@@ -58,6 +58,26 @@ class PluginHost {
   size_t loadedCount() const { return loadedCount_; }
   size_t wrapperCount() const { return 0; }
 
+  // Runtime plugin load diagnostics (recorded during loading); exposed through
+  // RPC get_plugins and useful for doctor/telemetry-style reporting.
+  struct PluginDiagnostic {
+    std::string name;
+    std::string path;
+    std::string scope;
+    bool project = false;
+    std::string status;  // "loaded" | "failed" | "skipped"
+    double loadMs = 0.0;
+    std::string error;
+  };
+  struct CacheStats {
+    size_t transpileFiles = 0;
+    size_t transpileCacheHits = 0;
+    size_t bytecodeHits = 0;
+    size_t bytecodeWrites = 0;
+  };
+  std::vector<PluginDiagnostic> diagnostics() const { return diagnostics_; }
+  CacheStats cacheStats() const { return cacheStats_; }
+
   pi::agent::BeforeToolCallHook beforeToolCallHook() const;
   pi::agent::AfterToolCallHook afterToolCallHook() const;
 
@@ -181,6 +201,8 @@ class PluginHost {
   std::map<std::string, std::string> toolExposures_;
   std::vector<CommandInfo> commandInfos_;
   size_t loadedCount_ = 0;
+  std::vector<PluginDiagnostic> diagnostics_;
+  CacheStats cacheStats_;
 };
 
 }  // namespace pi::runtime::detail

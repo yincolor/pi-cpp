@@ -10,6 +10,8 @@
 
 namespace pi::runtime::detail {
 
+struct RuntimeConfig;
+
 struct PackageManifest {
   std::string name;
   std::string version;
@@ -86,6 +88,25 @@ bool extractPackageArchive(const std::filesystem::path& archive,
 bool isSupportedArchivePath(const std::filesystem::path& path);
 std::string packageTimestampUtc();
 std::string canonicalPackagePath(const std::filesystem::path& path);
+
+// Static plugin discovery (no plugin code executes): entry points from the
+// user/project plugin directories, enabled packages and configured resource
+// paths, plus manifest / trust diagnostics. Shared by `plugins list`/`doctor`.
+struct PluginDiscoveryItem {
+  std::string name;
+  std::string version;
+  std::string source;
+  std::string scope;
+  bool valid = true;
+  std::vector<std::string> entryPoints;
+  std::vector<std::string> diagnostics;
+};
+struct PluginDiscoveryResult {
+  std::vector<PluginDiscoveryItem> plugins;
+  std::vector<std::string> diagnostics;
+};
+PluginDiscoveryResult discoverPluginEntries(const std::string& cwd, const std::string& userDir,
+                                             bool projectTrusted, const RuntimeConfig& config);
 
 int runPackagesCli(int argc, char** argv);
 int runPluginsCli(int argc, char** argv);

@@ -11,7 +11,7 @@ pi-cpp 是一个**自有的 C++17 coding harness**：把模型调用、Agent 循
 - **RPC 优先**：严格 JSONL 协议覆盖 prompt、steer、abort、会话、设置、扩展 UI、模型/统计等命令，既是其他程序的集成接口，也是 TUI 的唯一状态后端。
 - **单二进制、自包含**：不依赖 Python/Node 运行时；搜索工具 `fd`/`rg` 随包分发；QuickJS 插件运行时内嵌 quickjs-ng。
 - **全链路流式 Agent**：多协议 Provider、流式 thinking/tool calls、prompt caching、自动重试、上下文压缩、并行工具调用与双循环消息。
-- **可扩展**：内嵌 quickjs-ng 的 TS/JS 插件运行时 + TS 类型剥离 + 字节码缓存；系统 Node 扩展后端与 pi 兼容层已移除，QuickJS 是唯一运行时；插件使用 pi-cpp 自有插件 API v0.1（`pi-cpp` 模块 + 显式宿主能力，见 [`docs/plugins.md`](docs/plugins.md)）。
+- **可扩展**：内嵌 quickjs-ng 的 TS/JS 插件运行时 + TS 类型剥离 + 字节码缓存；系统 Node 扩展后端与 pi 兼容层已移除，QuickJS 是唯一运行时；插件使用 pi-cpp 自有插件 API v0.2（`pi-cpp` 模块 + 显式宿主能力：fs/exec/http 流式与取消/模型/嵌套工具调用/会话，见 [`docs/plugins.md`](docs/plugins.md)）。
 - **工程化与离线友好**：v3 会话与树/分支、项目信任、XDG 单配置根、包管理、崩溃记录、`doctor` / `bug` 诊断、完整 CTest 与多平台 CI/打包。
 
 当前状态（2027-01-02）：本地 `ctest` 注册 **20 项**（其中 **14 项 portable**）；GitHub Actions CI 已全部成功（Linux 全量、Windows MSVC portable + 便携 ZIP、Debian 12 全量与 deb/rpm/tar 打包，并含 sanitizer/coverage/benchmark 三个 job）。配置根统一为 `~/.config/pi-cpp`（Windows `%APPDATA%\pi-cpp`），默认 User-Agent 为 `pi-cpp/<版本>`，不再读取 `~/.pi/agent` 与项目 `.pi/`。上游 parity 工具/文档与真实接口脚本已按范围冻结删除；系统 Node 扩展后端、pi 扩展 API/虚拟模块、Node 内置 shim 与 `packages` 的 npm 源均已移除，插件统一使用 QuickJS 上的 `pi-cpp` 自有插件 API。Linux 真实 Kitty/xterm 终端验收通过，本地远程 MCP/OAuth 验收通过。
@@ -76,11 +76,11 @@ RPC 协议细节与一致性夹具见 [`docs/rpc-conformance.md`](docs/rpc-confo
 
 - 内嵌 **quickjs-ng**，加载 pi-cpp 自有 TypeScript/JavaScript 插件；唯一虚拟模块为 `pi-cpp`（`definePlugin` + 显式 `ctx` 宿主能力），不再提供 pi/Node 兼容虚拟模块。
 - 插件目录：`.pi-cpp/plugins/` 与 `<agentDir>/plugins/`（项目目录受 trust 门控），以及显式 `-e` 路径和 packages 资源。
-- 插件能力：工具（JSON Schema 参数、exposure/namespace/元数据、部分更新）、命令、快捷键、flag、事件生命周期钩子（tool/message/input/context/provider/resources/turn）、UI（notify/confirm/select/input/editor/status/widget/编辑器文本）、`ctx.fs/env/exec/http/session`、provider/MCP 注册、消息注入与 usage 记录；自带轻量 `schema` 构造器（替代 TypeBox）。
+- 插件能力：工具（JSON Schema 参数、exposure/namespace/元数据、部分更新）、命令、快捷键、flag、事件生命周期钩子（tool/message/input/context/provider/resources/turn 及 `session_before_compact`/`session_before_tree` 等透传钩子）、UI（notify/confirm/select/input/editor/status/widget/编辑器文本）、`ctx.fs`（文本/字节/stat/mkdir/remove/rename）、`ctx.env`、`ctx.exec`（异步 + `AbortSignal` 取消 + stdout/stderr 进度）、`ctx.http.fetch`（缓冲/流式/二进制/取消）、`ctx.models`（图像/分类模型）、`ctx.executeTool`（嵌套调用）、`ctx.session`、provider/MCP 注册（含注销）、消息注入与 usage 记录；自带轻量 `schema` 与 `createAbortController`（替代 TypeBox）。
 - **TS 类型剥离**由 `third_party/ts-strip` 在运行时完成，结果与 QuickJS 字节码写入 `<agentDir>/cache/plugins/`；不支持的语法/模块导入显式诊断并跳过该插件。
 - **异步宿主调用**：`ctx.exec` 与 `ctx.http.fetch` 通过 `pluginHost.callAsync` 在工作线程执行（Promise 经 `JsLoop::PromiseResolver` 回到 loop 线程结算），await 期间不阻塞插件定时器/回调；await 期间看门狗预算暂停并在 settle 后恢复。
 - **执行看门狗**：插件入口默认 30s 执行期限（`PI_CPP_PLUGIN_TIMEOUT_MS` 可配置，`0` 关闭），死循环会被中断为明确错误，运行时仍可继续处理后续请求。
-- **加载 profiling**：`PI_CPP_PLUGIN_PROFILE=1` 输出 discover/setup/bootstrap/import/apply/snapshots/transpile/bytecode 与最慢插件耗时。
+- **加载 profiling 与诊断**：`PI_CPP_PLUGIN_PROFILE=1` 输出 discover/setup/bootstrap/import/apply/snapshots/transpile/bytecode 与最慢插件耗时；RPC `get_plugins` 返回每个插件的加载状态/耗时/错误与缓存统计；`pi-cpp doctor` 含 `plugins` 静态检查。
 - 清单字段：`package.json` 使用 `"pi-cpp": {plugins, skills, prompts}`（旧 `"pi"` 被拒绝）；原生包 CLI 使用 `pi-cpp-package.json`。
 - 本版本不提供 Node 内置模块仿真、pi SDK 模块、durable/telemetry/chord 等占位模块。宿主协议与 API 详见 [`docs/plugins.md`](docs/plugins.md)。
 
@@ -333,7 +333,7 @@ cmake --install build --prefix "$HOME/.local"
 - **终端**：Linux 真实 Kitty 0.26.5 / XTerm 379 已各 31/31 验收；macOS Terminal/iTerm2 与 Windows Terminal 实机验收暂缓。
 - **Windows**：CI 运行 MSVC portable 测试与便携 ZIP 校验；不运行 POSIX `tools`/`plugins`/`rpc` 集成测试；QuickJS socket/server/spawn 能力不完整。
 - **Node.js 与 pi 兼容**：Node 扩展后端、pi 扩展 API/虚拟模块、Node 内置 shim、`packages` 的 npm 源均已移除（2027-01-02 决策）；插件只使用 `pi-cpp` 自有 API 与 QuickJS 能力。
-- **插件 API 边界**：自有插件 API v0.1 的 `ctx.fs` 尚为最小集合、`ctx.http` 为缓冲式（无流式/取消）、不提供 Node 模块仿真、pi SDK 模块、自定义渲染组件/编辑器协议、虚拟模型路由；这些能力待真实需求后以自有协议设计。
+- **插件 API 边界**：自有插件 API v0.2 不提供 Node 模块仿真、pi SDK 模块、自定义渲染组件/编辑器协议、虚拟模型路由、交互式子进程句柄与 worker 线程；这些能力待真实需求后以自有协议设计。
 - **旧术语迁移**：`--extension`/`--no-extensions`、settings `extensions`、`pi-cpp extensions` 子命令已替换为 `--plugin`/`--no-plugins`、settings `plugins`、`pi-cpp plugins`；旧名称会返回明确迁移错误/诊断，不静默兼容。
 - **明确不做/延后**：远程自更新与 Homebrew/npm 分发（项目尚未正式发布，本轮不做）；远程 packages 市场；themes 视觉运行时、真正 overlay/坐标焦点、fullscreen 视觉运行时（只接参数/诊断）；ACP 模式；PowerShell 工具；遥测；bug 上传服务；凭据从原版 pi 迁移。
 - **分发**：Linux deb/rpm/tar 与 Windows ZIP 已接入 CI/Release 流程；正式 tag 发布待发版。
@@ -346,7 +346,7 @@ cmake --install build --prefix "$HOME/.local"
 | [`docs/sdk.md`](docs/sdk.md) | 五层 C++ SDK、公开头、依赖方向与嵌入方式 |
 | [`docs/rpc-conformance.md`](docs/rpc-conformance.md) | RPC JSONL 协议、`RpcClient` 与一致性测试 |
 | [`docs/tui.md`](docs/tui.md)、[`docs/terminal-acceptance.md`](docs/terminal-acceptance.md) | TUI 架构、快捷键、Markdown、终端协议与验收记录 |
-| [`docs/plugins.md`](docs/plugins.md) | pi-cpp 自有插件 API v0.1、事件/宿主能力与边界 |
+| [`docs/plugins.md`](docs/plugins.md) | pi-cpp 自有插件 API v0.2、事件/宿主能力、取消/流式协议与诊断 |
 | [`docs/mcp.md`](docs/mcp.md) | MCP stdio/HTTP/OAuth 与生命周期 |
 | [`docs/packages.md`](docs/packages.md) | packages 清单（`pi-cpp` / `pi-cpp-package.json`）、来源与过滤 |
 | [`docs/project-settings.md`](docs/project-settings.md) | 项目/用户配置、合并语义与信任 |

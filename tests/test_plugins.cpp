@@ -389,6 +389,190 @@ export default definePlugin({ setup() { for (;;) {} } });
     else testUnsetEnv("PI_CPP_PLUGIN_TIMEOUT_MS");
   }
 
+  // v0.2 fs: stat/mkdir/remove/rename/readBytes/writeBytes.
+  {
+    const fs::path v2Work = temp / "v2_work";
+    const fs::path v2Agent = temp / "v2_agent";
+    fs::create_directories(v2Agent);
+    writeFile(v2Work / ".pi-cpp" / "plugins" / "fs-v2" / "index.js", R"JS(import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  setup(api) {
+    api.registerTool({
+      name: "fsprobe",
+      description: "fs api v0.2",
+      parameters: { type: "object" },
+      async execute(_input, ctx) {
+        ctx.fs.mkdir("dirA/nested", { recursive: true });
+        ctx.fs.writeBytes("dirA/data.bin", new Uint8Array([0, 1, 2, 250]));
+        const bytes = ctx.fs.readBytes("dirA/data.bin");
+        const stFile = ctx.fs.stat("dirA/data.bin");
+        const stDir = ctx.fs.stat("dirA");
+        const stMissing = ctx.fs.stat("dirA/nope");
+        ctx.fs.rename("dirA/data.bin", "dirA/renamed.bin");
+        const existsOld = ctx.fs.exists("dirA/data.bin");
+        const existsNew = ctx.fs.exists("dirA/renamed.bin");
+        let mkdirErr = "none";
+        try { ctx.fs.mkdir("dirA"); } catch (e) { mkdirErr = String(e.message || e).slice(0, 6); }
+        ctx.fs.writeText("dirA/sub/x.txt", "x");
+        let removeErr = "none";
+        try { ctx.fs.remove("dirA"); } catch (e) { removeErr = String(e.message || e).slice(0, 9); }
+        const removed = ctx.fs.remove("dirA", { recursive: true });
+        const afterRemoved = ctx.fs.exists("dirA");
+        return [
+          bytes.length, bytes[0], bytes[3],
+          stFile && stFile.isFile, stFile && stFile.size,
+          stDir && stDir.isDirectory, stMissing === null,
+          existsOld, existsNew, mkdirErr, removeErr, removed, afterRemoved,
+        ].join("|");
+      },
+    });
+  },
+});
+)JS");
+    PluginHost fsHost(v2Work.string(), v2Agent.string(), true, {}, {}, {}, {}, true);
+    check(fsHost.loadedCount() == 1 && fsHost.tools().size() == 1, "fs v0.2 plugin loaded");
+    if (!fsHost.tools().empty()) {
+      pi::agent::CancelToken cancel;
+      auto result = fsHost.tools()[0]->execute("fs-1", Json::object(), cancel, {});
+      const std::string expected =
+          "4|0|250|true|4|true|true|false|true|EEXIST|ENOTEMPTY|true|false";
+      check(contentText(result.content) == expected,
+            ("fs v0.2 probe: " + contentText(result.content)).c_str());
+    }
+  }
+  // v0.2 exec: streaming progress callbacks and abort via AbortController.
+  {
+    const fs::path v2Work = temp / "exec_v2_work";
+    const fs::path v2Agent = temp / "exec_v2_agent";
+    fs::create_directories(v2Agent);
+    writeFile(v2Work / ".pi-cpp" / "plugins" / "exec-v2" / "index.js", R"JS(import { definePlugin, createAbortController } from "pi-cpp";
+export default definePlugin({
+  setup(api) {
+    api.registerTool({
+      name: "execprobe",
+      description: "exec api v0.2",
+      parameters: { type: "object" },
+      async execute(_input, ctx) {
+        let outChunks = "";
+        let errChunks = "";
+        const r = await ctx.exec("printf one; printf two >&2; printf three", {
+          onStdout: (chunk) => { outChunks += chunk; },
+          onStderr: (chunk) => { errChunks += chunk; },
+        });
+        const controller = createAbortController();
+        let abortName = "none";
+        const pending = ctx.exec("sleep 5; printf never", { signal: controller.signal }).then(
+          (res) => "ok:" + res.stdout,
+          (err) => { abortName = err && err.name ? err.name : "error"; return "rejected"; });
+        await new Promise((resolve) => setTimeout(() => { controller.abort("test-abort"); resolve(true); }, 120));
+        const t0 = Date.now();
+        const outcome = await pending;
+        const elapsedMs = Date.now() - t0;
+        const pre = createAbortController();
+        pre.abort("already");
+        let preName = "none";
+        try { await ctx.exec("printf nope", { signal: pre.signal }); } catch (e) { preName = e.name || "error"; }
+        return [
+          r.code, r.stdout, r.stderr, outChunks, errChunks,
+          outcome, abortName, elapsedMs < 1000, preName,
+        ].join("|");
+      },
+    });
+  },
+});
+)JS");
+    PluginHost execHost(v2Work.string(), v2Agent.string(), true, {}, {}, {}, {}, true);
+    check(execHost.loadedCount() == 1 && execHost.tools().size() == 1, "exec v0.2 plugin loaded");
+    if (!execHost.tools().empty()) {
+      pi::agent::CancelToken cancel;
+      const auto start = std::chrono::steady_clock::now();
+      auto result = execHost.tools()[0]->execute("ex-1", Json::object(), cancel, {});
+      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start).count();
+      const std::string expected = "0|onethree|two|onethree|two|rejected|AbortError|true|AbortError";
+      check(contentText(result.content) == expected,
+            ("exec v0.2 probe: " + contentText(result.content)).c_str());
+      check(elapsed < 2500, "exec abort terminates promptly");
+    }
+  }
+  // Robustness: setup throw skips that plugin, duplicate tool/command names are
+  // skipped, and a source edit invalidates the TS/bytecode cache on reload.
+  {
+    const fs::path robWork = temp / "robust_work";
+    const fs::path robAgent = temp / "robust_agent";
+    fs::create_directories(robAgent);
+    writeFile(robWork / ".pi-cpp" / "plugins" / "throws" / "index.js", R"JS(import { definePlugin } from "pi-cpp";
+export default definePlugin({ setup() { throw new Error("boom"); } });
+)JS");
+    writeFile(robWork / ".pi-cpp" / "plugins" / "dup-a" / "index.ts", R"JS(import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "dup-a",
+  setup(api) {
+    api.registerTool({ name: "dup_tool", description: "dup", parameters: { type: "object" }, execute: async () => "A" });
+    api.registerCommand("dup-cmd", { handler: async () => "A" });
+    api.registerCommand("ver", { handler: async () => "V1" });
+  },
+});
+)JS");
+    writeFile(robWork / ".pi-cpp" / "plugins" / "dup-b" / "index.js", R"JS(import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "dup-b",
+  setup(api) {
+    api.registerTool({ name: "dup_tool", description: "dup", parameters: { type: "object" }, execute: async () => "B" });
+    api.registerCommand("dup-cmd", { handler: async () => "B" });
+  },
+});
+)JS");
+    PluginHost robHost(robWork.string(), robAgent.string(), true, {}, {}, {}, {}, true);
+    check(robHost.loadedCount() == 2, "setup throw skips only the failing plugin");
+    check(robHost.tools().size() == 1 && robHost.tools()[0]->name() == "dup_tool",
+          "duplicate plugin tool registration keeps the first");
+    size_t dupCommands = 0;
+    for (const auto& info : robHost.commands()) {
+      if (info.name == "dup-cmd") ++dupCommands;
+    }
+    check(dupCommands == 1, "duplicate plugin command registration keeps the first");
+    {
+      const auto diags = robHost.diagnostics();
+      bool seenA = false, seenB = false, seenThrow = false;
+      for (const auto& diagnostic : diags) {
+        if (diagnostic.name == "dup-a" && diagnostic.status == "loaded") seenA = true;
+        if (diagnostic.name == "dup-b" && diagnostic.status == "loaded") seenB = true;
+        if (diagnostic.name == "throws" && diagnostic.status == "failed" &&
+            diagnostic.error.find("boom") != std::string::npos) {
+          seenThrow = true;
+        }
+      }
+      check(seenA && seenB && seenThrow,
+            "plugin diagnostics record loaded/failed entries with error text");
+      check(robHost.cacheStats().transpileFiles >= 1, "plugin cache stats recorded");
+    }
+    {
+      pi::agent::CancelToken cancel;
+      Json ctx = Json::object();
+      ctx.set("cwd", robWork.string());
+      Json ver = robHost.executeCommand("ver", "", "/ver", ctx, &cancel);
+      check(ver.isString() && ver.asString() == "V1", "versioned plugin command v1");
+    }
+    // Edit the TypeScript source; a new host must not reuse stale cached output.
+    writeFile(robWork / ".pi-cpp" / "plugins" / "dup-a" / "index.ts", R"JS(import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "dup-a",
+  setup(api) {
+    api.registerCommand("ver", { handler: async () => "V2" });
+  },
+});
+)JS");
+    PluginHost robHost2(robWork.string(), robAgent.string(), true, {}, {}, {}, {}, true);
+    {
+      pi::agent::CancelToken cancel;
+      Json ctx = Json::object();
+      ctx.set("cwd", robWork.string());
+      Json ver = robHost2.executeCommand("ver", "", "/ver", ctx, &cancel);
+      check(ver.isString() && ver.asString() == "V2", "source edit invalidates plugin caches");
+    }
+  }
+
   if (hadEnv) testSetEnv("PI_OWN_TEST_ENV", savedEnv.c_str());
   else testUnsetEnv("PI_OWN_TEST_ENV");
   fs::remove_all(temp, ec);

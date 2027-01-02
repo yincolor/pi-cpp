@@ -1451,6 +1451,29 @@ Options:
 
 }  // namespace
 
+PluginDiscoveryResult discoverPluginEntries(const std::string& cwd, const std::string& userDir,
+                                             bool projectTrusted, const RuntimeConfig& config) {
+  PkgContext context;
+  context.cwd = cwd;
+  context.dirs.userDir = fs::path(userDir);
+  context.dirs.projectDir = fs::path(cwd) / ".pi-cpp";
+  context.projectTrusted = projectTrusted;
+  PluginDiscoveryResult result;
+  const auto extensions = discoverExtensions(context, config, &result.diagnostics);
+  for (const auto& summary : extensions) {
+    PluginDiscoveryItem item;
+    item.name = summary.name;
+    item.version = summary.version;
+    item.source = summary.source;
+    item.scope = summary.scope;
+    item.valid = summary.valid;
+    item.entryPoints = summary.entryPoints;
+    item.diagnostics = summary.diagnostics;
+    result.plugins.push_back(std::move(item));
+  }
+  return result;
+}
+
 int runPluginsCli(int argc, char** argv) {
   PkgCliOptions options;
   std::string error;

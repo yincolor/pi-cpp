@@ -89,8 +89,9 @@
 - `tests/rpc_test.py::test_context_and_system_prompt`：项目 `SYSTEM.md` / `APPEND_SYSTEM.md`
   在 `--approve` 下生效；`--system-prompt` / `--append-system-prompt` / `--no-context-files` 覆盖。
 - 项目 trust 门控：`tests/test_plugins.cpp` 覆盖未受信任时项目 `.pi-cpp/plugins` 被跳过；
-  历史 `tests/rpc_test.py::test_project_trust_gating`（含 skills/prompts/祖先 `.agents/skills`
-  与 `AGENTS.md` 组合）随旧扩展夹具移除，相关组合回归待按自有插件 API 重建。
+  `tests/rpc_test.py::test_project_trust_gating` 覆盖未受信任时项目 `.pi-cpp` skills/prompts/plugins
+  与祖先 `.agents/skills` 全部隐藏并产生 stderr 诊断、但 `AGENTS.md` 上下文仍加载，`--approve`
+  后全部可见（含 `trust_ext_tool` 暴露与技能注入）。
 - `tests/rpc_test.py::test_project_settings_and_worktree`：
   - 未受信任：项目 settings/SYSTEM.md 被忽略（即使项目里写了 `defaultProjectTrust: always`），
     但项目 `sessionDir` 已用于会话文件位置；
@@ -128,10 +129,9 @@
   `terminal.{showImages,imageWidthCells}`。
 - `tests/rpc_test.py::test_settings_extended_update_and_bash_path`：`bash.path` 旧键映射、
   codemode/compaction/branchSummary/retry/images/http/themes 摘要与 `update_settings` 持久化/非法 patch 拒绝。
-- 历史 `tests/rpc_test.py::test_remaining_settings_keys`（`shellPath`/`shellCommandPrefix` 经 RPC
-  bash 生效、资源数组 include/exclude、`images.blockImages`、`compaction.modelOverrides`）随旧扩展
-  夹具移除；`tests/test_core.cpp::testSettingsKeysParsing` 与
-  `test_settings_extended_update_and_bash_path` 仍覆盖设置解析/持久化，其余组合回归待按自有插件 API 重建。
+- `tests/rpc_test.py::test_remaining_settings_keys`：`shellPath`/`shellCommandPrefix` 经 RPC bash
+  生效；`plugins`/`skills`/`prompts` 资源数组 include/exclude；`images.blockImages` 占位与去图；
+  `compaction.modelOverrides` 抑制自动压缩。
 
 ## 已知限制
 
@@ -140,7 +140,7 @@
 - `transport` 的 WebSocket 仅 `openai-codex-responses` 实际使用；其他 provider 忽略该值并走 SSE。
 - `builtin:` 扩展名与 `bash.path` 旧键已支持；`/settings` 已扩展编辑 codemode、compaction、
   branchSummary、retry、http/images/transport 等运行时项，完整 TUI settings 分类、主题/键位运行时仍缺；
-  `packages` 已实现（本地源与配置加载有自动化测试，npm/git 真实远端尚无网络验收）。
+  `packages` 已实现（本地目录与 git 源；配置加载有自动化测试，git 真实远端尚无网络验收，npm 源已移除）。
 - 项目 settings 解析错误仅打印 stderr 诊断，不阻止启动；无诊断汇总列表。
 
 - 项目信任要求包含 `.pi-cpp/packages.json` 与 `.pi-cpp/packages/`（旧 native packages，保留兼容）；
@@ -161,6 +161,6 @@
 - 设置编辑：`/settings` 菜单通过 RPC `update_settings` 合并 patch 到 `<agent-dir>/settings.json`
   （`compaction.enabled`、`steeringMode`、`followUpMode`、`transport`、`retry.enabled`、
   `terminal.showImages`、`terminal.imageWidthCells`），并即时更新当前 RPC 会话状态。
-- 测试：历史 `tests/rpc_test.py::test_tui_bridge`（含 `/trust` 保存/启动期自动选择器、`/settings`
-  编辑持久化、Ctrl+R 前缀过滤）依赖旧扩展夹具，已于 2027-01-02 移除；TUI 相关自动化回归待按
-  自有插件 API 重建（人工验收清单见 `docs/terminal-acceptance.md`）。
+- 测试：`tests/rpc_test.py::test_tui_bridge`（含 `/trust` 保存/启动期自动选择器、`/settings`
+  编辑持久化、Ctrl+R 前缀过滤、TUI 媒体/选择器等；需 PTY，CI 覆盖；人工验收清单见
+  `docs/terminal-acceptance.md`）。

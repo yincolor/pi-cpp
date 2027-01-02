@@ -1,6 +1,71 @@
-// pi-cpp plugin API v0.1 (QuickJS). This module is the public surface for
+// pi-cpp plugin API v0.2 (QuickJS). This module is the public surface for
 // pi-cpp native plugins; it intentionally does not expose pi-agent or Node
 // compatibility modules.
+
+// Lightweight abort controller for ctx.exec / ctx.http.fetch cancellation.
+// The returned signal follows the subset of the DOM AbortSignal shape pi-cpp
+// relies on: `aborted`, `reason`, `addEventListener("abort", fn)`,
+// `removeEventListener("abort", fn)`.
+export function createAbortController() {
+  const listeners = [];
+  const signal = {
+    aborted: false,
+    reason: undefined,
+    addEventListener(type, fn) {
+      if (type === "abort" && typeof fn === "function") listeners.push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type !== "abort") return;
+      const index = listeners.indexOf(fn);
+      if (index >= 0) listeners.splice(index, 1);
+    },
+  };
+  return {
+    signal,
+    abort(reason) {
+      if (signal.aborted) return;
+      signal.aborted = true;
+      signal.reason = reason;
+      const pending = listeners.slice();
+      listeners.length = 0;
+      for (const fn of pending) {
+        try { fn({ type: "abort" }); } catch (_) {}
+      }
+    },
+  };
+}
+
+function makeAbortError(reason) {
+  const error = new Error(reason === undefined ? "The operation was aborted" : String(reason));
+  error.name = "AbortError";
+  return error;
+}
+
+// ---- async host calls: op id, progress events, cancellation ----
+let pluginOpSeq = 0;
+const PLUGIN_OP_PREFIX = "op-" + Math.random().toString(36).slice(2, 10) + "-";
+const pluginOpHandlers = new Map();
+
+function ensurePluginEventGlobal() {
+  if (typeof globalThis.__pi_cpp_plugin_event === "function") return;
+  globalThis.__pi_cpp_plugin_event = function (opId, kind, payload) {
+    const key = String(opId);
+    const handlers = pluginOpHandlers.get(key);
+    if (!handlers) return;
+    const handler = handlers[String(kind)];
+    if (typeof handler !== "function") return;
+    let finalEvent = false;
+    try { finalEvent = handler(payload) === true; } catch (_) {}
+    if (finalEvent) {
+      const release = handlers.__release;
+      pluginOpHandlers.delete(key);
+      if (typeof release === "function") {
+        try { release(); } catch (_) {}
+      }
+    }
+  };
+}
+ensurePluginEventGlobal();
 
 const EVENT_ALIASES = {
   "session.start": "session_start",
@@ -114,12 +179,117 @@ function decodeUtf8(bytes) {
   return out;
 }
 
+function callAsyncHost(op, params, handlers, signal) {
+  ensurePluginEventGlobal();
+  if (signal && typeof signal === "object" && signal.aborted) {
+    return Promise.reject(makeAbortError(signal.reason));
+  }
+  const opId = PLUGIN_OP_PREFIX + (++pluginOpSeq);
+  const persist = !!(handlers && handlers.persist === true);
+  let cleanupSignal = null;
+  const cleanup = () => {
+    pluginOpHandlers.delete(opId);
+    if (cleanupSignal) {
+      try { cleanupSignal(); } catch (_) {}
+      cleanupSignal = null;
+    }
+  };
+  if (handlers) {
+    handlers.__release = cleanup;
+    pluginOpHandlers.set(opId, handlers);
+  }
+  if (signal && typeof signal === "object" && typeof signal.addEventListener === "function") {
+    const onAbort = () => {
+      try { pluginHost.call("plugin.sync", "plugin.cancel", { opId }); } catch (_) {}
+    };
+    signal.addEventListener("abort", onAbort);
+    if (typeof signal.removeEventListener === "function") {
+      cleanupSignal = () => signal.removeEventListener("abort", onAbort);
+    }
+  }
+  const request = Object.assign({}, params || {}, { _opId: opId });
+  let promise;
+  try {
+    promise = pluginHost.callAsync("plugin.async", op, request);
+  } catch (error) {
+    cleanup();
+    return Promise.reject(error);
+  }
+  return Promise.resolve(promise).then(
+    (value) => {
+      // Streaming operations keep their event handlers (and abort listener)
+      // alive until the terminal http.done event releases them.
+      if (!persist) cleanup();
+      return value;
+    },
+    (error) => {
+      cleanup();
+      throw error;
+    },
+  );
+}
+
+function createChunkStream() {
+  const queue = [];
+  const waiters = [];
+  let closed = false;
+  function read() {
+    if (queue.length > 0) {
+      const item = queue.shift();
+      if (item && item.error) return Promise.reject(item.error);
+      return Promise.resolve(item);
+    }
+    if (closed) return Promise.resolve({ done: true, value: undefined });
+    return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+  }
+  function push(bytes) {
+    if (closed) return;
+    const item = { done: false, value: bytes };
+    if (waiters.length > 0) waiters.shift().resolve(item);
+    else queue.push(item);
+  }
+  function finish(error) {
+    if (closed) return;
+    closed = true;
+    if (error) queue.push({ done: true, value: undefined, error });
+    while (waiters.length > 0) {
+      const waiter = waiters.shift();
+      const item = queue.shift();
+      if (item && item.error) waiter.reject(item.error);
+      else waiter.resolve(item || { done: true, value: undefined });
+    }
+  }
+  const reader = {
+    read,
+    cancel() {
+      closed = true;
+      queue.length = 0;
+      return Promise.resolve();
+    },
+  };
+  const body = {
+    getReader() { return reader; },
+    [Symbol.asyncIterator]() {
+      return { next() { return read(); } };
+    },
+  };
+  return { body, reader, push, finish };
+}
+
+function makeBufferedStream(bytes) {
+  const stream = createChunkStream();
+  if (bytes && bytes.length > 0) stream.push(bytes);
+  stream.finish(null);
+  return stream;
+}
+
 function createContext(legacyCtx, meta, legacyApi) {
   const host = (op, params) => pluginHost.call("plugin.sync", op, params || {});
+  const legacyModels = legacyCtx && legacyCtx.modelRegistry ? legacyCtx.modelRegistry : null;
   // Asynchronous host call: the operation runs on a host worker thread and
   // resolves a Promise on the plugin loop, so blocking I/O (process execution,
   // HTTP) never stalls other plugin callbacks or timers.
-  const hostAsync = (op, params) => pluginHost.callAsync("plugin.async", op, params || {});
+  const hostAsync = (op, params, handlers, signal) => callAsyncHost(op, params, handlers, signal);
   const baseCtx = legacyCtx && typeof legacyCtx === "object" ? legacyCtx : null;
   const cwd = baseCtx && typeof baseCtx.cwd === "string" && baseCtx.cwd ? baseCtx.cwd : meta.cwd;
   const legacyUi = baseCtx && baseCtx.ui ? baseCtx.ui : null;
@@ -185,12 +355,86 @@ function createContext(legacyCtx, meta, legacyApi) {
       },
       exists(path) { return !!host("plugin.fs.exists", { path: String(path) }); },
       readdir(path) { return host("plugin.fs.readdir", { path: String(path) }) || []; },
+      stat(path) {
+        const info = host("plugin.fs.stat", { path: String(path) });
+        if (info === null || info === undefined) return null;
+        return {
+          size: Number(info.size || 0),
+          mtimeMs: Number(info.mtimeMs || 0),
+          isFile: !!info.isFile,
+          isDirectory: !!info.isDirectory,
+          isSymlink: !!info.isSymlink,
+        };
+      },
+      mkdir(path, options) {
+        host("plugin.fs.mkdir", {
+          path: String(path),
+          recursive: !!(options && options.recursive),
+        });
+        return true;
+      },
+      remove(path, options) {
+        return !!host("plugin.fs.remove", {
+          path: String(path),
+          recursive: !!(options && options.recursive),
+        });
+      },
+      rename(from, to) {
+        host("plugin.fs.rename", { from: String(from), to: String(to) });
+        return true;
+      },
+      readBytes(path) {
+        return base64ToBytes(String(host("plugin.fs.readBytes", { path: String(path) }) || ""));
+      },
+      writeBytes(path, data, options) {
+        let bytes;
+        if (data instanceof Uint8Array) bytes = data;
+        else if (Array.isArray(data)) bytes = new Uint8Array(data);
+        else bytes = encodeUtf8(String(data));
+        host("plugin.fs.writeBytes", {
+          path: String(path),
+          dataBase64: bytesToBase64(bytes),
+          append: !!(options && options.append),
+        });
+        return true;
+      },
     },
     env: {
       get(name) {
         const value = host("plugin.env.get", { name: String(name) });
         return value === null || value === undefined ? undefined : String(value);
       },
+    },
+    models: {
+      list(type, provider) {
+        return legacyModels ? (legacyModels.getModelsOfType(type, provider) || []) : [];
+      },
+      get(type, provider, id) {
+        if (!legacyModels) return undefined;
+        try { return legacyModels.getModelOfType(type, provider, id); } catch (_) { return undefined; }
+      },
+      async generateImages(model, request, options) {
+        if (!legacyModels) throw new Error("model registry unavailable");
+        return legacyModels.generateImages(model, request, options);
+      },
+      async classify(model, context, options) {
+        if (!legacyModels) throw new Error("model registry unavailable");
+        return legacyModels.classify(model, context, options);
+      },
+    },
+    executeTool(name, args, options) {
+      const request = {
+        name: String(name),
+        args: args === undefined || args === null ? {} : args,
+        options: options === undefined ? null : options,
+        cwd,
+      };
+      if (ctx.toolCallId) request.toolCallId = ctx.toolCallId;
+      try {
+        return Promise.resolve(host("tools.execute", request));
+      } catch (error) {
+        return Promise.reject(error);
+      }
     },
     exec: async function (command, argsOrOptions, maybeOptions) {
       let argv = null;
@@ -212,7 +456,22 @@ function createContext(legacyCtx, meta, legacyApi) {
       if (argv) params.argv = argv;
       else params.command = String(command);
       if (options.env && typeof options.env === "object") params.env = options.env;
-      const result = (await hostAsync("plugin.exec", params)) || {};
+      const onStdout = typeof options.onStdout === "function" ? options.onStdout : null;
+      const onStderr = typeof options.onStderr === "function" ? options.onStderr : null;
+      const handlers = (onStdout || onStderr)
+        ? {
+            "exec.stdout": (payload) => {
+              if (onStdout) onStdout(decodeUtf8(base64ToBytes(String(payload || ""))));
+            },
+            "exec.stderr": (payload) => {
+              if (onStderr) onStderr(decodeUtf8(base64ToBytes(String(payload || ""))));
+            },
+          }
+        : null;
+      const result = (await hostAsync("plugin.exec", params, handlers, options.signal)) || {};
+      if (result.aborted) {
+        throw makeAbortError(options.signal ? options.signal.reason : undefined);
+      }
       return {
         code: Number(result.code || 0),
         stdout: String(result.stdout || ""),
@@ -222,6 +481,10 @@ function createContext(legacyCtx, meta, legacyApi) {
     http: {
       async fetch(url, options) {
         const opts = options && typeof options === "object" ? options : {};
+        const signal = opts.signal;
+        if (signal && typeof signal === "object" && signal.aborted) {
+          throw makeAbortError(signal.reason);
+        }
         const headers = [];
         if (opts.headers && typeof opts.headers === "object") {
           for (const key of Object.keys(opts.headers)) {
@@ -234,28 +497,74 @@ function createContext(legacyCtx, meta, legacyApi) {
           if (opts.body instanceof Uint8Array) bodyBase64 = bytesToBase64(opts.body);
           else bodyBase64 = bytesToBase64(encodeUtf8(String(opts.body)));
         }
+        const streamed = !!opts.stream;
+        const stream = streamed ? createChunkStream() : null;
+        const handlers = streamed
+          ? {
+              persist: true,
+              "http.chunk": (payload) => {
+                stream.push(base64ToBytes(String(payload || "")));
+              },
+              "http.done": (payload) => {
+                const info = payload && typeof payload === "object" ? payload : {};
+                if (info.aborted) stream.finish(makeAbortError(signal ? signal.reason : undefined));
+                else if (info.error && String(info.error) !== "") {
+                  stream.finish(new Error("HTTP request failed: " + String(info.error)));
+                } else stream.finish(null);
+                return true;
+              },
+            }
+          : null;
         const raw = (await hostAsync("plugin.http.request", {
           url: String(url),
           method: String(opts.method || "GET").toUpperCase(),
           headers,
           bodyBase64,
           timeoutMs: opts.timeoutMs === undefined ? 30000 : Number(opts.timeoutMs),
-        })) || {};
-        if (raw.error && !raw.status) throw new Error("HTTP request failed: " + String(raw.error));
+          stream: streamed,
+        }, handlers, signal)) || {};
+        if (raw.aborted) {
+          if (stream) stream.finish(makeAbortError(signal ? signal.reason : undefined));
+          throw makeAbortError(signal ? signal.reason : undefined);
+        }
+        if (raw.error && !raw.status) {
+          if (stream) stream.finish(new Error("HTTP request failed: " + String(raw.error)));
+          throw new Error("HTTP request failed: " + String(raw.error));
+        }
         const headerMap = {};
         for (const item of raw.headers || []) {
           if (item && item.name !== undefined) headerMap[String(item.name).toLowerCase()] = String(item.value || "");
         }
-        const bodyBytes = base64ToBytes(String(raw.bodyBase64 || ""));
-        const bodyText = decodeUtf8(bodyBytes);
         const status = Number(raw.status || 0);
+        const bufferedBytes = streamed ? null : base64ToBytes(String(raw.bodyBase64 || ""));
+        const responseBody = streamed ? stream.body : makeBufferedStream(bufferedBytes).body;
+        const collectBytes = async () => {
+          if (!streamed) return bufferedBytes;
+          const reader = stream.reader;
+          const chunks = [];
+          let total = 0;
+          for (;;) {
+            const item = await reader.read();
+            if (item.done) break;
+            chunks.push(item.value);
+            total += item.value.length;
+          }
+          const out = new Uint8Array(total);
+          let offset = 0;
+          for (const chunk of chunks) {
+            out.set(chunk, offset);
+            offset += chunk.length;
+          }
+          return out;
+        };
         return {
           ok: !!raw.ok,
           status,
           headers: headerMap,
-          body: bodyText,
-          text() { return Promise.resolve(bodyText); },
-          json() { return Promise.resolve(JSON.parse(bodyText)); },
+          body: responseBody,
+          text() { return collectBytes().then((bytes) => decodeUtf8(bytes)); },
+          bytes() { return collectBytes(); },
+          json() { return collectBytes().then((bytes) => JSON.parse(decodeUtf8(bytes))); },
         };
       },
     },
@@ -264,11 +573,15 @@ function createContext(legacyCtx, meta, legacyApi) {
         if (legacyApi && typeof legacyApi.appendEntry === "function") legacyApi.appendEntry(String(type), data);
       },
       getEntries() {
+        const info = host("plugin.session.info", {}) || {};
+        if (Array.isArray(info.entries)) return info.entries;
         const manager = baseCtx && baseCtx.sessionManager;
         if (manager && typeof manager.getEntries === "function") return manager.getEntries() || [];
         return [];
       },
       getSessionId() {
+        const info = host("plugin.session.info", {}) || {};
+        if (info.sessionId) return String(info.sessionId);
         const manager = baseCtx && baseCtx.sessionManager;
         if (manager && typeof manager.getSessionId === "function") return manager.getSessionId() || "";
         return meta.sessionId || "";
@@ -375,6 +688,10 @@ function createOwnApi(legacyApi, meta) {
       if (!name) throw new TypeError("registerMcpServer requires a name");
       legacyApi.registerMcpServer(String(name), config);
     },
+    unregisterMcpServer(name) {
+      if (!name) throw new TypeError("unregisterMcpServer requires a name");
+      legacyApi.unregisterMcpServer(String(name));
+    },
     on(event, handler) {
       if (typeof handler !== "function") return () => {};
       return legacyApi.on(mapEvent(event), (payload, legacyCtx) => {
@@ -423,7 +740,7 @@ export function definePlugin(definition) {
   };
 }
 
-export default { definePlugin, schema };
+export default { definePlugin, schema, createAbortController };
 
 if (typeof globalThis.__pi_cpp_activate_plugin !== "function") {
   globalThis.__pi_cpp_activate_plugin = async function (

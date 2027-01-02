@@ -1400,6 +1400,27 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        if path == "/pi-stream":
+            from urllib.parse import parse_qs, urlparse
+            query = parse_qs(urlparse(self.path).query)
+            count = int(query.get("chunks", ["4"])[0])
+            delay = float(query.get("delay", ["0.05"])[0])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                for index in range(count):
+                    chunk = f"chunk-{index}:".encode("utf-8")
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(delay)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            self.close_connection = True
+            return
         if path.startswith("/llama"):
             self._handle_llama_get(path)
             return
@@ -5752,12 +5773,30 @@ export default definePlugin({
   name: "deferred-ext",
   setup(api) {
     api.registerTool({
+      name: "ext_direct",
+      description: "Direct plugin tool",
+      parameters: { type: "object", properties: {} },
+      exposure: "direct",
+      async execute() {
+        return { text: "direct ok" };
+      },
+    });
+    api.registerTool({
       name: "ext_deferred",
       description: "Deferred plugin tool",
       parameters: { type: "object", properties: {} },
       exposure: "deferred",
       async execute() {
         return { text: "deferred ok" };
+      },
+    });
+    api.registerTool({
+      name: "ext_hidden",
+      description: "Hidden plugin tool",
+      parameters: { type: "object", properties: {} },
+      exposure: "hidden",
+      async execute() {
+        return { text: "hidden ok" };
       },
     });
   },
@@ -6468,6 +6507,366 @@ export default definePlugin({
     finally:
         rpc.close()
         shutil.rmtree(temp, ignore_errors=True)
+
+
+def wait_plugin_notify(rpc: RpcProc, prefix: str, response_id: str,
+                       timeout: float = 15.0) -> tuple[dict[str, Any] | None, str | None]:
+    response = None
+    message = None
+    deadline = time.time() + timeout
+    while time.time() < deadline and (response is None or message is None):
+        try:
+            record = rpc.next_record(2.0)
+        except TimeoutError:
+            continue
+        rtype = record.get("type")
+        if rtype == "response" and record.get("id") == response_id:
+            response = record
+        elif rtype == "extension_ui_request" and record.get("method") == "notify":
+            text = str(record.get("message", ""))
+            if text.startswith(prefix):
+                message = text
+    return response, message
+
+
+def test_plugin_api_v2(binary: str, server: MockServer) -> None:
+    """Plugin API v0.2: ctx.http bytes/stream/abort, ctx.exec progress/abort, ctx.fs v0.2."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-v2-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    plugin_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "api-v2")
+    os.makedirs(agent_dir)
+    os.makedirs(plugin_dir)
+    write_config(agent_dir, server.port)
+    source = r'''
+import { definePlugin, createAbortController } from "pi-cpp";
+
+export default definePlugin({
+  name: "api-v2",
+  setup(api) {
+    api.registerCommand("apiv2", {
+      description: "Probe plugin API v0.2 host capabilities",
+      async handler(_args, ctx) {
+        const res = await ctx.http.fetch("__MOCK_URL__/pi-fetch");
+        const textBody = await res.text();
+        const bytesBody = await res.bytes();
+        const echoRes = await ctx.http.fetch("__MOCK_URL__/pi-echo", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ a: 1 }),
+        });
+        const echoText = await echoRes.text();
+
+        const streamRes = await ctx.http.fetch("__MOCK_URL__/pi-stream?chunks=3&delay=0.03", { stream: true });
+        let chunkCount = 0;
+        let totalBytes = 0;
+        for await (const chunk of streamRes.body) {
+          chunkCount += 1;
+          totalBytes += chunk.length;
+        }
+        const textStreamRes = await ctx.http.fetch("__MOCK_URL__/pi-stream?chunks=2&delay=0.01", { stream: true });
+        const streamedText = await textStreamRes.text();
+
+        let out = "";
+        let err = "";
+        const execRes = await ctx.exec("printf a; printf B >&2; printf c", {
+          onStdout: (chunk) => { out += chunk; },
+          onStderr: (chunk) => { err += chunk; },
+        });
+
+        const fsPath = "v2-fs.bin";
+        ctx.fs.mkdir("v2-dir/sub", { recursive: true });
+        ctx.fs.writeBytes(fsPath, new Uint8Array([0, 1, 2, 250]));
+        const fsBytes = ctx.fs.readBytes(fsPath);
+        const fsStat = ctx.fs.stat(fsPath);
+        ctx.fs.rename(fsPath, "v2-dir/moved.bin");
+        const fsExists = [ctx.fs.exists(fsPath), ctx.fs.exists("v2-dir/moved.bin")];
+        const fsRemoved = ctx.fs.remove("v2-dir", { recursive: true });
+
+        const controller = createAbortController();
+        let abortName = "none";
+        const slowPromise = ctx.http.fetch("__MOCK_URL__/pi-stream?chunks=30&delay=0.1", {
+          stream: true,
+          signal: controller.signal,
+        }).then(
+          async (r) => {
+            try {
+              for await (const _chunk of r.body) {}
+              return "completed";
+            } catch (error) {
+              abortName = error && error.name ? error.name : "error";
+              return "stream-error";
+            }
+          },
+          (error) => {
+            abortName = error && error.name ? error.name : "error";
+            return "fetch-error";
+          },
+        );
+        await new Promise((resolve) => setTimeout(() => {
+          controller.abort("stop");
+          resolve(true);
+        }, 150));
+        const slowOutcome = await slowPromise;
+        const pre = createAbortController();
+        pre.abort("already");
+        let preName = "none";
+        try {
+          await ctx.http.fetch("__MOCK_URL__/pi-fetch", { signal: pre.signal });
+        } catch (error) {
+          preName = error && error.name ? error.name : "error";
+        }
+
+        ctx.ui.notify("apiv2:" + [
+          res.status, res.ok, res.headers["x-test"], textBody, bytesBody.length,
+          "echo:" + echoText,
+          "stream:" + chunkCount + ":" + totalBytes + ":" + streamedText,
+          "exec:" + execRes.code + ":" + execRes.stdout + ":" + execRes.stderr + ":" + out + ":" + err,
+          "fs:" + fsBytes.length + ":" + fsBytes[3] + ":" + (fsStat && fsStat.isFile) +
+            ":" + fsStat.size + ":" + fsExists.join(",") + ":" + fsRemoved,
+          "abort:" + slowOutcome + ":" + abortName,
+          "pre:" + preName,
+        ].join("|"), "info");
+        return "APIV2_DONE";
+      },
+    });
+  },
+});
+'''
+    with open(os.path.join(plugin_dir, "index.ts"), "w", encoding="utf-8") as handle:
+        handle.write(source.replace("__MOCK_URL__", f"http://127.0.0.1:{server.port}"))
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False, extra_args=["--approve"])
+    try:
+        rpc.send({"id": "v2-1", "type": "prompt", "message": "/apiv2"})
+        response, notify_message = wait_plugin_notify(rpc, "apiv2:", "v2-1")
+        check(response is not None and response.get("success") is True,
+              f"plugin api v2 command response {response!r}")
+        actual = notify_message or ""
+        expected_prefix = (
+            'apiv2:200|true|yes|fetch-ok|8|echo:echo:{"a":1}'
+            '|stream:3:24:chunk-0:chunk-1:|exec:0:ac:B:ac:B'
+            '|fs:4:250:true:4:false,true:true|'
+        )
+        check(actual.startswith(expected_prefix),
+              f"plugin api v2 notify prefix {actual!r}")
+        tail = actual[len(expected_prefix):]
+        check(tail in ("abort:stream-error:AbortError|pre:AbortError",
+                       "abort:fetch-error:AbortError|pre:AbortError"),
+              f"plugin api v2 abort tail {actual!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_plugin_session_persistence(binary: str, server: MockServer) -> None:
+    """ctx.session appendEntry/appendUsage/setName/setLabel persist and restore."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-session-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    plugin_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "sess-demo")
+    os.makedirs(agent_dir)
+    os.makedirs(plugin_dir)
+    write_config(agent_dir, server.port)
+    source = r'''
+import { definePlugin } from "pi-cpp";
+
+export default definePlugin({
+  name: "sess-demo",
+  setup(api) {
+    api.registerCommand("sesswrite", {
+      description: "Write session entries",
+      async handler(args, ctx) {
+        ctx.session.appendEntry("plugin-note", { text: "note-1", args: args.trim() });
+        ctx.session.appendUsage({
+          kind: "plugin-test",
+          provider: "mock",
+          model: "mock-model",
+          usage: { input: 10, output: 5 },
+          note: "u1",
+        });
+        ctx.session.setName("Plugin Session");
+        const entries = ctx.session.getEntries();
+        ctx.ui.notify("sess:" + ctx.session.getSessionId() + ":" + entries.length, "info");
+        return "SESS_WRITE_DONE";
+      },
+    });
+    api.registerCommand("sesslabel", {
+      description: "Label a session entry",
+      async handler(args, ctx) {
+        ctx.session.setLabel(args.trim(), "checkpoint");
+        return "SESS_LABEL_DONE";
+      },
+    });
+  },
+});
+'''
+    with open(os.path.join(plugin_dir, "index.ts"), "w", encoding="utf-8") as handle:
+        handle.write(source)
+
+    def read_session_lines(path: str) -> list[dict[str, Any]]:
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle.read().splitlines() if line]
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False, extra_args=["--approve"])
+    session_path = ""
+    session_id = ""
+    try:
+        rpc.send({"id": "sp0", "type": "get_state"})
+        response, _ = rpc.wait_response("sp0")
+        data = response.get("data", {})
+        session_path = data.get("sessionFile", "")
+        session_id = data.get("sessionId", "")
+        check(bool(session_path) and os.path.exists(session_path), "plugin session file created")
+
+        rpc.send({"id": "sp1", "type": "prompt", "message": "/sesswrite hello"})
+        response, notify_message = wait_plugin_notify(rpc, "sess:", "sp1")
+        check(response is not None and response.get("success") is True,
+              f"sesswrite response {response!r}")
+        sess_parts = (notify_message or "").split(":")
+        check(len(sess_parts) >= 3 and sess_parts[1] == session_id and
+              sess_parts[2].isdigit() and int(sess_parts[2]) >= 2,
+              f"plugin session id/entries notify {notify_message!r}")
+
+        lines = read_session_lines(session_path)
+        custom = [e for e in lines if e.get("type") == "custom" and
+                  e.get("customType") == "plugin-note"]
+        check(len(custom) == 1 and custom[0].get("data") == {"text": "note-1", "args": "hello"},
+              f"ctx.session.appendEntry persisted {custom!r}")
+        usage = [e for e in lines if e.get("type") == "usage" and e.get("kind") == "plugin-test"]
+        check(len(usage) == 1, f"ctx.session.appendUsage persisted {usage!r}")
+        if usage:
+            check(usage[0].get("provider") == "mock" and usage[0].get("model") == "mock-model" and
+                  usage[0].get("usage", {}).get("input") == 10 and
+                  usage[0].get("usage", {}).get("output") == 5 and usage[0].get("note") == "u1",
+                  f"ctx.session.appendUsage fields {usage[0]!r}")
+        info_entries = [e for e in lines if e.get("type") == "session_info"]
+        check(any(e.get("name") == "Plugin Session" for e in info_entries),
+              f"ctx.session.setName persisted {info_entries!r}")
+        entry_id = custom[0].get("id", "") if custom else ""
+
+        rpc.send({"id": "sp2", "type": "prompt", "message": f"/sesslabel {entry_id}"})
+        response, _ = rpc.wait_response("sp2")
+        check(response is not None and response.get("success") is True,
+              f"sesslabel response {response!r}")
+        lines = read_session_lines(session_path)
+        labels = [e for e in lines if e.get("type") == "label" and e.get("targetId") == entry_id]
+        check(len(labels) == 1 and labels[0].get("label") == "checkpoint",
+              f"ctx.session.setLabel persisted {labels!r}")
+    finally:
+        rpc.close()
+
+    rpc2 = RpcProc(binary, agent_dir, work_dir, no_session=False)
+    try:
+        rpc2.send({"id": "sr1", "type": "switch_session", "sessionPath": session_path})
+        response, _ = rpc2.wait_response("sr1")
+        check(response is not None and response.get("success") is True,
+              f"switch_session restored plugin session {response!r}")
+        rpc2.send({"id": "sr2", "type": "get_state"})
+        response, _ = rpc2.wait_response("sr2")
+        data = response.get("data", {})
+        check(data.get("sessionId") == session_id, "plugin session id restored after switch")
+        check(data.get("sessionName") == "Plugin Session",
+              f"plugin session name restored {data.get('sessionName')!r}")
+        rpc2.send({"id": "sr3", "type": "get_entries"})
+        response, _ = rpc2.wait_response("sr3")
+        entries = response.get("data", {}).get("entries", [])
+        restored = [e for e in entries if e.get("type") == "custom" and
+                    e.get("customType") == "plugin-note"]
+        check(len(restored) == 1 and restored[0].get("data", {}).get("text") == "note-1",
+              f"custom entry restored {restored!r}")
+        restored_usage = [e for e in entries if e.get("type") == "usage" and
+                          e.get("kind") == "plugin-test"]
+        check(len(restored_usage) == 1, "usage entry restored")
+        restored_labels = [e for e in entries if e.get("type") == "label" and
+                           e.get("label") == "checkpoint"]
+        check(len(restored_labels) == 1, "label entry restored")
+    finally:
+        rpc2.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_plugin_diagnostics(binary: str, server: MockServer) -> None:
+    """RPC get_plugins reports per-plugin source/status/timing/errors and cache stats."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-diag-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    plugins_dir = os.path.join(work_dir, ".pi-cpp", "plugins")
+    for name in ("good", "bad", "legacy"):
+        os.makedirs(os.path.join(plugins_dir, name))
+    write_config(agent_dir, server.port)
+    with open(os.path.join(plugins_dir, "good", "index.ts"), "w", encoding="utf-8") as handle:
+        handle.write(
+            'import { definePlugin } from "pi-cpp";\n'
+            'export default definePlugin({\n'
+            '  name: "good",\n'
+            '  setup(api) {\n'
+            '    api.registerCommand("goodcmd", { handler: async () => "GOOD_OK" });\n'
+            '  },\n'
+            '});\n'
+        )
+    with open(os.path.join(plugins_dir, "bad", "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(
+            'import { definePlugin } from "pi-cpp";\n'
+            'export default definePlugin({ name: "bad", setup() { throw new Error("boom"); } });\n'
+        )
+    with open(os.path.join(plugins_dir, "legacy", "index.js"), "w", encoding="utf-8") as handle:
+        handle.write("export default function (pi) { pi.registerCommand('legacy', { handler: async () => 'L' }); }\n")
+
+    def read_diagnostics() -> dict[str, Any]:
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True, extra_args=["--approve"])
+        try:
+            rpc.send({"id": "dp1", "type": "get_plugins"})
+            response, _ = rpc.wait_response("dp1")
+            check(response.get("success") is True, f"get_plugins success {response!r}")
+            return response.get("data", {})
+        finally:
+            rpc.close()
+
+    data = read_diagnostics()
+    check(data.get("loaded") == 1, f"get_plugins loaded count {data.get('loaded')!r}")
+    entries = {entry.get("name"): entry for entry in data.get("plugins", [])}
+    check(set(entries.keys()) == {"good", "bad", "legacy"},
+          f"get_plugins entries {sorted(entries.keys())!r}")
+    good = entries.get("good", {})
+    check(good.get("status") == "loaded" and good.get("scope") == "project" and
+          good.get("project") is True and
+           isinstance(good.get("loadMs"), (int, float)) and good.get("loadMs") >= 0 and
+          "good" in str(good.get("path", "")), f"get_plugins good entry {good!r}")
+    bad = entries.get("bad", {})
+    check(bad.get("status") == "failed" and "boom" in str(bad.get("error", "")),
+          f"get_plugins bad entry {bad!r}")
+    legacy = entries.get("legacy", {})
+    check(legacy.get("status") == "skipped" and "default function" in str(legacy.get("error", "")),
+          f"get_plugins legacy entry {legacy!r}")
+    cache = data.get("cache", {})
+    check(isinstance(cache, dict) and all(
+        key in cache for key in ("transpileFiles", "transpileCacheHits", "bytecodeHits", "bytecodeWrites")),
+        f"get_plugins cache stats {cache!r}")
+    check(cache.get("transpileFiles", 0) >= 1, f"get_plugins transpile files {cache!r}")
+
+    # Second run reuses the on-disk transpile/bytecode caches.
+    data2 = read_diagnostics()
+    cache2 = data2.get("cache", {})
+    check(cache2.get("transpileCacheHits", 0) >= 1 or cache2.get("bytecodeHits", 0) >= 1,
+          f"get_plugins cache reuse {cache2!r}")
+
+    # doctor validates plugin discovery statically and reports the plugin check.
+    doctor = subprocess.run(
+        [binary, "doctor", "--json", "--agent-dir", agent_dir, "--cwd", work_dir, "--approve"],
+        capture_output=True, text=True, timeout=30)
+    report = json.loads(doctor.stdout)
+    plugin_checks = [c for c in report.get("checks", []) if c.get("id") == "plugins"]
+    check(len(plugin_checks) == 1, f"doctor plugins check present {plugin_checks!r}")
+    if plugin_checks:
+        plugin_check = plugin_checks[0]
+        check(plugin_check.get("status") == "ok" and
+              "3 plugin(s) discovered" in plugin_check.get("message", ""),
+              f"doctor plugins check {plugin_check!r}")
+        listed = {p.get("name") for p in plugin_check.get("details", {}).get("plugins", [])}
+        check(listed == {"good", "bad", "legacy"}, f"doctor plugin list {listed!r}")
+    shutil.rmtree(temp, ignore_errors=True)
 
 
 def test_context_and_system_prompt(binary: str, server: MockServer) -> None:
@@ -12996,6 +13395,3759 @@ def test_compaction_cost_notice(binary: str, server: MockServer) -> None:
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def test_auto_compaction(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-compact-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port, context_window=100,
+                 compaction={"enabled": True, "reserveTokens": 50, "keepRecentTokens": 1})
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False)
+    try:
+        rpc.send({"id": "c0", "type": "get_state"})
+        response, _ = rpc.wait_response("c0")
+        check(response.get("data", {}).get("autoCompactionEnabled") is True,
+              "autoCompactionEnabled reflects settings")
+        events = prompt_and_collect(rpc, "c1", "first compact turn")
+        events += prompt_and_collect(rpc, "c1b", "trigger compaction please")
+        starts = [e for e in events if e.get("type") == "compaction_start"]
+        ends = [e for e in events if e.get("type") == "compaction_end"]
+        check(len(starts) >= 1, f"at least one compaction_start, got {len(starts)}")
+        check(len(ends) >= 1, f"at least one compaction_end, got {len(ends)}")
+        if starts:
+            check(starts[0].get("reason") == "threshold", "compaction reason threshold")
+        if ends:
+            end = ends[0]
+            check(end.get("reason") == "threshold", "compaction_end reason threshold")
+            check(end.get("aborted") is False and end.get("willRetry") is False,
+                  "compaction_end flags")
+            result = end.get("result", {})
+            check(isinstance(result.get("summary"), str) and len(result["summary"]) > 0,
+                  "compaction result summary")
+            check(isinstance(result.get("firstKeptEntryId"), str), "compaction firstKeptEntryId")
+            check(isinstance(result.get("tokensBefore"), int), "compaction tokensBefore")
+            check(isinstance(result.get("estimatedTokensAfter"), int),
+                  "compaction estimatedTokensAfter")
+        # Events must arrive before agent_settled.
+        types = [e.get("type") for e in events]
+        check("agent_settled" == types[-1], "agent_settled last after auto compaction")
+
+        rpc.send({"id": "c2", "type": "get_messages"})
+        response, _ = rpc.wait_response("c2")
+        messages = response.get("data", {}).get("messages", [])
+        check(len(messages) >= 1 and messages[0].get("role") == "system",
+              "system message preserved after compaction")
+        if messages:
+            sections = messages[0].get("sections", {})
+            check("preamble" in sections and "tools" in sections,
+                  "system sections preserved after compaction")
+            check(any(m.get("role") == "user" and "trigger compaction please" in
+                      content_text(m.get("content")) for m in messages),
+                  "recent user message retained or summarized")
+        rpc.send({"id": "c3", "type": "get_state"})
+        response, _ = rpc.wait_response("c3")
+        session_path = response.get("data", {}).get("sessionFile", "")
+        check(isinstance(session_path, str) and os.path.exists(session_path),
+              "session file exists after auto compaction")
+        if session_path and os.path.exists(session_path):
+            lines = [json.loads(line) for line in open(session_path, encoding="utf-8").read().split("\n") if line]
+            entries = lines[1:]
+            compaction_entries = [e for e in entries if e.get("type") == "compaction"]
+            check(len(compaction_entries) >= 1, "compaction entry persisted")
+            if compaction_entries:
+                entry = compaction_entries[-1]
+                check(isinstance(entry.get("summary"), str) and len(entry["summary"]) > 0,
+                      "persisted compaction summary")
+                check(isinstance(entry.get("firstKeptEntryId"), str),
+                      "persisted compaction firstKeptEntryId")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_builtin_slash_commands(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-slash-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_phase3_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    settings = json.load(open(settings_path, encoding="utf-8"))
+    settings["compaction"] = {"enabled": True, "reserveTokens": 50, "keepRecentTokens": 1}
+    with open(settings_path, "w", encoding="utf-8") as handle:
+        json.dump(settings, handle)
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False)
+    try:
+        r = response_for(rpc, {"id": "sl-help", "type": "prompt", "message": "/help"})
+        check(r.get("success") is True and r.get("command") == "prompt" and
+              r.get("data", {}).get("disposition") == "handled",
+              f"slash help response {r!r}")
+        check({"compact", "model", "thinking", "new", "reload"} <=
+              set(r.get("data", {}).get("commands", [])),
+              f"slash help commands {r.get('data')!r}")
+        check({"export", "mcp", "settings", "copy", "login", "logout"} <=
+              set(r.get("data", {}).get("commands", [])),
+              f"slash help extended commands {r.get('data')!r}")
+        check({"share", "bug", "trust"} <=
+              set(r.get("data", {}).get("commands", [])),
+              f"slash help share/bug/trust commands {r.get('data')!r}")
+
+        r = response_for(rpc, {"id": "sl-settings", "type": "prompt", "message": "/settings"})
+        check(r.get("success") is True and r.get("data", {}).get("disposition") == "handled" and
+              r.get("data", {}).get("cwd") == work_dir and "autoCompaction" in r.get("data", {}),
+              f"slash settings {r!r}")
+        r = response_for(rpc, {"id": "sl-mcp", "type": "prompt", "message": "/mcp"})
+        check(r.get("success") is True and isinstance(r.get("data", {}).get("servers"), list),
+              f"slash mcp {r!r}")
+        r = response_for(rpc, {"id": "sl-mcp-rpc", "type": "get_mcp_status"})
+        check(r.get("success") is True and isinstance(r.get("data", {}).get("servers"), list) and
+              "toolCount" in r.get("data", {}), f"rpc get_mcp_status {r!r}")
+        r = response_for(rpc, {"id": "sl-login", "type": "prompt", "message": "/login"})
+        check(r.get("success") is False and "pi-cpp auth login" in r.get("error", ""),
+              f"slash login guidance {r!r}")
+
+        r = response_for(rpc, {"id": "sl-status", "type": "prompt", "message": "/status"})
+        check(r.get("success") is True and r.get("data", {}).get("disposition") == "handled",
+              f"slash status {r!r}")
+        data = r.get("data", {})
+        check(data.get("model", {}).get("id") == "mock-model" and
+              isinstance(data.get("thinkingLevel"), str) and
+              isinstance(data.get("sessionId"), str) and
+              "messageCount" in data and "cost" in data,
+              f"slash status data {data!r}")
+
+        r = response_for(rpc, {"id": "sl-model", "type": "prompt",
+                               "message": "/model mock/reason-model"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("model", {}).get("id") == "reason-model",
+              f"slash model switch {r!r}")
+        r = response_for(rpc, {"id": "sl-model-query", "type": "prompt", "message": "/model"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("model", {}).get("id") == "reason-model",
+              f"slash model query {r!r}")
+        r = response_for(rpc, {"id": "sl-model-bad", "type": "prompt", "message": "/model nope"})
+        check(r.get("success") is False and "Usage" in r.get("error", ""),
+              f"slash model bad usage {r!r}")
+
+        r = response_for(rpc, {"id": "sl-think", "type": "prompt", "message": "/thinking high"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("thinkingLevel") == "high",
+              f"slash thinking set {r!r}")
+        r = response_for(rpc, {"id": "sl-think-q", "type": "prompt", "message": "/thinking"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("thinkingLevel") == "high" and
+              isinstance(r.get("data", {}).get("availableLevels"), list),
+              f"slash thinking query {r!r}")
+        r = response_for(rpc, {"id": "sl-think-bad", "type": "prompt",
+                               "message": "/thinking bogus"})
+        check(r.get("success") is False, f"slash thinking invalid {r!r}")
+
+        r = response_for(rpc, {"id": "sl-name", "type": "prompt", "message": "/name Slash Session"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("name") == "Slash Session",
+              f"slash name {r!r}")
+        r = response_for(rpc, {"id": "sl-name-q", "type": "get_state"})
+        check(r.get("data", {}).get("sessionName") == "Slash Session",
+              f"slash name reflected in state {r.get('data')!r}")
+
+        # create enough conversation for manual /compact
+        prompt_and_collect(rpc, "sl-p1", "first slash turn")
+        prompt_and_collect(rpc, "sl-p2", "second slash turn")
+        r = response_for(rpc, {"id": "sl-copy", "type": "prompt", "message": "/copy"})
+        check(r.get("success") is True and isinstance(r.get("data", {}).get("text"), str) and
+              "pong" in r.get("data", {}).get("text", ""),
+              f"slash copy {r!r}")
+        export_md = os.path.join(temp, "slash-export.md")
+        r = response_for(rpc, {"id": "sl-export-md", "type": "prompt",
+                               "message": f"/export md {export_md}"})
+        check(r.get("success") is True and r.get("data", {}).get("format") == "md" and
+              os.path.isfile(export_md) and "## User" in open(export_md, encoding="utf-8").read(),
+              f"slash export md {r!r}")
+        export_html = os.path.join(temp, "slash-export.html")
+        r = response_for(rpc, {"id": "sl-export-html", "type": "prompt",
+                               "message": f"/export html {export_html}"})
+        check(r.get("success") is True and r.get("data", {}).get("format") == "html" and
+              os.path.isfile(export_html) and "<html" in open(export_html, encoding="utf-8").read(),
+              f"slash export html {r!r}")
+        export_jsonl = os.path.join(temp, "slash-export.jsonl")
+        r = response_for(rpc, {"id": "sl-export-jsonl", "type": "prompt",
+                               "message": f"/export jsonl {export_jsonl}"})
+        check(r.get("success") is True and os.path.isfile(export_jsonl) and
+              len(open(export_jsonl, encoding="utf-8").read().splitlines()) >= 2,
+              f"slash export jsonl {r!r}")
+        auth_path = os.path.join(agent_dir, "auth.json")
+        with open(auth_path, "w", encoding="utf-8") as handle:
+            json.dump({"dummy-provider": {"type": "api_key", "key": "secret"}}, handle)
+        r = response_for(rpc, {"id": "sl-logout", "type": "prompt",
+                               "message": "/logout dummy-provider"})
+        check(r.get("success") is True and r.get("data", {}).get("removed") is True,
+              f"slash logout {r!r}")
+        saved_auth = json.load(open(auth_path, encoding="utf-8"))
+        check("dummy-provider" not in saved_auth, f"slash logout removed entry {saved_auth!r}")
+        before_id = response_for(rpc, {"id": "sl-before", "type": "get_state"}).get("data", {}).get("sessionId")
+        rpc.send({"id": "sl-compact", "type": "prompt",
+                  "message": "/compact keep slash focus"})
+        compact_record, compact_records = rpc.wait_for(
+            lambda rec: rec.get("type") == "response" and rec.get("id") == "sl-compact", 12.0)
+        check(compact_record.get("success") is True and
+              compact_record.get("command") == "prompt" and
+              compact_record.get("data", {}).get("disposition") == "handled" and
+              isinstance(compact_record.get("data", {}).get("summary"), str),
+              f"slash compact response {compact_record!r}")
+        check(any(rec.get("type") == "compaction_end" and rec.get("reason") == "manual" and
+                  rec.get("result", {}).get("summary") for rec in compact_records),
+              f"slash compact events {[r.get('type') for r in compact_records]!r}")
+
+        slash_share = os.path.join(temp, "slash-share.html")
+        r = response_for(rpc, {"id": "sl-share", "type": "prompt",
+                               "message": f"/share --output {slash_share}"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("disposition") == "handled" and
+              r.get("data", {}).get("path") == slash_share and
+              r.get("data", {}).get("sessionId") and
+              os.path.isfile(slash_share) and
+              "first slash turn" in open(slash_share, encoding="utf-8").read(),
+              f"slash share {r!r}")
+        r = response_for(rpc, {"id": "sl-share-bad", "type": "prompt",
+                               "message": "/share --nope"})
+        check(r.get("success") is False and "Usage: /share" in r.get("error", ""),
+              f"slash share bad usage {r!r}")
+
+        slash_bug = os.path.join(temp, "slash-bug.json")
+        r = response_for(rpc, {"id": "sl-bug", "type": "prompt",
+                               "message": f"/bug slash bug hint --json --output {slash_bug}"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("disposition") == "handled" and
+              r.get("data", {}).get("path") == slash_bug and
+              r.get("data", {}).get("format") == "json" and
+              r.get("data", {}).get("bytes", 0) > 0 and
+              os.path.isfile(slash_bug),
+              f"slash bug {r!r}")
+        if os.path.isfile(slash_bug):
+            bug_report = json.load(open(slash_bug, encoding="utf-8"))
+            check(bug_report.get("schemaVersion") == 1 and
+                  bug_report.get("hint") == "slash bug hint" and
+                  "test-key" not in open(slash_bug, encoding="utf-8").read(),
+                  f"slash bug report {bug_report!r}")
+        r = response_for(rpc, {"id": "sl-bug-bad", "type": "prompt",
+                               "message": "/bug --output"})
+        check(r.get("success") is False and "Usage: /bug" in r.get("error", ""),
+              f"slash bug bad usage {r!r}")
+
+        r = response_for(rpc, {"id": "sl-trust", "type": "prompt", "message": "/trust"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("disposition") == "handled" and
+              r.get("data", {}).get("cwd") == work_dir and
+              isinstance(r.get("data", {}).get("options"), list) and
+              "projectTrusted" in r.get("data", {}),
+              f"slash trust {r!r}")
+        r = response_for(rpc, {"id": "sl-trust-bad", "type": "prompt",
+                               "message": "/trust extra"})
+        check(r.get("success") is False and "Usage: /trust" in r.get("error", ""),
+              f"slash trust bad usage {r!r}")
+
+        r = response_for(rpc, {"id": "sl-reload", "type": "prompt", "message": "/reload"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("disposition") == "handled",
+              f"slash reload {r!r}")
+
+        r = response_for(rpc, {"id": "sl-new", "type": "prompt",
+                               "message": "/new Fresh Slash Name"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("disposition") == "handled",
+              f"slash new {r!r}")
+        r = response_for(rpc, {"id": "sl-state2", "type": "get_state"})
+        check(r.get("data", {}).get("sessionId") != before_id and
+              r.get("data", {}).get("sessionName") == "Fresh Slash Name",
+              f"slash new state {r.get('data')!r}")
+        r = response_for(rpc, {"id": "sl-name-empty", "type": "prompt", "message": "/name"})
+        check(r.get("success") is False, f"slash name missing arg {r!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_package_command_aliases(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-pkg-alias-")
+    agent_dir = os.path.join(temp, "agent")
+    os.makedirs(agent_dir)
+    try:
+        def run(args: list[str]) -> subprocess.CompletedProcess:
+            return subprocess.run([binary, *args, "--agent-dir", agent_dir],
+                                  cwd=temp, input="", capture_output=True, text=True,
+                                  env=dict(os.environ), timeout=60)
+
+        top_list = run(["list"])
+        nested_list = run(["packages", "list"])
+        check(top_list.returncode == 0, f"pi-cpp list rc={top_list.returncode} {top_list.stderr!r}")
+        check(nested_list.returncode == 0,
+              f"pi-cpp packages list rc={nested_list.returncode} {nested_list.stderr!r}")
+        check(top_list.stdout == nested_list.stdout,
+              f"top-level list output matches packages list {top_list.stdout!r} vs {nested_list.stdout!r}")
+        for alias in ("install", "remove", "uninstall", "update"):
+            result = run([alias, "--help"])
+            check(result.returncode == 0 and "packages" in result.stdout.lower(),
+                  f"pi-cpp {alias} --help rc={result.returncode} out={result.stdout[:120]!r}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_project_trust_gating(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-trust-gating-")
+    agent_dir = os.path.join(temp, "agent")
+    work_parent = os.path.join(temp, "workparent")
+    work_dir = os.path.join(work_parent, "sub")
+    os.makedirs(agent_dir)
+    os.makedirs(os.path.join(work_parent, ".git"))
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+
+    def write(path: str, text: str) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    write(os.path.join(work_dir, "AGENTS.md"), "CONTEXT_STILL_LOADED\n")
+    write(os.path.join(work_dir, ".pi-cpp", "skills", "cppskill", "SKILL.md"),
+          "---\nname: cpp-skill\ndescription: Project pi-cpp skill\n---\nBody.\n")
+    write(os.path.join(work_parent, ".agents", "skills", "ancestor-skill", "SKILL.md"),
+          "---\nname: ancestor-skill\ndescription: Ancestor agents skill\n---\nBody.\n")
+    write(os.path.join(work_dir, ".pi-cpp", "prompts", "cppprompt.md"),
+          "---\ndescription: Project cpp prompt\n---\nCpp prompt\n")
+    plugin_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "trust-ext")
+    write(os.path.join(plugin_dir, "index.js"), r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "trust-ext",
+  setup(api) {
+    api.registerTool({
+      name: "trust_ext_tool",
+      description: "Trusted only",
+      parameters: { type: "object", properties: {} },
+      async execute() { return { text: "trust-tool-ok" }; },
+    });
+  },
+});
+''')
+
+    gated_names = {"cppprompt", "skill:cpp-skill", "skill:ancestor-skill"}
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True)
+    try:
+        r = response_for(rpc, {"id": "tg-u1", "type": "get_commands"})
+        names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+        check(not (gated_names & names), f"untrusted project resources hidden: {names!r}")
+        events = prompt_and_collect(rpc, "tg-u2", "TRUSTPROBE")
+        system_messages = [
+            e.get("message", {}) for e in events
+            if e.get("type") == "message_start" and
+            e.get("message", {}).get("role") == "system"
+        ]
+        check(len(system_messages) == 1, "trust probe system message present")
+        if system_messages:
+            sections = system_messages[0].get("sections", {})
+            check("CONTEXT_STILL_LOADED" in sections.get("project_context", ""),
+                  f"context file not trust-gated: {sections.get('project_context')!r}")
+            skills_section = sections.get("skills", "")
+            check("cpp-skill" not in skills_section and "ancestor-skill" not in skills_section,
+                  f"untrusted project skills in system prompt: {skills_section!r}")
+        tools = []
+        for body in reversed(server.request_bodies):
+            if isinstance(body, dict) and isinstance(body.get("tools"), list):
+                tools = [t.get("function", {}).get("name") for t in body["tools"]]
+                break
+        check("trust_ext_tool" not in tools, f"untrusted project plugin exposed: {tools!r}")
+    finally:
+        rpc.close()
+    stderr_text = rpc.stderr_text()
+    check("ignored because project is not trusted" in stderr_text,
+          f"trust diagnostics missing in stderr: {stderr_text!r}")
+    for marker in (".pi-cpp/skills", ".pi-cpp/plugins", ".pi-cpp/prompts", ".agents/skills"):
+        check(marker in stderr_text, f"trust diagnostic for {marker} missing: {stderr_text!r}")
+
+    rpc_t = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                    extra_args=["--approve"])
+    try:
+        r = response_for(rpc_t, {"id": "tg-t1", "type": "get_commands"})
+        names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+        check(gated_names <= names, f"trusted project resources loaded: {sorted(names)!r}")
+        events = prompt_and_collect(rpc_t, "tg-t2", "TRUSTPROBE2")
+        system_messages = [
+            e.get("message", {}) for e in events
+            if e.get("type") == "message_start" and
+            e.get("message", {}).get("role") == "system"
+        ]
+        if system_messages:
+            skills_section = system_messages[0].get("sections", {}).get("skills", "")
+            for name in ("cpp-skill", "ancestor-skill"):
+                check(name in skills_section, f"trusted skill {name} missing: {skills_section!r}")
+        tools = []
+        for body in reversed(server.request_bodies):
+            if isinstance(body, dict) and isinstance(body.get("tools"), list):
+                tools = [t.get("function", {}).get("name") for t in body["tools"]]
+                break
+        check("trust_ext_tool" in tools, f"trusted project plugin not exposed: {tools!r}")
+    finally:
+        rpc_t.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("project trust gating ok")
+
+
+def test_remaining_settings_keys(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-settings-keys-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+
+    # Shell wrapper + command prefix settings.
+    shell_marker = os.path.join(temp, "shell-used.txt")
+    wrapper = os.path.join(temp, "wrapper.sh")
+    with open(wrapper, "w", encoding="utf-8") as handle:
+        handle.write(f"#!/bin/sh\necho used >> {shell_marker}\nexec /bin/bash \"$@\"\n")
+    os.chmod(wrapper, 0o755)
+
+    # Skills and prompts resources, with exact-path and glob exclusions.
+    skills_root = os.path.join(temp, "skills")
+    skill_a_dir = os.path.join(skills_root, "skill-a")
+    skill_b_dir = os.path.join(skills_root, "skill-b")
+    os.makedirs(skill_a_dir)
+    os.makedirs(skill_b_dir)
+    with open(os.path.join(skill_a_dir, "SKILL.md"), "w", encoding="utf-8") as handle:
+        handle.write("---\nname: skill-a\ndescription: Skill A\n---\nSkill A body\n")
+    with open(os.path.join(skill_b_dir, "SKILL.md"), "w", encoding="utf-8") as handle:
+        handle.write("---\nname: skill-b\ndescription: Skill B\n---\nSkill B body\n")
+    prompts_root = os.path.join(temp, "prompts")
+    os.makedirs(prompts_root)
+    with open(os.path.join(prompts_root, "hello.md"), "w", encoding="utf-8") as handle:
+        handle.write("---\ndescription: Hello prompt\n---\nHello $1\n")
+    with open(os.path.join(prompts_root, "secret.md"), "w", encoding="utf-8") as handle:
+        handle.write("---\ndescription: Secret prompt\n---\nSecret\n")
+
+    # Extra plugin path + excluded plugin path.
+    extra_ext = os.path.join(temp, "extra-ext")
+    excluded_ext = os.path.join(temp, "excluded-ext")
+    os.makedirs(extra_ext)
+    os.makedirs(excluded_ext)
+    with open(os.path.join(extra_ext, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "extra-ext",
+  setup(api) {
+    api.registerTool({
+      name: "ext_echo",
+      label: "Echo",
+      description: "Echo",
+      parameters: { type: "object", properties: { text: { type: "string" } } },
+      async execute(input) { return { text: "echo:" + String((input || {}).text || "") }; },
+    });
+  },
+});
+''')
+    with open(os.path.join(excluded_ext, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "excluded-ext",
+  setup(api) {
+    api.registerTool({
+      name: "bad_extra",
+      label: "Bad",
+      description: "Should not load",
+      parameters: { type: "object" },
+      async execute() { return { text: "bad" }; },
+    });
+  },
+});
+''')
+
+    settings = {
+        "defaultProvider": "mock",
+        "defaultModel": "mock-model",
+        "shellPath": wrapper,
+        "shellCommandPrefix": "export PREFIX_SETTING=from-prefix",
+        "images": {"autoResize": False, "blockImages": True},
+        "compaction": {
+            "enabled": True,
+            "reserveTokens": 1,
+            "keepRecentTokens": 0,
+            "modelOverrides": {
+                "mock/mock-model": {"reserveTokens": 999999, "keepRecentTokens": 999999}
+            },
+        },
+        "branchSummary": {"reserveTokens": 4096, "skipPrompt": True},
+        "httpIdleTimeoutMs": "disabled",
+        "transport": "sse",
+        "plugins": [extra_ext, "-" + excluded_ext],
+        "skills": [skill_a_dir, "-" + skill_b_dir],
+        "prompts": [prompts_root, "!secret.md"],
+    }
+    with open(os.path.join(agent_dir, "settings.json"), "w", encoding="utf-8") as handle:
+        json.dump(settings, handle)
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True)
+    try:
+        # shellPath + shellCommandPrefix applied to RPC bash.
+        r = response_for(rpc, {"id": "sk-bash", "type": "bash",
+                               "command": "echo prefix:$PREFIX_SETTING"})
+        check(r.get("success") is True, f"settings bash success: {r!r}")
+        check("prefix:from-prefix" in r.get("data", {}).get("output", ""),
+              f"shell prefix output {r.get('data')!r}")
+        check(os.path.exists(shell_marker), "settings shellPath wrapper used")
+
+        # Resource arrays include/exclude.
+        r = response_for(rpc, {"id": "sk-cmd", "type": "get_commands"})
+        by_name = {cmd.get("name"): cmd for cmd in r.get("data", {}).get("commands", [])}
+        check("skill:skill-a" in by_name, f"settings skill include: {list(by_name)}")
+        check("skill:skill-b" not in by_name, "settings skill exact exclusion")
+        check("hello" in by_name, f"settings prompt include: {list(by_name)}")
+        check("secret" not in by_name, "settings prompt glob exclusion")
+
+        # Extra plugin included, excluded plugin skipped; images blocked in model context.
+        png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        server.request_bodies.clear()
+        rpc.send({"id": "sk-prompt", "type": "prompt", "message": "EXTRAEXT",
+                  "images": [{"data": png_b64, "mimeType": "image/png"}]})
+        settled = False
+        deadline = time.time() + 10
+        while time.time() < deadline and not settled:
+            rec = rpc.next_record(6.0)
+            if rec.get("type") == "agent_settled":
+                settled = True
+        check(settled, "settings extra plugin prompt settled")
+        bodies = [b for b in server.request_bodies if isinstance(b, dict) and b.get("messages")]
+        check(bodies, "settings prompt request captured")
+        if bodies:
+            tool_names = []
+            for t in bodies[-1].get("tools", []):
+                if isinstance(t, dict):
+                    fn = t.get("function") if isinstance(t.get("function"), dict) else {}
+                    tool_names.append(fn.get("name") or t.get("name"))
+            check("ext_echo" in tool_names, f"settings extra plugin loaded {tool_names!r}")
+            check("bad_extra" not in tool_names, f"settings excluded plugin skipped {tool_names!r}")
+            user_messages = [m for m in bodies[-1].get("messages", [])
+                             if isinstance(m, dict) and m.get("role") == "user"]
+            check(user_messages, "settings user message present")
+            if user_messages:
+                content = user_messages[-1].get("content")
+                texts = []
+                has_image = False
+                if isinstance(content, str):
+                    texts.append(content)
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict):
+                            if part.get("type") == "text":
+                                texts.append(part.get("text", ""))
+                            if part.get("type") == "image_url":
+                                has_image = True
+                joined = "\n".join(texts)
+                check("Image reading is disabled." in joined,
+                      f"blockImages placeholder {content!r}")
+                check(not has_image, f"blockImages removed image {content!r}")
+
+        # Compaction modelOverrides keep tokens high enough to prevent auto compaction.
+        rpc.send({"id": "sk-p2", "type": "prompt", "message": "second turn"})
+        saw_compaction = False
+        settled = False
+        deadline = time.time() + 10
+        while time.time() < deadline and not settled:
+            rec = rpc.next_record(6.0)
+            if rec.get("type") in ("compaction_start", "compaction_end"):
+                saw_compaction = True
+            if rec.get("type") == "agent_settled":
+                settled = True
+        check(not saw_compaction, "compaction.modelOverrides suppresses auto compaction")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("remaining settings keys ok")
+
+
+def test_plugin_prompt_order(binary: str, server: MockServer) -> None:
+    """Plugin command prompts seal steering before queued RPC commands."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-order-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "order-ext")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write('''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "order-ext",
+  setup(api) {
+    api.registerCommand("extorder", {
+      description: "Ordered plugin prompt",
+      handler: async () => ({ prompt: "EXT_ORDER_BASE" }),
+    });
+  },
+});
+''')
+
+    try:
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--approve", "--no-mcp"])
+        try:
+            before = len(server.request_bodies)
+            rpc.send_raw((
+                json.dumps({"id": "eo-p", "type": "prompt", "message": "/extorder"}) + "\n" +
+                json.dumps({"id": "eo-s", "type": "steer", "message": "EXT_ORDER_STEER"}) + "\n"
+            ).encode("utf-8"))
+            records: list[dict[str, Any]] = []
+            deadline = time.time() + 8.0
+            while time.time() < deadline and not (
+                any(r.get("type") == "response" and r.get("id") == "eo-s" for r in records)
+                and any(r.get("type") == "agent_settled" for r in records)
+            ):
+                records.append(rpc.next_record(max(0.05, deadline - time.time())))
+            check(any(
+                r.get("type") == "response" and r.get("id") == "eo-p"
+                and r.get("success") is True
+                and r.get("data", {}).get("disposition") == "handled"
+                for r in records
+            ), f"plugin prompt response missing: {records!r}")
+            agent_start = next(
+                (i for i, r in enumerate(records) if r.get("type") == "agent_start"), -1)
+            steer_response = next(
+                (i for i, r in enumerate(records)
+                 if r.get("type") == "response" and r.get("id") == "eo-s"), -1)
+            check(agent_start >= 0 and steer_response > agent_start,
+                  f"pipelined steer beaten by plugin run start: {records!r}")
+            queue_update = next(
+                (i for i, r in enumerate(records)
+                 if r.get("type") == "queue_update"
+                 and "EXT_ORDER_STEER" in (r.get("steering") or [])), -1)
+            check(queue_update > agent_start,
+                  f"plugin steer queue_update preceded run start: {records!r}")
+            bodies = server.request_bodies[before:]
+            user_texts = [
+                [content_text(m.get("content")) for m in body.get("messages", [])
+                 if isinstance(m, dict) and m.get("role") == "user"]
+                for body in bodies
+            ]
+            check(len(user_texts) >= 2, f"expected two plugin model requests: {user_texts!r}")
+            if user_texts:
+                check(user_texts[0] == ["EXT_ORDER_BASE"],
+                      f"first plugin request must exclude steer: {user_texts[0]!r}")
+            if len(user_texts) >= 2:
+                check(user_texts[1] == ["EXT_ORDER_BASE", "EXT_ORDER_STEER"],
+                      f"second plugin request must carry steer: {user_texts[1]!r}")
+        finally:
+            rpc.close()
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+    print("plugin prompt order ok")
+
+
+def test_branch_summary(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-branch-summary-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "branch-hook")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "branch-hook",
+  setup(api) {
+    api.on("session_before_tree", (event) => {
+      if (event.preparation.userWantsSummary &&
+          event.preparation.customInstructions === "EXT_BRANCH_NOW") {
+        return {
+          summary: {
+            summary: "EXT_BRANCH_SUMMARY",
+            details: { ext: true },
+            usage: {
+              input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+          },
+        };
+      }
+      return undefined;
+    });
+  },
+});
+''')
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False, extra_args=["--approve"])
+    try:
+        prompt_and_collect(rpc, "bs0", "BS_FIRST")
+        prompt_and_collect(rpc, "bs1", "BS_SECOND")
+        rpc.send({"id": "bs_entries", "type": "get_entries"})
+        response, _ = rpc.wait_response("bs_entries")
+        entries = response.get("data", {}).get("entries", [])
+        old_leaf = response.get("data", {}).get("leafId")
+        user_entries = [
+            e for e in entries
+            if e.get("type") == "message" and isinstance(e.get("message"), dict)
+            and e["message"].get("role") == "user"
+        ]
+        check(len(user_entries) >= 2, f"branch summary user entries {entries!r}")
+        u1, u2 = user_entries[0], user_entries[-1]
+
+        rpc.send({"id": "bs_tree", "type": "get_tree"})
+        response, _ = rpc.wait_response("bs_tree")
+        check(response.get("data", {}).get("branchSummarySkipPrompt") is False,
+              f"get_tree branchSummarySkipPrompt {response!r}")
+
+        before_bodies = len(server.request_bodies)
+        rpc.send({
+            "id": "bs_switch",
+            "type": "switch_leaf",
+            "entryId": u2["id"],
+            "summarize": True,
+            "customInstructions": "CUSTOM_FOCUS",
+        })
+        response, _ = rpc.wait_response("bs_switch")
+        check(response.get("success") is True, f"branch summary switch success {response!r}")
+        data = response.get("data", {})
+        check(data.get("cancelled") is False, f"branch summary cancelled {data!r}")
+        check(data.get("editorText") == "BS_SECOND",
+              f"branch summary editorText {data.get('editorText')!r}")
+        summary_entry = data.get("summaryEntry", {})
+        check(summary_entry.get("type") == "branch_summary" and
+              "Compacted conversation summary" in summary_entry.get("summary", ""),
+              f"branch summary entry {summary_entry!r}")
+        check(summary_entry.get("parentId") == u2.get("parentId"),
+              f"branch summary parent {summary_entry!r} target {u2!r}")
+        check(summary_entry.get("fromId") == old_leaf,
+              f"branch summary fromId {summary_entry!r} old {old_leaf!r}")
+        check(summary_entry.get("fromHook") is None,
+              f"model branch summary has no fromHook {summary_entry!r}")
+        check(data.get("fromExtension") is False,
+              f"model branch summary fromExtension {data!r}")
+
+        summary_prompts = []
+        summary_bodies = []
+        for body in server.request_bodies[before_bodies:]:
+            for message in reversed(body.get("messages", [])):
+                if isinstance(message, dict) and message.get("role") == "user":
+                    text = content_text(message.get("content"))
+                    if "<conversation>" in text:
+                        summary_prompts.append(text)
+                        summary_bodies.append(body)
+                    break
+        check(any("Additional focus: CUSTOM_FOCUS" in text and "BS_SECOND" in text
+                  for text in summary_prompts),
+              f"branch summary prompt {summary_prompts!r}")
+        check(summary_bodies and all("prompt_cache_key" not in b for b in summary_bodies),
+              f"branch summary must disable prompt cache {summary_bodies!r}")
+
+        rpc.send({"id": "bs_msgs", "type": "get_messages"})
+        response, _ = rpc.wait_response("bs_msgs")
+        messages = response.get("data", {}).get("messages", [])
+        check(any(m.get("role") == "user" and
+                  "Compacted conversation summary" in content_text(m.get("content"))
+                  for m in messages),
+              f"branch summary projected into context {messages!r}")
+
+        before_bodies = len(server.request_bodies)
+        rpc.send({
+            "id": "bs_ext",
+            "type": "switch_leaf",
+            "entryId": u1["id"],
+            "summarize": True,
+            "customInstructions": "EXT_BRANCH_NOW",
+        })
+        response, _ = rpc.wait_response("bs_ext")
+        check(response.get("success") is True, f"plugin branch summary success {response!r}")
+        data = response.get("data", {})
+        summary_entry = data.get("summaryEntry", {})
+        check(data.get("fromExtension") is True and
+              summary_entry.get("summary") == "EXT_BRANCH_SUMMARY" and
+              summary_entry.get("fromHook") is True and
+              summary_entry.get("details", {}).get("ext") is True and
+              summary_entry.get("usage", {}).get("totalTokens") == 3,
+              f"plugin branch summary {summary_entry!r} data {data!r}")
+        check(data.get("editorText") == "BS_FIRST",
+              f"plugin branch editorText {data.get('editorText')!r}")
+        ext_prompts = []
+        for body in server.request_bodies[before_bodies:]:
+            for message in reversed(body.get("messages", [])):
+                if isinstance(message, dict) and message.get("role") == "user":
+                    text = content_text(message.get("content"))
+                    if "<conversation>" in text:
+                        ext_prompts.append(text)
+                    break
+        check(not ext_prompts, f"plugin summary must skip LLM call {ext_prompts!r}")
+
+        current_leaf = data.get("leafId")
+        rpc.send({
+            "id": "bs_noop",
+            "type": "switch_leaf",
+            "entryId": current_leaf,
+            "summarize": True,
+        })
+        response, _ = rpc.wait_response("bs_noop")
+        check(response.get("success") is True and
+              response.get("data", {}).get("cancelled") is False and
+              response.get("data", {}).get("leafId") == current_leaf and
+              "summaryEntry" not in response.get("data", {}),
+              f"branch summary no-op {response!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("branch summary ok")
+
+
+def test_nested_tool_calls(binary: str, server: MockServer) -> None:
+    """ctx.executeTool() nested calls carry parentToolCallId and land in nestedCalls."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-nested-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "nested-ext")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    source = r'''
+import { definePlugin } from "pi-cpp";
+
+export default definePlugin({
+  name: "nested-ext",
+  setup(api) {
+    api.registerTool({
+      name: "nest_leaf", description: "leaf", parameters: { type: "object" },
+      async execute(input) { return { text: "leaf:" + String((input || {}).v || "") }; },
+    });
+    api.registerTool({
+      name: "nest_parent", description: "parent", parameters: { type: "object" },
+      async execute(input, ctx) {
+        const textOf = (r) => (r && r.content ? r.content : [])
+          .map((b) => b && b.type === "text" ? String(b.text || "") : "").join("");
+        const a = await ctx.executeTool("nest_leaf", { v: "a" });
+        const b = await ctx.executeTool("nest_leaf", { v: "b" });
+        return { text: "parent:" + textOf(a) + "|" + textOf(b) };
+      },
+    });
+  },
+});
+'''
+    with open(os.path.join(ext_dir, "index.ts"), "w", encoding="utf-8") as handle:
+        handle.write(source)
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False, extra_args=["--approve"])
+    try:
+        events = prompt_and_collect(rpc, "nest1", "NESTEDCALLS")
+
+        starts = [e for e in events
+                  if e.get("type") == "tool_execution_start" and e.get("parentToolCallId")]
+        ends = [e for e in events
+                if e.get("type") == "tool_execution_end" and e.get("parentToolCallId")]
+        check(len(starts) == 2, f"nested tool_execution_start count {len(starts)}: {starts!r}")
+        check(len(ends) == 2, f"nested tool_execution_end count {len(ends)}: {ends!r}")
+        for event in starts + ends:
+            check(event.get("parentToolCallId") == "call_nest_parent",
+                  f"nested parentToolCallId {event!r}")
+            check(event.get("toolName") == "nest_leaf", f"nested toolName {event!r}")
+        ids = sorted(str(e.get("toolCallId")) for e in starts)
+        check(ids == ["call_nest_parent/1", "call_nest_parent/2"],
+              f"nested tool call ids {ids!r}")
+
+        parent_starts = [e for e in events
+                         if e.get("type") == "tool_execution_start"
+                         and e.get("toolCallId") == "call_nest_parent"]
+        check(len(parent_starts) == 1, f"parent start count {len(parent_starts)}")
+        if parent_starts:
+            check(not parent_starts[0].get("parentToolCallId"),
+                  f"parent call must not carry parentToolCallId {parent_starts[0]!r}")
+
+        response = response_for(rpc, {"id": "nest_msgs", "type": "get_messages"})
+        messages = response.get("data", {}).get("messages", [])
+        parent_result = next((m for m in messages
+                              if isinstance(m, dict) and m.get("role") == "toolResult"
+                              and m.get("toolCallId") == "call_nest_parent"), None)
+        check(parent_result is not None, f"parent tool result message missing: {messages!r}")
+        if parent_result is not None:
+            nested = parent_result.get("nestedCalls")
+            check(isinstance(nested, dict), f"nestedCalls missing on parent result {parent_result!r}")
+            if isinstance(nested, dict):
+                calls = nested.get("calls", [])
+                check(len(calls) == 2, f"nestedCalls.calls length {len(calls)}: {nested!r}")
+                check(nested.get("complete") is True, f"nestedCalls.complete {nested!r}")
+                if len(calls) == 2:
+                    check(calls[0].get("id") == "call_nest_parent/1", f"nested id 0 {calls[0]!r}")
+                    check(calls[0].get("name") == "nest_leaf", f"nested name 0 {calls[0]!r}")
+                    check(calls[0].get("status") == "ok", f"nested status 0 {calls[0]!r}")
+                    check(calls[0].get("arguments") == {"v": "a"}, f"nested args 0 {calls[0]!r}")
+                    check(calls[1].get("id") == "call_nest_parent/2", f"nested id 1 {calls[1]!r}")
+
+        nested_messages = [m for m in messages
+                           if isinstance(m, dict) and m.get("role") == "toolResult"
+                           and "/" in str(m.get("toolCallId", ""))]
+        check(not nested_messages, f"nested calls leaked into transcript: {nested_messages!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("nested tool calls ok")
+
+
+def test_media_rpc_and_tools(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-media-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    models_path = os.path.join(agent_dir, "models.json")
+    with open(models_path, encoding="utf-8") as handle:
+        models = json.load(handle)
+    media_base = f"http://127.0.0.1:{server.port}/media"
+    models["providers"]["mock"]["models"].extend([
+        {
+            "id": "media-image",
+            "name": "Media Image",
+            "api": "pi-image",
+            "baseUrl": media_base,
+            "input": ["text", "image"],
+            "output": ["image", "text"],
+            "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2},
+            "type": "image",
+        },
+        {
+            "id": "media-classifier",
+            "name": "Media Classifier",
+            "api": "pi-decision",
+            "baseUrl": media_base,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2},
+            "type": "classifier",
+        },
+    ])
+    with open(models_path, "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+
+    ext_dir = os.path.join(agent_dir, "plugins", "media-ext")
+    os.makedirs(ext_dir, exist_ok=True)
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "media-ext",
+  setup(api) {
+    api.registerCommand("mediaext", {
+      description: "plugin media model API",
+      handler: async (_args, ctx) => {
+        const images = ctx.models.list("image");
+        const classifiers = ctx.models.list("classifier");
+        const imageModel = ctx.models.get("image", "mock", "media-image");
+        const classifierModel = ctx.models.get("classifier", "mock", "media-classifier");
+        const generated = await ctx.models.generateImages(imageModel, { prompt: "ext draw" }, { aspectRatio: "1:1", size: "1K" });
+        const classified = await ctx.models.classify(classifierModel, {
+          state: { message: "great" },
+          questions: { ok: { type: "bool", instructions: "Acceptable?", criteria: { true: "Yes", false: "No" } } },
+        }, {});
+        const data = generated && generated.output && generated.output[1] ? generated.output[1].data : "";
+        const prob = classified && classified.answers && classified.answers.ok ? classified.answers.ok.probability : "";
+        return { prompt: "EXTMEDIA|" + [images.length, classifiers.length, generated.stopReason, data, classified.stopReason, prob].join("|") };
+      },
+    });
+  },
+});
+''')
+
+    questions = {
+        "cat": {
+            "type": "choice",
+            "instructions": "Is this approval or correction?",
+            "criteria": {"approval": "Positive", "correction": "Negative"},
+        },
+        "sat": {
+            "type": "score",
+            "instructions": "Satisfaction",
+            "criteria": ["low", "medium", "high"],
+        },
+        "ok": {
+            "type": "bool",
+            "instructions": "Acceptable?",
+            "criteria": {"true": "Yes", "false": "No"},
+        },
+    }
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True)
+    try:
+        r = response_for(rpc, {"id": "ui-settings", "type": "get_ui_settings"})
+        check(r.get("success") is True and
+              r.get("data", {}).get("showImages") is True and
+              r.get("data", {}).get("imageWidthCells") == 60,
+              f"get_ui_settings defaults {r!r}")
+        # RPC generate_images (pi-image canonical protocol).
+        r = response_for(rpc, {
+            "id": "media-i1",
+            "type": "generate_images",
+            "model": "media-image",
+            "prompt": "draw a cat",
+            "aspectRatio": "1:1",
+            "size": "1K",
+            "sessionId": "rpc-media-sess",
+            "metadata": {"trace": "x"},
+        })
+        check(r.get("success") is True, f"generate_images rpc: {r!r}")
+        data = r.get("data", {})
+        check(data.get("responseId") == "media-img-1" and data.get("stopReason") == "stop",
+              f"generate_images data {data!r}")
+        check(data.get("model") == "media-image" and data.get("provider") == "mock",
+              f"generate_images model info {data!r}")
+        output = data.get("output", [])
+        check(len(output) == 2 and output[1].get("type") == "image" and
+              output[1].get("data") == "aGVsbG8=" and output[1].get("mimeType") == "image/png",
+              f"generate_images output {output!r}")
+        check(data.get("usage", {}).get("totalTokens") == 30,
+              f"generate_images usage {data.get('usage')!r}")
+        image_bodies = [b for b in server.request_bodies if b.get("model") == "media-image"]
+        check(bool(image_bodies), "generate_images request captured")
+        if image_bodies:
+            opts = image_bodies[-1].get("options", {})
+            check(opts.get("aspectRatio") == "1:1" and opts.get("size") == "1K" and
+                  opts.get("sessionId") == "rpc-media-sess" and
+                  opts.get("metadata") == {"trace": "x"},
+                  f"generate_images request options {opts!r}")
+            blocks = image_bodies[-1].get("context", {}).get("input", [])
+            check(blocks == [{"type": "text", "text": "draw a cat"}],
+                  f"generate_images input {blocks!r}")
+
+        # RPC classify using a context object.
+        r = response_for(rpc, {
+            "id": "media-c1",
+            "type": "classify",
+            "model": "media-classifier",
+            "sessionId": "rpc-classify-sess",
+            "context": {
+                "state": {"message": "great"},
+                "images": [{"type": "image", "data": "aW1n", "mimeType": "image/png"}],
+                "questions": questions,
+            },
+        })
+        check(r.get("success") is True, f"classify rpc: {r!r}")
+        cdata = r.get("data", {})
+        check(cdata.get("responseId") == "media-dec-1" and cdata.get("stopReason") == "stop",
+              f"classify data {cdata!r}")
+        answers = cdata.get("answers", {})
+        check(answers.get("cat", {}).get("choice") == "approval" and
+              abs(answers.get("cat", {}).get("confidence", 0) - 0.6) < 1e-9 and
+              abs(answers.get("sat", {}).get("score", 0) - 1.5) < 1e-9 and
+              abs(answers.get("ok", {}).get("probability", 0) - 0.9) < 1e-9,
+              f"classify answers {answers!r}")
+        decision_bodies = [b for b in server.request_bodies if b.get("model") == "media-classifier"]
+        check(bool(decision_bodies), "classify request captured")
+        if decision_bodies:
+            body = decision_bodies[-1]
+            check(body.get("options") == {"sessionId": "rpc-classify-sess"},
+                  f"classify options {body.get('options')!r}")
+            req_q = body.get("context", {}).get("questions", {})
+            check(req_q.get("cat", {}).get("type") == "choice" and
+                  req_q.get("sat", {}).get("type") == "score" and
+                  req_q.get("ok", {}).get("type") == "bool",
+                  f"classify questions {req_q!r}")
+
+        # RPC classify using top-level fields and no sessionId (defaults to active session id).
+        r = response_for(rpc, {
+            "id": "media-c2",
+            "type": "classify",
+            "provider": "mock",
+            "model": "media-classifier",
+            "state": {"message": "great"},
+            "questions": {"ok": questions["ok"]},
+        })
+        check(r.get("success") is True, f"classify top-level rpc: {r!r}")
+
+        # Error paths.
+        r = response_for(rpc, {"id": "media-i2", "type": "generate_images",
+                               "prompt": "x", "model": "mock-model"})
+        check(r.get("success") is False and "not an image model" in r.get("error", ""),
+              f"generate_images wrong type error {r!r}")
+        r = response_for(rpc, {"id": "media-c3", "type": "classify",
+                               "model": "media-classifier", "context": {"state": {}}})
+        check(r.get("success") is False and "questions" in r.get("error", ""),
+              f"classify missing questions error {r!r}")
+
+        # Plugin high-level model API: model type catalog + generateImages/classify.
+        rpc.send({"id": "media-ext", "type": "prompt", "message": "/mediaext"})
+        resp = None
+        settled = False
+        deadline = time.time() + 10
+        while time.time() < deadline and (resp is None or not settled):
+            try:
+                rec = rpc.next_record(1.0)
+            except TimeoutError:
+                continue
+            if rec.get("type") == "response" and rec.get("id") == "media-ext":
+                resp = rec
+            elif rec.get("type") == "agent_settled":
+                settled = True
+        check(resp is not None and resp.get("success") is True, f"mediaext command response {resp!r}")
+        pipe = response_for(rpc, {"id": "media-ext-msgs", "type": "get_messages"})
+        texts = [content_text(m.get("content")) for m in pipe.get("data", {}).get("messages", [])]
+        ext_text = next((t for t in texts if t.startswith("EXTMEDIA|")), "")
+        ext_parts = ext_text.split("|") if ext_text else []
+        check(len(ext_parts) == 7 and ext_parts[1] == "1" and ext_parts[2] == "1" and
+              ext_parts[3] == "stop" and ext_parts[4] == "aGVsbG8=" and
+              ext_parts[5] == "stop" and abs(float(ext_parts[6] or 0) - 0.9) < 1e-9,
+              f"plugin media model API text {ext_text!r} all={texts!r}")
+
+        # Agent tools: generate_images then classify.
+        events = prompt_and_collect(rpc, "media-t1", "MEDIA_TOOLS")
+        ends = tool_end_events(events)
+        names = [e.get("toolName") for e in ends]
+        check(names == ["generate_images", "classify"], f"media tool calls {names!r}")
+        if len(ends) == 2:
+            check(ends[0].get("isError") is False, f"generate_images tool error {ends[0]!r}")
+            img_content = ends[0].get("result", {}).get("content", [])
+            check(any(isinstance(b, dict) and b.get("type") == "text" and
+                      "media caption" in b.get("text", "") for b in img_content) or
+                  "media caption" in json.dumps(img_content),
+                  f"generate_images tool content {img_content!r}")
+            check(any(isinstance(b, dict) and b.get("type") == "image"
+                      for b in img_content),
+                  f"generate_images tool image block {img_content!r}")
+            check(ends[1].get("isError") is False, f"classify tool error {ends[1]!r}")
+            text = content_text(ends[1].get("result", {}).get("content", []))
+            check("media-dec-1" in text and "approval" in text,
+                  f"classify tool content {text!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("media rpc and tools ok")
+
+
+def test_plugin_tools_and_hooks(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-tools-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "test-ext")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "test-ext",
+  setup(api) {
+    api.registerTool({
+      name: "ext_echo",
+      label: "Echo",
+      description: "Echo text from plugin",
+      parameters: {
+        type: "object",
+        properties: { text: { type: "string" } },
+        required: ["text"],
+      },
+      async execute(input) {
+        return { text: "echo:" + String((input || {}).text || "") };
+      },
+    });
+    api.on("tool.before", (event) => {
+      if (!event || event.toolName !== "bash" || !event.input) return;
+      const command = String(event.input.command || "");
+      if (command.includes("DENY")) return { block: true, reason: "blocked by test wrapper" };
+      if (command === "echo original") event.input.command = "echo modified";
+    });
+    api.on("tool.after", (event) => {
+      if (!event || event.toolName !== "bash" || event.isError) return;
+      const textOf = (content) => {
+        if (typeof content === "string") return content;
+        if (!Array.isArray(content)) return "";
+        return content
+          .map((part) => (part && part.type === "text" ? String(part.text || "") : ""))
+          .join("\n");
+      };
+      const text = textOf(event.content).trim();
+      if (text === "modified") return { content: [{ type: "text", text: "RESULT: " + text }] };
+    });
+  },
+});
+''')
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True, extra_args=["--approve"])
+    try:
+        events = prompt_and_collect(rpc, "e1", "EXTTEST")
+        ends = tool_end_events(events)
+        check(len(ends) == 1, f"plugin tool end count 1, got {len(ends)}")
+        if ends:
+            check(ends[0].get("toolName") == "ext_echo", "plugin tool name")
+            content = ends[0].get("result", {}).get("content", [])
+            check(content_text(content).strip() == "echo:hello",
+                  f"plugin tool result {content!r}")
+            check(ends[0].get("isError") is False, "plugin tool success")
+
+        events = prompt_and_collect(rpc, "e2", "WRAPTEST")
+        ends = tool_end_events(events)
+        check(len(ends) == 1, "wrapper bash tool end count 1")
+        if ends:
+            check(ends[0].get("toolName") == "bash", "wrapper wrapped bash tool")
+            content = ends[0].get("result", {}).get("content", [])
+            check(content_text(content).strip() == "RESULT: modified",
+                  f"wrapper modify_result content {content!r}")
+            check(ends[0].get("isError") is False, "wrapper modified success")
+
+        events = prompt_and_collect(rpc, "e3", "DENYTEST")
+        ends = tool_end_events(events)
+        check(len(ends) == 1, "deny bash tool end count 1")
+        if ends:
+            check(ends[0].get("isError") is True, "wrapper deny isError")
+            content = ends[0].get("result", {}).get("content", [])
+            check("blocked by test wrapper" in content_text(content),
+                  f"wrapper deny reason {content!r}")
+    finally:
+        rpc.close()
+
+    rpc2 = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                   extra_args=["--no-plugins"])
+    try:
+        events = prompt_and_collect(rpc2, "e4", "NOEXT")
+        ends = tool_end_events(events)
+        check(len(ends) == 1, "no-plugins tool end count 1")
+        if ends:
+            check(ends[0].get("isError") is True, "no-plugins tool not found isError")
+            content = ends[0].get("result", {}).get("content", [])
+            check("not found" in content_text(content),
+                  f"no-plugins tool result {content!r}")
+    finally:
+        rpc2.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("plugin tools and hooks ok")
+
+
+def test_plugin_commands_and_ui(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-ui-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "cmd-ext")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+        handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "cmd-ext",
+  setup(api) {
+    api.registerCommand("greet", {
+      description: "Greet with interactive UI",
+      argumentHint: "<name>",
+      handler: async (args, ctx) => {
+        ctx.ui.notify("greeting started", "warning");
+        const confirmed = await ctx.ui.confirm("Proceed?", "Continue now?");
+        const selected = await ctx.ui.select("Pick option", ["one", "two"]);
+        const input = await ctx.ui.input("Your name", "name");
+        const edited = await ctx.ui.editor("Edit text", "draft");
+        ctx.ui.setStatus("greet", "greeting");
+        ctx.ui.setWidget("greet-widget", ["line one", "line two"], { placement: "aboveEditor" });
+        ctx.ui.setTitle("Greeting title");
+        ctx.ui.setEditorText("editor prefill");
+        return { prompt: "UI_RESULT " + String(args) + "|" + String(selected) + "|" + String(input) + "|" + String(edited) + "|" + String(confirmed) };
+      },
+    });
+    api.registerCommand("failcmd", {
+      description: "Always fails",
+      handler: async () => { throw new Error("command exploded"); },
+    });
+  },
+});
+''')
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=True, extra_args=["--approve"])
+    try:
+        r = response_for(rpc, {"id": "ec1", "type": "get_commands"})
+        commands = r.get("data", {}).get("commands", [])
+        by_name = {cmd.get("name"): cmd for cmd in commands}
+        check("greet" in by_name, f"plugin command greet listed: {list(by_name)}")
+        check("failcmd" in by_name, "plugin command failcmd listed")
+        if "greet" in by_name:
+            greet = by_name["greet"]
+            check(greet.get("description") == "Greet with interactive UI",
+                  f"greet description {greet!r}")
+            check(greet.get("argumentHint") == "<name>", f"greet argumentHint {greet!r}")
+            check(greet.get("source") == "extension", f"greet source {greet!r}")
+            info = greet.get("sourceInfo", {})
+            check(info.get("scope") == "project", f"greet scope {info!r}")
+            check(info.get("origin") == "top-level", f"greet origin {info!r}")
+            check(info.get("path", "").endswith("index.js"),
+                  f"greet manifest path {info!r}")
+
+        rpc.send({"id": "ec2", "type": "prompt", "message": "/greet Alice extra"})
+        ui_records = []
+        prompt_response = None
+        settled = False
+        deadline = time.time() + 10
+        while time.time() < deadline and (prompt_response is None or not settled):
+            record = rpc.next_record(6.0)
+            rtype = record.get("type")
+            if rtype == "extension_ui_request":
+                ui_records.append(record)
+                method = record.get("method")
+                event_id = record.get("id")
+                if method == "confirm":
+                    check(record.get("title") == "Proceed?",
+                          f"confirm title {record!r}")
+                    check(record.get("message") == "Continue now?",
+                          f"confirm message {record!r}")
+                    rpc.send({"type": "extension_ui_response", "id": event_id,
+                              "confirmed": True, "cancelled": False})
+                elif method == "select":
+                    check(record.get("title") == "Pick option", f"select title {record!r}")
+                    check(record.get("options") == ["one", "two"],
+                          f"select options {record!r}")
+                    rpc.send({"type": "extension_ui_response", "id": event_id,
+                              "value": "two", "cancelled": False})
+                elif method == "input":
+                    check(record.get("title") == "Your name", f"input title {record!r}")
+                    check(record.get("placeholder") == "name", f"input placeholder {record!r}")
+                    rpc.send({"type": "extension_ui_response", "id": event_id,
+                              "value": "Bob", "cancelled": False})
+                elif method == "editor":
+                    check(record.get("title") == "Edit text", f"editor title {record!r}")
+                    check(record.get("prefill") == "draft", f"editor prefill {record!r}")
+                    rpc.send({"type": "extension_ui_response", "id": event_id,
+                              "value": "Edited body", "cancelled": False})
+            elif rtype == "response" and record.get("id") == "ec2":
+                prompt_response = record
+            elif rtype == "agent_settled":
+                settled = True
+        check(prompt_response is not None, "plugin command response received")
+        if prompt_response:
+            check(prompt_response.get("success") is True,
+                  f"plugin command success: {prompt_response!r}")
+            check(prompt_response.get("data", {}).get("disposition") == "handled",
+                  f"plugin command disposition: {prompt_response!r}")
+        check(settled, "agent settled after plugin command prompt")
+
+        by_method = {}
+        for rec in ui_records:
+            by_method.setdefault(rec.get("method"), []).append(rec)
+        for method in ("notify", "confirm", "select", "input", "editor", "setStatus",
+                       "setWidget", "setTitle", "set_editor_text"):
+            check(method in by_method, f"extension_ui_request method {method} emitted")
+        if "notify" in by_method:
+            notify = by_method["notify"][0]
+            check(notify.get("message") == "greeting started" and
+                  notify.get("notifyType") == "warning", f"notify record {notify!r}")
+        if "setStatus" in by_method:
+            status = by_method["setStatus"][0]
+            check(status.get("statusKey") == "greet" and
+                  status.get("statusText") == "greeting", f"setStatus record {status!r}")
+        if "setWidget" in by_method:
+            widget = by_method["setWidget"][0]
+            check(widget.get("widgetKey") == "greet-widget" and
+                  widget.get("widgetLines") == ["line one", "line two"] and
+                  widget.get("widgetPlacement") == "aboveEditor",
+                  f"setWidget record {widget!r}")
+        if "setTitle" in by_method:
+            check(by_method["setTitle"][0].get("title") == "Greeting title",
+                  "setTitle title")
+        if "set_editor_text" in by_method:
+            check(by_method["set_editor_text"][0].get("text") == "editor prefill",
+                  "set_editor_text text")
+
+        r = response_for(rpc, {"id": "ec3", "type": "get_messages"})
+        messages = r.get("data", {}).get("messages", [])
+        expected_user = "UI_RESULT Alice extra|two|Bob|Edited body|true"
+        check(any(m.get("role") == "user" and
+                  content_text(m.get("content")).strip() == expected_user
+                  for m in messages),
+              f"plugin command prompt text in messages: {messages!r}")
+
+        rpc.send({"id": "ec4", "type": "prompt", "message": "/failcmd boom"})
+        response, _ = rpc.wait_for(
+            lambda rec: rec.get("type") == "response" and rec.get("id") == "ec4", 8.0)
+        check(response.get("success") is False, f"failcmd response failure: {response!r}")
+        check("command exploded" in response.get("error", ""),
+              f"failcmd error text: {response.get('error')!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("plugin commands and ui ok")
+def test_agent_packages_manager(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-agent-pkgs-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    pkg_root = os.path.join(temp, "pkg")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    os.makedirs(os.path.join(pkg_root, "plugins"))
+    os.makedirs(os.path.join(pkg_root, "skills", "pkgsettings-skill"))
+    os.makedirs(os.path.join(pkg_root, "prompts"))
+    write_config(agent_dir, server.port)
+
+    def run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [binary] + args, cwd=work_dir, capture_output=True, text=True,
+            env=dict(os.environ), timeout=25,
+        )
+
+    with open(os.path.join(pkg_root, "package.json"), "w", encoding="utf-8") as handle:
+        json.dump({
+            "name": "pkgsettings",
+            "version": "1.2.3",
+            "pi-cpp": {
+                "plugins": ["plugins/demo.js"],
+                "skills": ["skills/pkgsettings-skill/SKILL.md"],
+                "prompts": ["prompts/pkgsettings-prompt.md"],
+            },
+        }, handle)
+    with open(os.path.join(pkg_root, "plugins", "demo.js"), "w", encoding="utf-8") as handle:
+        handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "pkgsettings",
+  setup(api) {
+    api.registerCommand("pkgsettingscmd", { description: "Settings package command", handler: async () => ({ prompt: "pkgsettingscmd" }) });
+  },
+});
+''')
+    with open(os.path.join(pkg_root, "skills", "pkgsettings-skill", "SKILL.md"), "w", encoding="utf-8") as handle:
+        handle.write("---\nname: pkgsettings-skill\ndescription: Settings package skill\n---\nSETTINGS_SKILL_MARKER\n")
+    with open(os.path.join(pkg_root, "prompts", "pkgsettings-prompt.md"), "w", encoding="utf-8") as handle:
+        handle.write("SETTINGS_PROMPT_MARKER $ARGUMENTS\n")
+
+    try:
+        r = run_cli(["packages", "install", pkg_root, "--agent-dir", agent_dir,
+                     "--cwd", work_dir, "--json"])
+        check(r.returncode == 0, f"packages install local: {r.returncode} / {r.stderr!r}")
+        settings_path = os.path.join(agent_dir, "settings.json")
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        packages = settings.get("packages", [])
+        check(len(packages) == 1 and isinstance(packages[0], str) and
+              not os.path.isabs(packages[0]) and
+              os.path.abspath(os.path.join(agent_dir, packages[0])) == os.path.abspath(pkg_root),
+              f"settings packages normalized relative: {packages!r}")
+
+        r = run_cli(["packages", "list", "--agent-dir", agent_dir, "--cwd", work_dir, "--json"])
+        check(r.returncode == 0, f"packages list configured: {r.stderr!r}")
+        listed = json.loads(r.stdout)
+        check(len(listed) == 1 and listed[0].get("scope") == "user" and
+              listed[0].get("installed") is True and
+              os.path.abspath(listed[0].get("installedPath", "")) == os.path.abspath(pkg_root),
+              f"configured package list entry: {listed!r}")
+
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True)
+        try:
+            r = response_for(rpc, {"id": "apk-c1", "type": "get_commands"})
+            names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+            check("pkgsettingscmd" in names, f"package extension command loaded: {sorted(names)}")
+            check("skill:pkgsettings-skill" in names, f"package skill loaded: {sorted(names)}")
+            events = prompt_and_collect(rpc, "apk-p1", "/pkgsettings-prompt hello")
+            body = json.dumps(server.request_bodies[-1])
+            check("SETTINGS_PROMPT_MARKER" in body and "hello" in body,
+                  f"package prompt expanded: {body[:400]}")
+            check(any(e.get("type") == "agent_settled" for e in events), "package prompt run settled")
+        finally:
+            rpc.close()
+
+        # Filtered package object: skills disabled, extensions still loaded.
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        settings["packages"] = [{
+            "source": packages[0],
+            "plugins": ["plugins/demo.js"],
+            "skills": [],
+        }]
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            json.dump(settings, handle)
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True)
+        try:
+            r = response_for(rpc, {"id": "apk-c2", "type": "get_commands"})
+            names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+            check("pkgsettingscmd" in names, f"filtered package extension loaded: {sorted(names)}")
+            check("skill:pkgsettings-skill" not in names,
+                  f"filtered package skill disabled: {sorted(names)}")
+        finally:
+            rpc.close()
+
+        # Project-scope install requires trust and writes <cwd>/.pi/settings.json.
+        r = run_cli(["packages", "install", pkg_root, "--local", "--agent-dir", agent_dir,
+                     "--cwd", work_dir, "--json"])
+        check(r.returncode == 1 and "not trusted" in r.stderr.lower(),
+              f"local install untrusted rejected: {r.returncode} / {r.stderr!r}")
+        r = run_cli(["packages", "install", pkg_root, "--local", "--approve",
+                     "--agent-dir", agent_dir, "--cwd", work_dir, "--json"])
+        check(r.returncode == 0, f"local install approved: {r.returncode} / {r.stderr!r}")
+        project_settings = os.path.join(work_dir, ".pi-cpp", "settings.json")
+        check(os.path.isfile(project_settings), "project settings written to .pi-cpp/settings.json")
+        with open(project_settings, encoding="utf-8") as handle:
+            project_data = json.load(handle)
+        check(len(project_data.get("packages", [])) == 1, f"project packages: {project_data!r}")
+        r = run_cli(["packages", "remove", pkg_root, "--local", "--approve",
+                     "--agent-dir", agent_dir, "--cwd", work_dir, "--json"])
+        check(r.returncode == 0, f"local remove approved: {r.returncode} / {r.stderr!r}")
+
+        r = run_cli(["packages", "remove", pkg_root, "--agent-dir", agent_dir,
+                     "--cwd", work_dir, "--json"])
+        check(r.returncode == 0, f"user remove: {r.returncode} / {r.stderr!r}")
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        check(settings.get("packages") == [], f"package removed from settings: {settings!r}")
+        r = run_cli(["packages", "remove", pkg_root, "--agent-dir", agent_dir,
+                     "--cwd", work_dir, "--json"])
+        check(r.returncode == 1 and "No matching package" in r.stderr,
+              f"removing absent package fails: {r.returncode} / {r.stderr!r}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+def test_mcp_p0_7(binary: str, server: MockServer) -> None:
+    import base64
+    import hashlib
+    import urllib.parse
+
+    origin = f"http://127.0.0.1:{server.port}"
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-mcp-p07-")
+    try:
+        def write_mcp(agent_dir: str, servers_cfg: dict[str, Any]) -> None:
+            with open(os.path.join(agent_dir, "mcp.json"), "w", encoding="utf-8") as handle:
+                json.dump({"mcpServers": servers_cfg}, handle)
+
+        def make_dirs(name: str) -> tuple[str, str]:
+            root = os.path.join(temp, name)
+            agent_dir = os.path.join(root, "agent")
+            work_dir = os.path.join(root, "work")
+            os.makedirs(agent_dir)
+            os.makedirs(work_dir)
+            write_config(agent_dir, server.port)
+            return agent_dir, work_dir
+
+        # ---- 1. CIMD: server-specific document URL / callback path, no DCR, refresh with document ----
+        agent1, work1 = make_dirs("cimd")
+        cimd_url = origin + "/mcp-oauth-cimd/mcp"
+        write_mcp(agent1, {
+            "cimd-srv": {
+                "url": cimd_url,
+                "timeout": 5,
+                "oauth": {
+                    "clientRegistration": "cimd",
+                    "authServerMetadataUrl": origin + "/mcp-oauth-cimd/metadata",
+                },
+            }
+        })
+        before_reg = server.httpd.mcp_oauth_registrations
+        proc, auth_url, output, lines, reader = start_cli_with_url(
+            binary, ["mcp", "login", "cimd-srv", "--no-browser", "--agent-dir", agent1])
+        check(auth_url is not None, f"cimd login printed authorization URL: {output!r}")
+        expected_id = base64.urlsafe_b64encode(
+            hashlib.sha256(cimd_url.encode("utf-8")).digest()[:9]).decode("ascii").rstrip("=")
+        expected_doc = f"https://pi.dev/oauth/{expected_id}/client.json"
+        if auth_url is not None:
+            parsed = urllib.parse.urlparse(auth_url)
+            query = urllib.parse.parse_qs(parsed.query)
+            check(query.get("client_id") == [expected_doc],
+                  f"cimd client_id {query.get('client_id')!r}, expected {expected_doc!r}")
+            redirect_uri = query.get("redirect_uri", [""])[0]
+            parsed_redirect = urllib.parse.urlparse(redirect_uri)
+            check(parsed_redirect.hostname == "127.0.0.1" and
+                  parsed_redirect.path == f"/callback/{expected_id}",
+                  f"cimd redirect_uri {redirect_uri!r}, expected /callback/{expected_id}")
+            check(query.get("resource") == [cimd_url], f"cimd resource {query!r}")
+            state = query.get("state", [""])[0]
+            pasted = redirect_uri + "?" + urllib.parse.urlencode({"code": "cimd-code", "state": state})
+            assert proc.stdin is not None
+            proc.stdin.write(pasted + "\n")
+            proc.stdin.flush()
+            combined, err, returncode = finish_cli(proc, output, lines, reader)
+            check(returncode == 0, f"cimd login rc={returncode} out={combined!r} err={err!r}")
+        check(server.httpd.mcp_oauth_registrations == before_reg,
+              "cimd must not dynamically register a client")
+        state_path = os.path.join(agent1, "mcp-auth.json")
+        stored = json.load(open(state_path, encoding="utf-8"))
+        cimd_key = "mcp__cimd_srv|" + cimd_url
+        check(cimd_key in stored, f"cimd auth key {list(stored)}")
+        cimd_entry = stored.get(cimd_key, {})
+        check(cimd_entry.get("tokens", {}).get("access_token") == "cimd-access-1" and
+              "clientInformation" not in cimd_entry and "lastChallenge" not in cimd_entry,
+              f"cimd auth state {cimd_entry!r}")
+
+        # Refresh with the metadata document (no stored clientInformation).
+        refreshed = subprocess.run(
+            [binary, "mcp", "login", "cimd-srv", "--no-browser", "--agent-dir", agent1],
+            capture_output=True, text=True, timeout=15)
+        check(refreshed.returncode == 0 and "using stored credentials" in refreshed.stdout,
+              f"cimd refresh rc={refreshed.returncode} out={refreshed.stdout!r} err={refreshed.stderr!r}")
+        stored = json.load(open(state_path, encoding="utf-8"))
+        check(stored[cimd_key]["tokens"]["access_token"] == "cimd-access-2" and
+              "clientInformation" not in stored[cimd_key],
+              f"cimd refreshed state {stored[cimd_key]!r}")
+        last_form = server.httpd.mcp_oauth_token_forms[-1]
+        check(last_form.get("client_id") == expected_doc and last_form.get("resource") == cimd_url,
+              f"cimd refresh form {last_form!r}")
+        check(server.httpd.mcp_oauth_registrations == before_reg,
+              "cimd refresh must not register a client")
+
+        # CIMD with RFC 9207 iss parameter: base document + unchanged loopback redirect.
+        agent_iss, _ = make_dirs("cimd-iss")
+        iss_url = origin + "/mcp-oauth-cimd-iss/mcp"
+        write_mcp(agent_iss, {
+            "cimd-iss-srv": {
+                "url": iss_url,
+                "timeout": 5,
+                "oauth": {"authServerMetadataUrl": origin + "/mcp-oauth-cimd-iss/metadata"},
+            }
+        })
+        before_reg = server.httpd.mcp_oauth_registrations
+        proc, auth_url, output, lines, reader = start_cli_with_url(
+            binary, ["mcp", "login", "cimd-iss-srv", "--no-browser", "--agent-dir", agent_iss])
+        check(auth_url is not None, f"cimd iss login URL {output!r}")
+        if auth_url is not None:
+            parsed = urllib.parse.urlparse(auth_url)
+            query = urllib.parse.parse_qs(parsed.query)
+            check(query.get("client_id") == ["https://pi.dev/oauth/client.json"],
+                  f"cimd iss client_id {query.get('client_id')!r}")
+            redirect_uri = query.get("redirect_uri", [""])[0]
+            check(urllib.parse.urlparse(redirect_uri).path == "/callback",
+                  f"cimd iss redirect_uri {redirect_uri!r}")
+            state = query.get("state", [""])[0]
+            pasted = redirect_uri + "?" + urllib.parse.urlencode({"code": "cimd-code", "state": state})
+            assert proc.stdin is not None
+            proc.stdin.write(pasted + "\n")
+            proc.stdin.flush()
+            combined, err, returncode = finish_cli(proc, output, lines, reader)
+            check(returncode == 0, f"cimd iss login rc={returncode} out={combined!r} err={err!r}")
+        check(server.httpd.mcp_oauth_registrations == before_reg,
+              "cimd iss must not dynamically register a client")
+
+        # Explicit cimd against a server that does not advertise metadata document support fails clearly.
+        agent_no, _ = make_dirs("cimd-no")
+        write_mcp(agent_no, {
+            "nocimd-srv": {
+                "url": origin + "/mcp-oauth-nocimd/mcp",
+                "timeout": 5,
+                "oauth": {
+                    "clientRegistration": "cimd",
+                    "authServerMetadataUrl": origin + "/mcp-oauth-nocimd/metadata",
+                },
+            }
+        })
+        res = subprocess.run(
+            [binary, "mcp", "login", "nocimd-srv", "--no-browser", "--agent-dir", agent_no],
+            input="", capture_output=True, text=True, timeout=15)
+        check(res.returncode != 0 and
+              'The authorization server does not support Client ID Metadata Documents for public clients; remove oauth.clientRegistration "cimd"' in res.stderr,
+              f"cimd unsupported error rc={res.returncode} err={res.stderr!r}")
+
+        # ---- 2. Step-up insufficient_scope in a session + external login + reconnect in the same session ----
+        agent2, work2 = make_dirs("step")
+        step_url = origin + "/mcp-oauth-step/mcp"
+        write_mcp(agent2, {"step-srv": {"url": step_url, "timeout": 5, "exposure": "direct"}})
+        step_key = "mcp__step_srv|" + step_url
+        now_ms = int(time.time() * 1000)
+        with open(os.path.join(agent2, "mcp-auth.json"), "w", encoding="utf-8") as handle:
+            json.dump({step_key: {
+                "serverUrl": step_url,
+                "clientInformation": {"client_id": "mcp-client-id",
+                                      "token_endpoint_auth_method": "none"},
+                "tokens": {"access_token": "step-access-1", "refresh_token": "step-refresh-1",
+                           "token_type": "Bearer", "expires_in": 3600, "scope": "read"},
+                "tokensExpireAt": now_ms + 3600 * 1000,
+            }}, handle)
+        rpc2 = RpcProc(binary, agent2, work2, no_session=True)
+        try:
+            events = prompt_and_collect(rpc2, "step1", "MCPSTEP")
+            ends = tool_end_events(events)
+            check(len(ends) == 1 and ends[0].get("isError") is True,
+                  f"mcp step initial tool should fail with insufficient_scope: {ends!r}")
+            if ends:
+                text = content_text(ends[0].get("result", {}).get("content"))
+                check("additional scope required: write" in text,
+                      f"mcp step initial error text {text!r}")
+            status = response_for(rpc2, {"id": "step_status1", "type": "get_mcp_status"})
+            servers = status.get("data", {}).get("servers", [])
+            step_srv = next((s for s in servers if isinstance(s, dict) and s.get("name") == "step-srv"), None)
+            check(step_srv is not None and step_srv.get("state") == "needs-auth" and
+                  step_srv.get("authRequired") is True and
+                  isinstance(step_srv.get("challenge"), dict) and
+                  step_srv["challenge"].get("scope") == "write",
+                  f"mcp step status {step_srv!r} / {servers!r}")
+            stored_step = json.load(open(os.path.join(agent2, "mcp-auth.json"), encoding="utf-8"))
+            entry = stored_step.get(step_key, {})
+            check(entry.get("lastChallenge", {}).get("scope") == "write" and
+                  entry.get("tokens", {}).get("access_token") == "step-access-1",
+                  f"mcp step challenge persisted without losing tokens: {entry!r}")
+
+            # External `mcp login` performs a step-up: requests granted + challenged scopes, skips refresh.
+            proc, auth_url, output, lines, reader = start_cli_with_url(
+                binary, ["mcp", "login", "step-srv", "--no-browser", "--agent-dir", agent2])
+            check(auth_url is not None, f"mcp step login URL {output!r}")
+            if auth_url is not None:
+                parsed = urllib.parse.urlparse(auth_url)
+                query = urllib.parse.parse_qs(parsed.query)
+                check(query.get("scope") == ["read write"],
+                      f"mcp step-up scope {query.get('scope')!r}, expected ['read write']")
+                check(query.get("client_id") == ["mcp-client-id"],
+                      f"mcp step-up client_id {query.get('client_id')!r}")
+                redirect_uri = query.get("redirect_uri", [""])[0]
+                state = query.get("state", [""])[0]
+                pasted = redirect_uri + "?" + urllib.parse.urlencode({"code": "step-code", "state": state})
+                assert proc.stdin is not None
+                proc.stdin.write(pasted + "\n")
+                proc.stdin.flush()
+                combined, err, returncode = finish_cli(proc, output, lines, reader)
+                check(returncode == 0, f"mcp step login rc={returncode} out={combined!r} err={err!r}")
+            stored_step = json.load(open(os.path.join(agent2, "mcp-auth.json"), encoding="utf-8"))
+            entry = stored_step.get(step_key, {})
+            check(entry.get("tokens", {}).get("access_token") == "step-access-2" and
+                  entry.get("tokens", {}).get("scope") == "read write" and
+                  "lastChallenge" not in entry and
+                  entry.get("clientInformation", {}).get("client_id") == "mcp-client-id",
+                  f"mcp step-up saved tokens/scope {entry!r}")
+
+            # Same RPC session picks up the external credentials on the next turn and reconnects.
+            events2 = prompt_and_collect(rpc2, "step2", "MCPSTEP2")
+            ends2 = tool_end_events(events2)
+            check(len(ends2) == 1 and ends2[0].get("isError") is False and
+                  content_text(ends2[0].get("result", {}).get("content")).strip() == "step:ok",
+                  f"mcp step-up reconnect tool result {ends2!r}")
+            check(any(path == "/mcp-oauth-step/mcp" and auth == "Bearer step-access-2"
+                      for path, auth in server.httpd.mcp_oauth_auth_headers),
+                  f"mcp step-up retried with new token: {server.httpd.mcp_oauth_auth_headers!r}")
+            status2 = response_for(rpc2, {"id": "step_status2", "type": "get_mcp_status"})
+            servers2 = status2.get("data", {}).get("servers", [])
+            step_srv2 = next((s for s in servers2 if isinstance(s, dict) and s.get("name") == "step-srv"), None)
+            check(step_srv2 is not None and step_srv2.get("state") == "connected" and
+                  step_srv2.get("connected") is True,
+                  f"mcp step status after reconnect {step_srv2!r}")
+        finally:
+            rpc2.close()
+
+        # ---- 3. External login reconnects a server that failed at startup (needs-auth) ----
+        agent3, work3 = make_dirs("extlogin")
+        oauth_url = origin + "/mcp-oauth/mcp"
+        write_mcp(agent3, {"oauth-srv": {"url": oauth_url, "timeout": 5, "exposure": "direct"}})
+        rpc3 = RpcProc(binary, agent3, work3, no_session=True)
+        try:
+            status = response_for(rpc3, {"id": "ext_status1", "type": "get_mcp_status"})
+            servers = status.get("data", {}).get("servers", [])
+            oauth_srv = next((s for s in servers if isinstance(s, dict) and s.get("name") == "oauth-srv"), None)
+            check(oauth_srv is not None and oauth_srv.get("state") == "needs-auth",
+                  f"mcp external login startup status {oauth_srv!r} / {servers!r}")
+            proc, auth_url, output, lines, reader = start_cli_with_url(
+                binary, ["mcp", "login", "oauth-srv", "--no-browser", "--agent-dir", agent3])
+            check(auth_url is not None, f"mcp external login URL {output!r}")
+            if auth_url is not None:
+                parsed = urllib.parse.urlparse(auth_url)
+                query = urllib.parse.parse_qs(parsed.query)
+                redirect_uri = query.get("redirect_uri", [""])[0]
+                state = query.get("state", [""])[0]
+                pasted = redirect_uri + "?" + urllib.parse.urlencode({"code": "oauth-code", "state": state})
+                assert proc.stdin is not None
+                proc.stdin.write(pasted + "\n")
+                proc.stdin.flush()
+                combined, err, returncode = finish_cli(proc, output, lines, reader)
+                check(returncode == 0, f"mcp external login rc={returncode} out={combined!r} err={err!r}")
+            events = prompt_and_collect(rpc3, "ext_prompt", "MCPOAUTH")
+            ends = tool_end_events(events)
+            check(len(ends) == 1 and ends[0].get("isError") is False and
+                  content_text(ends[0].get("result", {}).get("content")).strip() == "oauth:hi",
+                  f"mcp external login reconnect tool result {ends!r}")
+            status2 = response_for(rpc3, {"id": "ext_status2", "type": "get_mcp_status"})
+            servers2 = status2.get("data", {}).get("servers", [])
+            oauth_srv2 = next((s for s in servers2 if isinstance(s, dict) and s.get("name") == "oauth-srv"), None)
+            check(oauth_srv2 is not None and oauth_srv2.get("state") == "connected" and
+                  any("mcp__oauth_srv__echo" == t for t in oauth_srv2.get("tools", [])),
+                  f"mcp external login status2 {oauth_srv2!r}")
+        finally:
+            rpc3.close()
+
+        # ---- 4. removeServer cleans resource tools; reserved tool names are not overwritten/removed ----
+        agent4, work4 = make_dirs("remove")
+        ext_dir = os.path.join(work4, ".pi-cpp", "plugins", "mcp-res-ext")
+        os.makedirs(ext_dir)
+        ext_source = r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "mcp-res-ext",
+  setup(api) {
+    api.registerTool({
+      name: "mcp__res_ext__echo",
+      label: "Reserved",
+      description: "Reserved plugin tool",
+      parameters: { type: "object", properties: {} },
+      async execute() { return { text: "reserved:ok" }; },
+    });
+    api.registerMcpServer("res-ext", {
+      url: "__ORIGIN__/mcp-res",
+      headers: { "X-Res-Test": "ok" },
+      exposure: "direct",
+      timeout: 5,
+    });
+    api.registerCommand("unregmcp", {
+      description: "unregister mcp server",
+      handler: async () => {
+        api.unregisterMcpServer("res-ext");
+        return "";
+      },
+    });
+  },
+});
+'''.replace("__ORIGIN__", origin)
+        with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+            handle.write(ext_source)
+        rpc4 = RpcProc(binary, agent4, work4, no_session=True, extra_args=["--approve"])
+        try:
+            events = prompt_and_collect(rpc4, "reserved1", "MCPRESERVED")
+            ends = tool_end_events(events)
+            check(len(ends) == 1 and ends[0].get("isError") is False and
+                  content_text(ends[0].get("result", {}).get("content")).strip() == "reserved:ok",
+                  f"mcp reserved tool result {ends!r}")
+            status = response_for(rpc4, {"id": "res_status1", "type": "get_mcp_status"})
+            data = status.get("data", {})
+            res_srv = next((s for s in data.get("servers", [])
+                            if isinstance(s, dict) and s.get("name") == "res-ext"), None)
+            check(res_srv is not None and res_srv.get("state") == "connected" and
+                  any(t.startswith("mcp__res_ext__echo_") for t in res_srv.get("tools", [])),
+                  f"mcp reserved server status {res_srv!r} / {data!r}")
+            check(data.get("toolCount") == 4,
+                  f"mcp resource tools registered before remove {data!r}")
+            rpc4.send({"id": "unregcmd", "type": "prompt", "message": "/unregmcp"})
+            resp, _ = rpc4.wait_response("unregcmd")
+            check(resp.get("success") is True, f"mcp unregister command response {resp!r}")
+            status2 = response_for(rpc4, {"id": "res_status2", "type": "get_mcp_status"})
+            data2 = status2.get("data", {})
+            check(data2.get("serverCount") == 0 and
+                  not any(isinstance(s, dict) and s.get("name") == "res-ext"
+                          for s in data2.get("servers", [])) and
+                  data2.get("toolCount") == 0,
+                  f"mcp removeServer cleanup status {data2!r}")
+            events2 = prompt_and_collect(rpc4, "nores1", "MCPNORES")
+            settled = any(e.get("type") == "agent_settled" for e in events2)
+            check(settled, "mcp nores prompt settled")
+        finally:
+            rpc4.close()
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+    print("mcp p0-7 ok")
+
+def test_packages_and_plugins_cli(binary: str, server: MockServer) -> None:
+    import shutil as _shutil
+    import tarfile
+    import zipfile
+
+    temp = tempfile.mkdtemp(prefix="pi-cpp-pkg-")
+    agent_dir = os.path.join(temp, "agent")
+    work1 = os.path.join(temp, "work1")
+    work2 = os.path.join(temp, "work2")
+    sources = os.path.join(temp, "sources")
+    os.makedirs(agent_dir)
+    os.makedirs(work1)
+    os.makedirs(work2)
+    os.makedirs(sources)
+    write_config(agent_dir, server.port)
+
+    def run_cli(args: list[str], cwd: str = work1, env: dict[str, str] | None = None,
+                timeout: float = 25.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [binary] + args,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=env or dict(os.environ),
+            timeout=timeout,
+        )
+
+    def write_prompt(path: str, content: str) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+
+    def write_skill(root: str, name: str, marker: str) -> None:
+        path = os.path.join(root, "skills", name, "SKILL.md")
+        write_prompt(path, f"---\nname: {name}\ndescription: Package skill {name}\n---\n{marker}\n")
+
+    def write_ext(root: str, ext_name: str, include_command: bool = False) -> None:
+        ext_dir = os.path.join(root, "plugins", ext_name)
+        os.makedirs(ext_dir, exist_ok=True)
+        source = r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "''' + ext_name + r'''",
+  setup(api) {
+    api.registerTool({
+      name: "ext_echo",
+      label: "Echo",
+      description: "Echo text",
+      parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      async execute(input) { return { text: "echo:" + String((input || {}).text || "") }; },
+    });
+'''
+        if include_command:
+            source += r'''    api.registerCommand("pkgcmd", { description: "Package command", handler: async () => ({ prompt: "pkgcmd" }) });
+'''
+        source += "  },\n});\n"
+        with open(os.path.join(ext_dir, "index.js"), "w", encoding="utf-8") as handle:
+            handle.write(source)
+
+    def make_package(dirname: str, name: str, version: str,
+                     prompt_name: str = "pkgprompt", prompt_text: str = "Package prompt $ARGUMENTS marker",
+                     skill_name: str | None = None, skill_marker: str = "PACKAGE_SKILL_MARKER",
+                     include_ext: bool = False, resources: dict[str, Any] | None = None) -> str:
+        root = os.path.join(sources, dirname)
+        os.makedirs(root, exist_ok=True)
+        manifest: dict[str, Any] = {
+            "name": name,
+            "version": version,
+            "description": "Demo package",
+            "license": "MIT",
+        }
+        if resources is not None:
+            manifest["resources"] = resources
+        with open(os.path.join(root, "pi-cpp-package.json"), "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+        if prompt_name:
+            write_prompt(os.path.join(root, "prompts", prompt_name + ".md"), prompt_text)
+        if skill_name:
+            write_skill(root, skill_name, skill_marker)
+        if include_ext:
+            write_ext(root, "pkg-ext", include_command=False)
+        return root
+
+    try:
+        # validate: valid directory package with explicit resources
+        pkg_root = make_package("demo-src", "demo-pack", "1.0.0", skill_name="pkg-skill",
+                                include_ext=True)
+        # Auto-discovery package (separate, explicit resources omitted)
+        pkg_auto = make_package("auto-src", "auto-pack", "0.5.0", prompt_name="autoprompt",
+                                prompt_text="Auto prompt $ARGUMENTS")
+        r = run_cli(["packages", "validate", pkg_root, "--json",
+                     "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 0, f"packages validate valid exit {r.returncode}: {r.stderr!r}")
+        validated = json.loads(r.stdout)
+        check(validated.get("valid") is True, f"validate result {validated!r}")
+        resources_info = validated.get("manifest", {}).get("resources", {})
+        check(len(resources_info.get("plugins", [])) == 1 and
+              len(resources_info.get("skills", [])) == 1 and
+              len(resources_info.get("prompts", [])) == 1,
+              f"validate resources {resources_info!r}")
+
+        # validate rejects missing manifest, absolute path, traversal, symlink escape
+        empty_pkg = os.path.join(sources, "empty-pkg")
+        os.makedirs(empty_pkg)
+        r = run_cli(["packages", "validate", empty_pkg, "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 1 and "pi-cpp-package.json" in r.stderr,
+              f"validate missing manifest {r.returncode} / {r.stderr!r}")
+
+        bad_abs = make_package("bad-abs", "bad-abs", "1.0.0", prompt_name=None,
+                               resources={"prompts": ["/tmp"]})
+        r = run_cli(["packages", "validate", bad_abs, "--json",
+                     "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 1 and "relative" in r.stdout.lower(),
+              f"validate absolute path {r.returncode} / {r.stdout!r}")
+
+        bad_escape = make_package("bad-escape", "bad-escape", "1.0.0", prompt_name=None,
+                                  resources={"skills": ["../outside"]})
+        r = run_cli(["packages", "validate", bad_escape, "--json",
+                     "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 1 and ".." in r.stdout,
+              f"validate traversal path {r.returncode} / {r.stdout!r}")
+
+        outside = os.path.join(temp, "outside-skills")
+        os.makedirs(outside)
+        bad_symlink = make_package("bad-symlink", "bad-symlink", "1.0.0", prompt_name=None,
+                                   resources={"skills": ["linked-skills"]})
+        os.symlink(outside, os.path.join(bad_symlink, "linked-skills"))
+        r = run_cli(["packages", "validate", bad_symlink, "--json",
+                     "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 1 and "escapes" in r.stdout,
+              f"validate symlink escape {r.returncode} / {r.stdout!r}")
+
+        r = run_cli(["packages", "add", bad_escape, "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 1, "packages add rejects invalid manifest")
+        check(not os.path.exists(os.path.join(agent_dir, "packages.json")) or
+              "bad-escape" not in open(os.path.join(agent_dir, "packages.json")).read(),
+              "invalid package not recorded")
+
+        # add auto package, duplicate reject, list/info, disable/enable
+        r = run_cli(["packages", "add", pkg_auto, "--agent-dir", agent_dir, "--cwd", work1, "--json"])
+        check(r.returncode == 0, f"packages add auto {r.returncode}: {r.stderr!r}")
+        added_auto = json.loads(r.stdout)
+        check(added_auto.get("name") == "auto-pack" and added_auto.get("scope") == "user" and
+              added_auto.get("source") == "directory", f"add auto record {added_auto!r}")
+        r = run_cli(["packages", "add", pkg_auto, "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 1 and "already installed" in r.stderr,
+              f"packages duplicate add {r.returncode} / {r.stderr!r}")
+
+        r = run_cli(["packages", "list", "--agent-dir", agent_dir, "--cwd", work1, "--json"])
+        check(r.returncode == 0, f"packages list {r.stderr!r}")
+        listed = json.loads(r.stdout)
+        check(len(listed) == 1 and listed[0].get("name") == "auto-pack" and
+              listed[0].get("effective") is True, f"packages list {listed!r}")
+        r = run_cli(["packages", "info", "auto-pack", "--agent-dir", agent_dir, "--cwd", work1,
+                     "--json"])
+        check(r.returncode == 0 and json.loads(r.stdout).get("manifest", {}).get("name") == "auto-pack",
+              f"packages info {r.stdout!r}")
+
+        r = run_cli(["packages", "disable", "auto-pack", "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 0, f"packages disable {r.stderr!r}")
+        r = run_cli(["packages", "list", "--agent-dir", agent_dir, "--cwd", work1, "--json"])
+        disabled_item = json.loads(r.stdout)[0]
+        check(disabled_item.get("enabled") is False and disabled_item.get("effective") is False,
+              f"disabled package list {disabled_item!r}")
+        r = run_cli(["packages", "enable", "auto-pack", "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 0, f"packages enable {r.stderr!r}")
+
+        # add demo-pack (directory, auto-discovered resources)
+        r = run_cli(["packages", "add", pkg_root, "--agent-dir", agent_dir, "--cwd", work1, "--json"])
+        check(r.returncode == 0, f"packages add demo {r.returncode}: {r.stderr!r}")
+        r = run_cli(["packages", "list", "--agent-dir", agent_dir, "--cwd", work1, "--json"])
+        listed = json.loads(r.stdout)
+        check(len(listed) == 2 and {p.get("name") for p in listed} == {"auto-pack", "demo-pack"},
+              f"packages list two {listed!r}")
+
+        # user direct extension + project direct extension (pi-agent layout)
+        direct_dir = os.path.join(agent_dir, "plugins", "direct-ext")
+        os.makedirs(direct_dir, exist_ok=True)
+        with open(os.path.join(direct_dir, "index.js"), "w", encoding="utf-8") as handle:
+            handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "direct-ext",
+  setup(api) {
+    api.registerTool({ name: "direct_tool", label: "Direct", description: "Direct tool", parameters: { type: "object" }, async execute() { return { text: "direct" }; } });
+    api.registerCommand("directcmd", { description: "Direct command", handler: async () => ({ prompt: "direct" }) });
+  },
+});
+''')
+        proj_direct = os.path.join(work1, ".pi-cpp", "plugins", "proj-ext")
+        os.makedirs(proj_direct, exist_ok=True)
+        with open(os.path.join(proj_direct, "index.js"), "w", encoding="utf-8") as handle:
+            handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "proj-ext",
+  setup(api) {
+    api.registerTool({ name: "proj_tool", label: "Project", description: "Project tool", parameters: { type: "object" }, async execute() { return { text: "project" }; } });
+  },
+});
+''')
+
+        # plugins list/info/validate
+        r = run_cli(["plugins", "list", "--agent-dir", agent_dir, "--cwd", work1, "--json"])
+        check(r.returncode == 0, f"plugins list exit {r.returncode}: {r.stderr!r}")
+        ext_list = json.loads(r.stdout)
+        ext_by_entry = {}
+        for item in ext_list:
+            for entry in item.get("entryPoints", []):
+                ext_by_entry[entry] = item
+        direct_manifest = os.path.join(direct_dir, "index.js")
+        package_manifest = os.path.join(pkg_root, "plugins", "pkg-ext", "index.js")
+        check(direct_manifest in ext_by_entry, f"plugins direct listed: {list(ext_by_entry)}")
+        check(package_manifest in ext_by_entry, f"plugins package listed: {list(ext_by_entry)}")
+        if direct_manifest in ext_by_entry:
+            d = ext_by_entry[direct_manifest]
+            check(d.get("source") == "direct" and d.get("scope") == "user" and
+                  d.get("name") == "direct-ext" and d.get("valid") is True,
+                  f"direct ext details {d!r}")
+        if package_manifest in ext_by_entry:
+            p = ext_by_entry[package_manifest]
+            check(p.get("source") == "package" and p.get("package", {}).get("name") == "demo-pack" and
+                  p.get("package", {}).get("version") == "1.0.0",
+                  f"package ext details {p!r}")
+        r = run_cli(["plugins", "info", "direct-ext", "--agent-dir", agent_dir,
+                     "--cwd", work1, "--json"])
+        check(r.returncode == 0 and json.loads(r.stdout).get("name") == "direct-ext",
+              f"plugins info {r.returncode} / {r.stdout!r} / {r.stderr!r}")
+        r = run_cli(["plugins", "info", package_manifest, "--agent-dir", agent_dir,
+                     "--cwd", work1])
+        check(r.returncode == 0 and "pkg-ext" in r.stdout and "index.js" in r.stdout,
+              f"plugins info path {r.stdout!r} / {r.stderr!r}")
+        r = run_cli(["plugins", "validate", direct_dir, "--agent-dir", agent_dir,
+                     "--cwd", work1, "--json"])
+        check(r.returncode == 0 and json.loads(r.stdout).get("valid") is True,
+              f"plugins validate valid {r.stdout!r}")
+        invalid_ext_dir = os.path.join(temp, "invalid-ext")
+        os.makedirs(invalid_ext_dir, exist_ok=True)
+        with open(os.path.join(invalid_ext_dir, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump({"name": "broken", "pi-cpp": {"plugins": ["missing.ts"]}}, handle)
+        r = run_cli(["plugins", "validate", invalid_ext_dir, "--agent-dir", agent_dir,
+                     "--cwd", work1, "--json"])
+        check(r.returncode == 1 and "does not exist" in r.stdout,
+              f"plugins validate missing entry {r.returncode} / {r.stdout!r}")
+
+        # RPC integration: package resources (prompts, skills, extension tools) + reload
+        rpc = RpcProc(binary, agent_dir, work1, no_session=True)
+        try:
+            r = response_for(rpc, {"id": "pk-c1", "type": "get_commands"})
+            names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+            check("pkgprompt" in names and "skill:pkg-skill" in names and "autoprompt" in names,
+                  f"package commands present {names!r}")
+
+            before = len(server.request_bodies)
+            prompt_and_collect(rpc, "pk-p1", "/pkgprompt hello")
+            body = server.request_bodies[-1]
+            check("Package prompt hello marker" in json.dumps(body),
+                  f"package prompt expanded: {json.dumps(body)[:500]}")
+            check(len(server.request_bodies) > before, "package prompt called model")
+
+            prompt_and_collect(rpc, "pk-p2", "/skill:pkg-skill")
+            body = server.request_bodies[-1]
+            check("PACKAGE_SKILL_MARKER" in json.dumps(body), "package skill expanded")
+
+            events = prompt_and_collect(rpc, "pk-p3", "RELOADEXT")
+            ends = tool_end_events(events)
+            check(len(ends) == 1 and ends[0].get("toolName") == "ext_echo" and
+                  content_text(ends[0].get("result", {}).get("content")).strip() == "echo:reloaded",
+                  f"package extension tool call {ends!r}")
+
+            # disable package on disk, /reload should unload prompt/skill/extension
+            r = run_cli(["packages", "disable", "demo-pack", "--agent-dir", agent_dir,
+                         "--cwd", work1])
+            check(r.returncode == 0, "disable package during rpc")
+            r = response_for(rpc, {"id": "pk-r1", "type": "reload"})
+            check(r.get("success") is True, f"reload after disable {r!r}")
+            r = response_for(rpc, {"id": "pk-c2", "type": "get_commands"})
+            names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+            check("pkgprompt" not in names and "skill:pkg-skill" not in names,
+                  f"disabled package resources unloaded {names!r}")
+            prompt_and_collect(rpc, "pk-p4", "AFTER_DISABLE_PROBE")
+            body = server.request_bodies[-1]
+            tool_names = []
+            for t in body.get("tools", []):
+                fn = t.get("function") if isinstance(t.get("function"), dict) else {}
+                tool_names.append(fn.get("name") or t.get("name"))
+            check("ext_echo" not in tool_names, f"disabled package extension tool still loaded {tool_names!r}")
+
+            r = run_cli(["packages", "enable", "demo-pack", "--agent-dir", agent_dir,
+                         "--cwd", work1])
+            check(r.returncode == 0, "enable package during rpc")
+            r = response_for(rpc, {"id": "pk-r2", "type": "reload"})
+            check(r.get("success") is True, f"reload after enable {r!r}")
+            r = response_for(rpc, {"id": "pk-c3", "type": "get_commands"})
+            names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+            check("pkgprompt" in names and "skill:pkg-skill" in names,
+                  f"re-enabled package resources loaded {names!r}")
+        finally:
+            rpc.close()
+
+        # directory package update
+        with open(os.path.join(pkg_root, "pi-cpp-package.json"), "w", encoding="utf-8") as handle:
+            json.dump({"name": "demo-pack", "version": "1.2.0", "description": "Updated demo",
+                       "license": "MIT"}, handle)
+        r = run_cli(["packages", "update", "demo-pack", "--agent-dir", agent_dir,
+                     "--cwd", work1, "--json"])
+        check(r.returncode == 0 and json.loads(r.stdout).get("updated") == 1,
+              f"packages update dir {r.returncode} / {r.stdout!r} / {r.stderr!r}")
+        r = run_cli(["packages", "info", "demo-pack", "--agent-dir", agent_dir, "--cwd", work1,
+                     "--json"])
+        check(json.loads(r.stdout).get("version") == "1.2.0", "packages info updated version")
+
+        # project package conflict: same name user wins and project skipped with diagnostic
+        conflict_src = make_package("conflict-src", "demo-pack", "2.0.0", prompt_name="conflictprompt",
+                                    prompt_text="Conflict prompt $ARGUMENTS")
+        r = run_cli(["packages", "add", conflict_src, "--scope", "project",
+                     "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 0, f"add project conflict package {r.returncode} / {r.stderr!r}")
+        r = run_cli(["packages", "list", "--agent-dir", agent_dir, "--cwd", work1,
+                     "--approve", "--json"])
+        listed = json.loads(r.stdout)
+        demo_entries = [p for p in listed if p.get("name") == "demo-pack"]
+        check(len(demo_entries) == 2, f"conflict list entries {demo_entries!r}")
+        by_scope = {p.get("scope"): p for p in demo_entries}
+        check(by_scope.get("user", {}).get("effective") is True,
+              f"conflict user effective {by_scope!r}")
+        check(by_scope.get("project", {}).get("shadowed") is True and
+              by_scope.get("project", {}).get("effective") is False and
+              any("conflict" in d for d in by_scope.get("project", {}).get("diagnostics", [])),
+              f"conflict project shadowed {by_scope.get('project')!r}")
+
+        # doctor with conflict reports warning but no problem
+        r = run_cli(["doctor", "--json", "--approve", "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 0, f"doctor conflict exit {r.returncode}: {r.stdout!r}")
+        report = json.loads(r.stdout)
+        pkg_checks = [c for c in report.get("checks", []) if c.get("id") == "packages"]
+        check(any(c.get("status") == "warning" and "conflict" in c.get("message", "")
+                  for c in pkg_checks), f"doctor conflict warning {pkg_checks!r}")
+
+        # conflicting package prompt not loaded even when trusted
+        rpc = RpcProc(binary, agent_dir, work1, no_session=True, extra_args=["--approve"])
+        try:
+            r = response_for(rpc, {"id": "pk-c4", "type": "get_commands"})
+            names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+            check("conflictprompt" not in names and "pkgprompt" in names,
+                  f"conflict project prompt skipped {names!r}")
+        finally:
+            rpc.close()
+
+        r = run_cli(["packages", "remove", "demo-pack", "--scope", "project",
+                     "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 0, f"remove project conflict package {r.stderr!r}")
+
+        # non-conflicting project package: untrusted ignored, trusted loaded
+        proj_pkg_src = make_package("proj-src", "proj-pack", "1.0.0", prompt_name="projectprompt",
+                                    prompt_text="Project package prompt $ARGUMENTS marker")
+        r = run_cli(["packages", "add", proj_pkg_src, "--scope", "project",
+                     "--agent-dir", agent_dir, "--cwd", work1])
+        check(r.returncode == 0, f"add project package {r.stderr!r}")
+        r = run_cli(["packages", "list", "--agent-dir", agent_dir, "--cwd", work1, "--json"])
+        proj_entry = [p for p in json.loads(r.stdout) if p.get("scope") == "project"][0]
+        check(proj_entry.get("effective") is False and
+              any("not trusted" in d for d in proj_entry.get("diagnostics", [])),
+              f"untrusted project package list {proj_entry!r}")
+
+        rpc = RpcProc(binary, agent_dir, work1, no_session=True)
+        try:
+            r = response_for(rpc, {"id": "pk-c5", "type": "get_commands"})
+            names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+            check("projectprompt" not in names, f"untrusted project prompt hidden {names!r}")
+        finally:
+            rpc.close()
+        rpc = RpcProc(binary, agent_dir, work1, no_session=True, extra_args=["--approve"])
+        try:
+            r = response_for(rpc, {"id": "pk-c6", "type": "get_commands"})
+            names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+            check("projectprompt" in names, f"trusted project prompt loaded {names!r}")
+            prompt_and_collect(rpc, "pk-p5", "/projectprompt hi")
+            body = server.request_bodies[-1]
+            check("Project package prompt hi marker" in json.dumps(body),
+                  "trusted project package prompt expansion")
+        finally:
+            rpc.close()
+
+        # archive packages: tar.gz with nested top directory, update and remove
+        arch_src = make_package("arch-src", "arch-pack", "1.0.0", prompt_name="archprompt",
+                                prompt_text="Archive prompt $ARGUMENTS v1")
+        arch_outer = os.path.join(sources, "arch-outer")
+        os.makedirs(arch_outer, exist_ok=True)
+        _shutil.copytree(arch_src, os.path.join(arch_outer, "arch-pack"))
+        tar_path = os.path.join(temp, "arch-pack.tar.gz")
+        with tarfile.open(tar_path, "w:gz") as tar:
+            tar.add(os.path.join(arch_outer, "arch-pack"), arcname="arch-pack")
+        r = run_cli(["packages", "add", tar_path, "--agent-dir", agent_dir, "--cwd", work2, "--json"])
+        check(r.returncode == 0, f"add tar package {r.returncode} / {r.stderr!r}")
+        tar_record = json.loads(r.stdout)
+        managed_arch = os.path.join(agent_dir, "packages", "arch-pack")
+        check(tar_record.get("name") == "arch-pack" and
+              tar_record.get("source") == "archive" and
+              os.path.realpath(tar_record.get("path", "")) == os.path.realpath(managed_arch),
+              f"tar package record {tar_record!r}")
+        check(os.path.isfile(os.path.join(managed_arch, "pi-cpp-package.json")),
+              "managed archive dir has manifest")
+        r = run_cli(["plugins", "list", "--agent-dir", agent_dir, "--cwd", work2, "--json"])
+        # archive package has no extensions; prompt should be visible via RPC
+        rpc = RpcProc(binary, agent_dir, work2, no_session=True)
+        try:
+            r = response_for(rpc, {"id": "pk-arch1", "type": "get_commands"})
+            names = {c.get("name") for c in r.get("data", {}).get("commands", [])}
+            check("archprompt" in names, f"archive prompt loaded {names!r}")
+            prompt_and_collect(rpc, "pk-arch2", "/archprompt zz")
+            check("Archive prompt zz v1" in json.dumps(server.request_bodies[-1]),
+                  "archive prompt v1 expansion")
+        finally:
+            rpc.close()
+
+        # update archive to v2
+        write_prompt(os.path.join(arch_src, "prompts", "archprompt.md"), "Archive prompt $ARGUMENTS v2")
+        with open(os.path.join(arch_src, "pi-cpp-package.json"), "w", encoding="utf-8") as handle:
+            json.dump({"name": "arch-pack", "version": "2.0.0", "description": "Archive v2"},
+                      handle)
+        tar_path2 = os.path.join(temp, "arch-pack-v2.tar.gz")
+        with tarfile.open(tar_path2, "w:gz") as tar:
+            tar.add(arch_src, arcname=".")
+        _shutil.copyfile(tar_path2, tar_path)
+        r = run_cli(["packages", "update", "arch-pack", "--agent-dir", agent_dir,
+                     "--cwd", work2, "--json"])
+        check(r.returncode == 0 and json.loads(r.stdout).get("updated") == 1,
+              f"update tar package {r.returncode} / {r.stdout!r} / {r.stderr!r}")
+        r = run_cli(["packages", "info", "arch-pack", "--agent-dir", agent_dir, "--cwd", work2,
+                     "--json"])
+        check(json.loads(r.stdout).get("version") == "2.0.0", "tar package updated version")
+        rpc = RpcProc(binary, agent_dir, work2, no_session=True)
+        try:
+            prompt_and_collect(rpc, "pk-arch3", "/archprompt yy")
+            check("Archive prompt yy v2" in json.dumps(server.request_bodies[-1]),
+                  "archive prompt v2 after update")
+        finally:
+            rpc.close()
+        r = run_cli(["packages", "remove", "arch-pack", "--agent-dir", agent_dir, "--cwd", work2])
+        check(r.returncode == 0 and not os.path.exists(managed_arch),
+              f"remove archive deletes managed dir {r.returncode} / {r.stderr!r}")
+        check(os.path.exists(tar_path), "source archive preserved after remove")
+
+        # zip archive at root
+        zip_src = make_package("zip-src", "zip-pack", "0.1.0", prompt_name="zipprompt",
+                               prompt_text="Zip prompt $ARGUMENTS")
+        zip_path = os.path.join(temp, "zip-pack.zip")
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for root_dir, _dirs, files in os.walk(zip_src):
+                for filename in files:
+                    full = os.path.join(root_dir, filename)
+                    zf.write(full, os.path.relpath(full, zip_src))
+        r = run_cli(["packages", "add", zip_path, "--agent-dir", agent_dir, "--cwd", work2, "--json"])
+        check(r.returncode == 0, f"add zip package {r.returncode} / {r.stderr!r}")
+        zip_record = json.loads(r.stdout)
+        check(zip_record.get("name") == "zip-pack" and zip_record.get("source") == "archive",
+              f"zip record {zip_record!r}")
+        r = run_cli(["packages", "remove", "zip-pack", "--agent-dir", agent_dir, "--cwd", work2])
+        check(r.returncode == 0 and not os.path.exists(os.path.join(agent_dir, "packages", "zip-pack")),
+              "remove zip package deletes managed dir")
+
+        # malicious tar with traversal entry rejected and writes nothing outside temp
+        evil_tar = os.path.join(temp, "evil.tar.gz")
+        with tarfile.open(evil_tar, "w:gz") as tar:
+            data = b"evil"
+            info = tarfile.TarInfo("../evil.txt")
+            info.size = len(data)
+            import io as _io
+            tar.addfile(info, _io.BytesIO(data))
+            manifest_bytes = json.dumps({"name": "evil-pack", "version": "1.0.0"}).encode("utf-8")
+            minfo = tarfile.TarInfo("pi-cpp-package.json")
+            minfo.size = len(manifest_bytes)
+            tar.addfile(minfo, _io.BytesIO(manifest_bytes))
+        r = run_cli(["packages", "add", evil_tar, "--agent-dir", agent_dir, "--cwd", work2])
+        check(r.returncode == 1 and not os.path.exists(os.path.join(agent_dir, "evil.txt")),
+              f"malicious tar rejected {r.returncode} / {r.stderr!r}")
+
+        # doctor: invalid package manifest referenced from state -> error; untrusted project warning
+        doctor_agent = os.path.join(temp, "doctor-agent")
+        doctor_work = os.path.join(temp, "doctor-work")
+        os.makedirs(doctor_agent)
+        os.makedirs(os.path.join(doctor_work, ".pi-cpp"))
+        write_config(doctor_agent, server.port)
+        broken_dir = os.path.join(temp, "broken-pkg")
+        os.makedirs(broken_dir)
+        with open(os.path.join(doctor_work, ".pi-cpp", "packages.json"), "w", encoding="utf-8") as handle:
+            json.dump({"packages": {
+                "broken": {"name": "broken", "version": "1.0.0", "source": "directory",
+                           "path": broken_dir, "enabled": True, "installedAt": "2026-01-01T00:00:00Z"}
+            }}, handle)
+        r = run_cli(["doctor", "--json", "--approve", "--agent-dir", doctor_agent,
+                     "--cwd", doctor_work])
+        check(r.returncode == 1, f"doctor invalid package manifest exit {r.returncode}: {r.stdout!r}")
+        report = json.loads(r.stdout)
+        check(any(c.get("status") == "error" and "broken" in c.get("message", "")
+                  for c in report.get("checks", [])), f"doctor package error {report.get('checks')!r}")
+        # untrusted project package is a warning only
+        r = run_cli(["doctor", "--json", "--agent-dir", doctor_agent, "--cwd", doctor_work])
+        check(r.returncode == 0, f"doctor untrusted package exit {r.returncode}: {r.stdout!r}")
+        report = json.loads(r.stdout)
+        check(any(c.get("status") == "warning" and "not trusted" in c.get("message", "")
+                  for c in report.get("checks", [])), f"doctor untrusted warning {report.get('checks')!r}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+def test_plugin_flags_shortcuts_active_tools(binary: str, server: MockServer) -> None:
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-flags-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "sdk-ext")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    log_path = os.path.join(temp, "sdk.jsonl").replace("\\", "\\\\")
+    source = r'''import { definePlugin } from "pi-cpp";
+const LOG = "__LOG_PATH__";
+const appendLog = (ctx, entry) => {
+  try { ctx.fs.writeText(LOG, JSON.stringify(entry) + "\n", { append: true }); } catch (_) {}
+};
+export default definePlugin({
+  name: "sdk-ext",
+  setup(api) {
+    api.registerFlag("advstr", { description: "adv str", type: "string", default: "def" });
+    api.registerFlag("advbool", { description: "adv bool", type: "boolean", default: false });
+    api.registerShortcut("ctrl+x", {
+      description: "adv shortcut",
+      handler: (ctx) => {
+        appendLog(ctx, { event: "shortcut", advstr: api.getFlag("advstr"), sessionId: ctx.session.getSessionId() });
+      },
+    });
+    api.registerTool({
+      name: "adv_echo", label: "Adv Echo", description: "echo", parameters: { type: "object" },
+      async execute() { return "echo"; },
+    });
+    api.on("session.start", (event, ctx) => {
+      appendLog(ctx, { event: "session_start", reason: event && event.reason,
+        advstr: api.getFlag("advstr"), advbool: api.getFlag("advbool") });
+      ctx.session.appendUsage({ kind: "sdk-test", provider: "mock", model: "mock-model",
+        usage: { input: 7, output: 3, cacheRead: 1, cacheWrite: 2 }, note: "sdk note" });
+      api.setActiveTools(["adv_echo"]);
+      appendLog(ctx, { event: "active", active: api.getActiveTools(), all: api.getAllTools().length });
+    });
+  },
+});
+'''
+    source = source.replace("__LOG_PATH__", log_path)
+    with open(os.path.join(ext_dir, "index.ts"), "w", encoding="utf-8") as handle:
+        handle.write(source)
+
+    def read_log() -> list[dict[str, Any]]:
+        path = os.path.join(temp, "sdk.jsonl")
+        if not os.path.exists(path):
+            return []
+        out = []
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except Exception:
+                        pass
+        return out
+
+    def wait_log(predicate, timeout: float = 4.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for entry in read_log():
+                if predicate(entry):
+                    return entry
+            time.sleep(0.03)
+        return None
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False,
+                  extra_args=["--approve", "--advstr=fromcli", "--advbool"])
+    try:
+        sess = wait_log(lambda e: e.get("event") == "session_start")
+        check(sess is not None, f"plugin session_start log {read_log()!r}")
+        if sess:
+            check(sess.get("advstr") == "fromcli" and sess.get("advbool") is True,
+                  f"plugin flags applied {sess!r}")
+        active = wait_log(lambda e: e.get("event") == "active")
+        check(active is not None and active.get("active") == ["adv_echo"] and
+              int(active.get("all", 0)) > 1,
+              f"plugin active tools {active!r}")
+        stats = response_for(rpc, {"id": "sdkstats", "type": "get_session_stats"})
+        tokens = stats.get("data", {}).get("tokens", {})
+        check(tokens.get("input", 0) >= 7 and tokens.get("output", 0) >= 3 and
+              tokens.get("cacheRead", 0) >= 1 and tokens.get("cacheWrite", 0) >= 2,
+              f"plugin appendUsage stats {stats!r}")
+
+        sc = response_for(rpc, {"id": "sdk1", "type": "get_shortcuts"})
+        shortcuts = sc.get("data", {}).get("shortcuts", [])
+        check(any(isinstance(item, dict) and str(item.get("shortcut", "")).lower() == "ctrl+x"
+                  for item in shortcuts), f"plugin shortcuts {sc!r}")
+        inv = response_for(rpc, {"id": "sdk2", "type": "invoke_shortcut", "shortcut": "ctrl+x"})
+        check(inv.get("success") is True, f"plugin invoke shortcut {inv!r}")
+        shot = wait_log(lambda e: e.get("event") == "shortcut")
+        check(shot is not None and shot.get("advstr") == "fromcli" and shot.get("sessionId"),
+              f"plugin shortcut handler log {read_log()!r}")
+
+        prompt_and_collect(rpc, "sdk3", "label test prompt")
+        tree = response_for(rpc, {"id": "sdk4", "type": "get_tree"})
+        nodes = []
+
+        def walk(items):
+            if not isinstance(items, list):
+                return
+            for node in items:
+                if isinstance(node, dict):
+                    nodes.append(node)
+                    walk(node.get("children", []))
+
+        walk(tree.get("data", {}).get("tree", []))
+        entry_id = None
+        for node in nodes:
+            entry = node.get("entry")
+            if isinstance(entry, dict) and entry.get("id"):
+                entry_id = entry.get("id")
+                break
+        check(bool(entry_id), f"plugin tree has entry {nodes!r}")
+        labeled = response_for(rpc, {"id": "sdk5", "type": "set_label",
+                                     "entryId": entry_id, "label": "sdk-label"})
+        check(labeled.get("success") is True, f"plugin set_label {labeled!r}")
+        tree2 = response_for(rpc, {"id": "sdk6", "type": "get_tree"})
+        nodes2 = []
+
+        def walk2(items):
+            if not isinstance(items, list):
+                return
+            for node in items:
+                if isinstance(node, dict):
+                    nodes2.append(node)
+                    walk2(node.get("children", []))
+
+        walk2(tree2.get("data", {}).get("tree", []))
+        matched = next((n for n in nodes2 if isinstance(n.get("entry"), dict) and
+                        n["entry"].get("id") == entry_id), None)
+        check(matched is not None and matched.get("label") == "sdk-label",
+              f"plugin tree label {matched!r} all={nodes2!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("plugin flags shortcuts active tools ok")
+
+
+def test_plugin_hook_semantics(binary: str, server: MockServer) -> None:
+    """Hook lifecycle: message/turn/user_bash/resources/compact/provider/UI events."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-hooks-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "p03")
+    skill_dir = os.path.join(work_dir, "p03skills")
+    prompt_dir = os.path.join(work_dir, "p03prompts")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    os.makedirs(os.path.join(skill_dir, "p03-skill"))
+    os.makedirs(prompt_dir)
+    write_config(agent_dir, server.port, retry={"enabled": False, "maxRetries": 0},
+                 compaction={"enabled": True, "reserveTokens": 50, "keepRecentTokens": 1})
+    models_path = os.path.join(agent_dir, "models.json")
+    models = json.load(open(models_path, encoding="utf-8"))
+    models["providers"]["mock"]["baseUrl"] = f"http://127.0.0.1:{server.port}/compactfail/v1"
+    with open(models_path, "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+    with open(os.path.join(skill_dir, "p03-skill", "SKILL.md"), "w", encoding="utf-8") as handle:
+        handle.write("---\nname: p03-skill\ndescription: P03 discovered skill.\n---\n# P03 Skill\nDo p03 things.\n")
+    with open(os.path.join(prompt_dir, "p03prompt.md"), "w", encoding="utf-8") as handle:
+        handle.write("---\ndescription: P03 discovered prompt.\n---\nP03_PROMPT_BODY $ARGUMENTS\n")
+    log_path = os.path.join(temp, "p03.jsonl")
+    source = r'''
+import { definePlugin } from "pi-cpp";
+const LOG = "__LOG__";
+function writeLog(ctx, entry) {
+  try { ctx.fs.writeText(LOG, JSON.stringify(entry) + "\n", { append: true }); } catch (_) {}
+}
+function textOf(message) {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content;
+  if (!Array.isArray(message.content)) return "";
+  return message.content.filter((b) => b && b.type === "text").map((b) => String(b.text || "")).join("");
+}
+export default definePlugin({
+  name: "p03",
+  setup(api) {
+    let turnContinued = false;
+    let streamEvents = 0;
+    api.on("message.end", (event, ctx) => {
+      if (!event.message || event.message.role !== "assistant") return;
+      const text = textOf(event.message);
+      if (text.includes("MSG_ORIG")) {
+        const copy = Object.assign({}, event.message, { content: [{ type: "text", text: "MSG_REPLACED" }] });
+        return { message: copy };
+      }
+    });
+    api.on("turn.end", (event, ctx) => {
+      const text = textOf(event.message);
+      writeLog(ctx, { event: "turn_end", text, hasEntries: Array.isArray(event.entries), hasContext: !!event.context });
+      if (!turnContinued && text.includes("TURN_FIRST")) {
+        turnContinued = true;
+        return {
+          entries: [{ type: "custom_message", customType: "boundary_note", content: "BOUNDARY_NOTE", display: false }],
+          continue: true,
+        };
+      }
+    });
+    api.on("user.bash", (event, ctx) => {
+      writeLog(ctx, { event: "user_bash", command: event.command });
+      if (String(event.command || "").includes("USERBASH_REPLACE")) {
+        return { result: { output: "EXT_BASH_OUT", exitCode: 0, cancelled: false, truncated: false } };
+      }
+      if (String(event.command || "").includes("USERBASH_OPS")) {
+        return {
+          operations: {
+            exec: async (command, cwd, { onData, signal }) => {
+              writeLog(ctx, { event: "user_bash_ops", command, cwd, hasOnData: typeof onData === "function", hasSignal: !!signal });
+              onData("HELLO_");
+              onData("OPS");
+              return { exitCode: 7 };
+            },
+          },
+        };
+      }
+      if (String(event.command || "").includes("USERBASH_SLOW")) {
+        return {
+          operations: {
+            exec: async (command, cwd, { onData, signal }) => {
+              onData("PARTIAL_");
+              await new Promise((resolve) => {
+                if (signal.aborted) return resolve();
+                signal.addEventListener("abort", resolve, { once: true });
+              });
+              return { exitCode: 0 };
+            },
+          },
+        };
+      }
+      if (String(event.command || "").includes("USERBASH_EXEC_THROW")) {
+        return { operations: { exec: async () => { throw new Error("EXEC_FAIL"); } } };
+      }
+      if (String(event.command || "").includes("USERBASH_THROW")) {
+        throw new Error("ROUTE_FAIL");
+      }
+      if (String(event.command || "").includes("USERBASH_INVALID")) {
+        return {};
+      }
+    });
+    api.on("resources.discover", (event, ctx) => {
+      writeLog(ctx, { event: "resources_discover", reason: event.reason });
+      if (event.reason === "startup") {
+        return { skillPaths: ["__SKILL__"], promptPaths: ["__PROMPT__"] };
+      }
+    });
+    api.on("ui_prompt_start", (event, ctx) => { writeLog(ctx, { event: "ui_prompt_start", kind: event.kind, title: event.title }); });
+    api.on("ui_prompt_end", (event, ctx) => { writeLog(ctx, { event: "ui_prompt_end", kind: event.kind, title: event.title }); });
+    api.on("provider.stream_event", (event, ctx) => {
+      if (streamEvents < 3) {
+        streamEvents++;
+        writeLog(ctx, { event: "provider_stream_event", provider: event.provider, api: event.api, model: event.model,
+          dataType: event.data && event.data.type });
+      }
+    });
+    api.on("provider.before_request", (event, ctx) => {
+      writeLog(ctx, { event: "before_provider_request", model: event.payload && event.payload.model });
+      return Object.assign({}, event.payload, { maxTokens: 777 });
+    });
+    api.on("provider.before_headers", (event) => {
+      event.headers["X-Adv-Header"] = "1";
+    });
+    api.on("provider.after_response", (event, ctx) => {
+      writeLog(ctx, { event: "after_provider_response", status: event.status });
+    });
+    api.on("session_before_compact", (event) => {
+      if (event.customInstructions === "CANCEL") return { cancel: true };
+      if (event.customInstructions === "CUSTOM_FIELDS") {
+        const first = (event.branchEntries || []).find((e) => e.type === "message" && e.message && e.message.role === "user");
+        return {
+          compaction: {
+            summary: "EXT_CUSTOM_SUMMARY",
+            firstKeptEntryId: first ? first.id : event.preparation.firstKeptEntryId,
+            tokensBefore: 777,
+            details: { fromExt: true },
+            usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3,
+                     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          },
+        };
+      }
+    });
+    api.on("session_compact_failed", (event, ctx) => {
+      writeLog(ctx, { event: "session_compact_failed", reason: event.reason, aborted: !!event.aborted,
+        fromExtension: !!event.fromExtension, errorMessage: event.errorMessage || "" });
+    });
+    api.registerCommand("p03ui", {
+      description: "P03 UI prompt",
+      handler: async (args, ctx) => {
+        const selected = await ctx.ui.select("P03 Pick", ["A", "B"]);
+        ctx.ui.notify("P03_CHOICE:" + String(selected), "info");
+        return { prompt: "" };
+      },
+    });
+  },
+});
+'''
+    source = source.replace("__LOG__", log_path.replace("\\", "\\\\")).replace("__SKILL__", skill_dir.replace("\\", "\\\\")).replace("__PROMPT__", prompt_dir.replace("\\", "\\\\"))
+    with open(os.path.join(ext_dir, "index.ts"), "w", encoding="utf-8") as handle:
+        handle.write(source)
+
+    def read_log() -> list[dict[str, Any]]:
+        if not os.path.exists(log_path):
+            return []
+        out = []
+        with open(log_path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except Exception:
+                        pass
+        return out
+
+    def wait_log(predicate, timeout: float = 4.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for entry in read_log():
+                if predicate(entry):
+                    return entry
+            time.sleep(0.03)
+        return None
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False, extra_args=["--approve"])
+    try:
+        check(wait_log(lambda e: e.get("event") == "resources_discover" and e.get("reason") == "startup") is not None,
+              "p03 resources_discover dispatched")
+        cmds = response_for(rpc, {"id": "p03_cmds", "type": "get_commands"}).get("data", {}).get("commands", [])
+        names = [c.get("name") for c in cmds if isinstance(c, dict)]
+        check("skill:p03-skill" in names and "p03prompt" in names,
+              f"p03 resources_discover loaded paths: {names!r}")
+
+        events = prompt_and_collect(rpc, "p03_msg", "P03_MSG")
+        ends = [e for e in events if e.get("type") == "message_end" and e.get("message", {}).get("role") == "assistant"]
+        check(len(ends) == 1 and content_text(ends[0]["message"].get("content")) == "MSG_REPLACED",
+              f"p03 message_end replacement {ends!r}")
+        pipe = response_for(rpc, {"id": "p03_msg_state", "type": "get_messages"})
+        assistant_texts = [content_text(m.get("content")) for m in pipe.get("data", {}).get("messages", [])
+                           if m.get("role") == "assistant"]
+        check("MSG_REPLACED" in assistant_texts and "MSG_ORIG" not in assistant_texts,
+              f"p03 message_end replacement persisted {assistant_texts!r}")
+
+        events = prompt_and_collect(rpc, "p03_turn", "P03_TURN")
+        assistant_texts = [content_text(e.get("message", {}).get("content"))
+                           for e in events if e.get("type") == "message_end" and
+                           e.get("message", {}).get("role") == "assistant"]
+        check(assistant_texts == ["TURN_FIRST", "TURN_SECOND"],
+              f"p03 turn_end boundary continuation {assistant_texts!r}")
+        check(wait_log(lambda e: e.get("event") == "turn_end" and "TURN_FIRST" in e.get("text", "") and
+                       e.get("hasEntries") and e.get("hasContext")) is not None,
+              "p03 turn_end event shape")
+        entries_resp = response_for(rpc, {"id": "p03_entries", "type": "get_entries"})
+        entries = entries_resp.get("data", {}).get("entries", [])
+        check(any(e.get("type") == "custom_message" and e.get("customType") == "boundary_note"
+                  for e in entries), f"p03 boundary draft committed {entries!r}")
+
+        check(wait_log(lambda e: e.get("event") == "provider_stream_event" and
+                       e.get("model") == "mock-model" and e.get("provider") == "mock" and
+                       e.get("api") == "openai-completions" and bool(e.get("dataType"))) is not None,
+              "p03 provider_stream_event")
+
+        before_bodies = len(server.request_bodies)
+        events = prompt_and_collect(rpc, "p03_provider", "ADV_PROVIDER")
+        check(any(e.get("type") == "agent_settled" for e in events), "p03 provider hook prompt settled")
+        check(wait_log(lambda e: e.get("event") == "before_provider_request" and
+                       e.get("model") == "mock-model") is not None,
+              f"p03 before_provider_request log {read_log()!r}")
+        check(wait_log(lambda e: e.get("event") == "after_provider_response") is not None,
+              f"p03 after_provider_response log {read_log()!r}")
+
+        r = response_for(rpc, {"id": "p03_bash", "type": "bash", "command": "USERBASH_REPLACE"})
+        check(r.get("success") is True and r.get("data", {}).get("output") == "EXT_BASH_OUT",
+              f"p03 user_bash replacement {r!r}")
+
+        rpc.send({"id": "p03_bash_ops", "type": "bash", "command": "USERBASH_OPS"})
+        rec, records = rpc.wait_response("p03_bash_ops")
+        data = rec.get("data", {})
+        deltas = [str(r.get("delta", "")) for r in records if r.get("type") == "bash_execution_update"]
+        check(rec.get("success") is True and data.get("output") == "HELLO_OPS" and
+              data.get("exitCode") == 7 and data.get("cancelled") is False and
+              data.get("truncated") is False,
+              f"p03 custom ops result {rec!r}")
+        check(deltas and "".join(deltas) == "HELLO_OPS",
+              f"p03 custom ops streaming {deltas!r}")
+        check(wait_log(lambda e: e.get("event") == "user_bash_ops" and
+                       e.get("hasOnData") is True and e.get("hasSignal") is True) is not None,
+              f"p03 custom ops context {read_log()!r}")
+
+        rpc.send({"id": "p03_bash_slow", "type": "bash", "command": "USERBASH_SLOW"})
+        partial_seen = False
+        slow_response = None
+        deadline = time.time() + 8
+        while time.time() < deadline and slow_response is None:
+            rec = rpc.next_record(2.0)
+            if rec.get("type") == "bash_execution_update" and "PARTIAL_" in str(rec.get("delta", "")):
+                partial_seen = True
+                rpc.send({"id": "p03_bash_abort", "type": "abort_bash"})
+            elif rec.get("type") == "response" and rec.get("id") == "p03_bash_slow":
+                slow_response = rec
+        check(partial_seen and slow_response is not None,
+              f"p03 custom ops cancel stream {slow_response!r}")
+        slow_data = slow_response.get("data", {}) if slow_response else {}
+        check(slow_response is not None and slow_response.get("success") is True and
+              slow_data.get("cancelled") is True and slow_data.get("output") == "PARTIAL_" and
+              "exitCode" not in slow_data,
+              f"p03 custom ops cancel response {slow_response!r}")
+
+        r = response_for(rpc, {"id": "p03_bash_throw", "type": "bash", "command": "echo USERBASH_THROW"})
+        check(r.get("success") is False and "ROUTE_FAIL" in r.get("error", ""),
+              f"p03 custom ops handler throw fail-closed {r!r}")
+        r = response_for(rpc, {"id": "p03_bash_exec_throw", "type": "bash", "command": "echo USERBASH_EXEC_THROW"})
+        check(r.get("success") is False and "EXEC_FAIL" in r.get("error", ""),
+              f"p03 custom ops exec throw fail-closed {r!r}")
+        r = response_for(rpc, {"id": "p03_bash_invalid", "type": "bash", "command": "USERBASH_INVALID"})
+        check(r.get("success") is False and "Invalid user_bash handler result" in r.get("error", ""),
+              f"p03 custom ops invalid result fail-closed {r!r}")
+        check(wait_log(lambda e: e.get("event") == "user_bash" and
+                       "USERBASH_EXEC_THROW" in e.get("command", "")) is not None,
+              f"p03 custom ops exec throw dispatched {read_log()!r}")
+
+        rpc.send({"id": "p03_ui", "type": "prompt", "message": "/p03ui"})
+        select_seen = False
+        notify_seen = False
+        deadline = time.time() + 8
+        while time.time() < deadline and not (select_seen and notify_seen):
+            rec = rpc.next_record(2.0)
+            if rec.get("type") == "extension_ui_request" and rec.get("method") == "select":
+                select_seen = True
+                rpc.send({"type": "extension_ui_response", "id": rec.get("id"), "value": "B", "cancelled": False})
+            elif rec.get("type") == "extension_ui_request" and rec.get("method") == "notify":
+                if "P03_CHOICE:B" in str(rec.get("message", "")):
+                    notify_seen = True
+        check(select_seen and notify_seen, f"p03 ui prompt select/notify {select_seen}/{notify_seen}")
+        check(wait_log(lambda e: e.get("event") == "ui_prompt_start" and e.get("kind") == "select" and
+                       e.get("title") == "P03 Pick") is not None, "p03 ui_prompt_start")
+        check(wait_log(lambda e: e.get("event") == "ui_prompt_end" and e.get("kind") == "select" and
+                       e.get("title") == "P03 Pick") is not None, "p03 ui_prompt_end")
+
+        rpc.send({"id": "p03_compact_cancel", "type": "compact", "customInstructions": "CANCEL"})
+        rec, _ = rpc.wait_response("p03_compact_cancel")
+        check(rec.get("success") is False and "cancelled" in rec.get("error", "").lower(),
+              f"p03 compact cancel response {rec!r}")
+        check(wait_log(lambda e: e.get("event") == "session_compact_failed" and e.get("aborted") is True
+                       and e.get("reason") == "manual") is not None, "p03 session_compact_failed cancel")
+
+        rpc.send({"id": "p03_compact_fail", "type": "compact", "customInstructions": "FAIL_SUMMARY"})
+        rec, _ = rpc.wait_response("p03_compact_fail")
+        check(rec.get("success") is False and "summary exploded" in rec.get("error", ""),
+              f"p03 compact failure response {rec!r}")
+        failure_log = wait_log(lambda e: e.get("event") == "session_compact_failed" and
+                               not e.get("aborted") and "summary exploded" in e.get("errorMessage", ""))
+        check(failure_log is not None, f"p03 session_compact_failed error {read_log()!r}")
+
+        rpc.send({"id": "p03_compact_custom", "type": "compact", "customInstructions": "CUSTOM_FIELDS"})
+        rec, _ = rpc.wait_response("p03_compact_custom")
+        data = rec.get("data", {})
+        check(rec.get("success") is True and data.get("summary") == "EXT_CUSTOM_SUMMARY" and
+              data.get("tokensBefore") == 777 and isinstance(data.get("firstKeptEntryId"), str) and
+              data.get("details", {}).get("fromExt") is True,
+              f"p03 custom compaction fields {rec!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+    print("plugin hook semantics ok")
+
+
+def test_changelog_and_settings(binary: str, server: MockServer) -> None:
+    """T6/S10: changelog settings, embedded /changelog, startup notices."""
+    import pty
+
+    temp = tempfile.mkdtemp(prefix="pi-cpp-changelog-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    os.makedirs(agent_dir)
+    os.makedirs(work_dir)
+    write_config(agent_dir, server.port)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    with open(settings_path, encoding="utf-8") as handle:
+        base_settings = json.load(handle)
+
+    try:
+        # RPC validation and persistence.
+        rpc = RpcProc(binary, agent_dir, work_dir, no_session=True,
+                      extra_args=["--no-plugins", "--no-mcp"])
+        try:
+            rpc.send({"id": "cl-ui", "type": "get_ui_settings"})
+            response, _ = rpc.wait_response("cl-ui")
+            data = response.get("data", {})
+            check(response.get("success") is True and
+                  data.get("collapseChangelog") is False and
+                  data.get("lastChangelogVersion") == "" and
+                  data.get("radiusIntroShown") is False and
+                  data.get("extensionChangelogVersions") == {} and
+                  isinstance(data.get("extensionChangelogs"), list),
+                  f"changelog ui defaults {response!r}")
+            for rid, patch in (
+                ("cl-bad1", {"collapseChangelog": "yes"}),
+                ("cl-bad2", {"lastChangelogVersion": 1}),
+                ("cl-bad3", {"radiusIntroShown": "yes"}),
+                ("cl-bad4", {"extensionChangelogVersions": []}),
+                ("cl-bad5", {"extensionChangelogVersions": {"x": 1}}),
+            ):
+                rpc.send({"id": rid, "type": "update_settings", "patch": patch})
+                response, _ = rpc.wait_response(rid)
+                check(response.get("success") is False,
+                      f"changelog invalid setting {patch!r}: {response!r}")
+            rpc.send({"id": "cl-good", "type": "update_settings", "patch": {
+                "collapseChangelog": True,
+                "lastChangelogVersion": "0.0.9",
+                "radiusIntroShown": True,
+                "extensionChangelogVersions": {"extpkg": "1.0.0"},
+            }})
+            response, _ = rpc.wait_response("cl-good")
+            data = response.get("data", {})
+            check(response.get("success") is True and
+                  data.get("collapseChangelog") is True and
+                  data.get("lastChangelogVersion") == "0.0.9" and
+                  data.get("radiusIntroShown") is True and
+                  data.get("extensionChangelogVersions") == {"extpkg": "1.0.0"},
+                  f"changelog update summary {response!r}")
+        finally:
+            rpc.close()
+        with open(settings_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        check(saved.get("collapseChangelog") is True and
+              saved.get("lastChangelogVersion") == "0.0.9" and
+              saved.get("radiusIntroShown") is True and
+              saved.get("extensionChangelogVersions") == {"extpkg": "1.0.0"},
+              f"changelog settings persisted {saved!r}")
+
+        def spawn_tui(settings: dict[str, Any], extra_args: list[str]):
+            if settings:
+                with open(settings_path, "w", encoding="utf-8") as handle:
+                    json.dump({**base_settings, **settings}, handle)
+            master, slave = pty.openpty()
+            # Use a tall terminal so long embedded changelogs are fully visible.
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 120, 120, 0, 0))
+            env = dict(os.environ, TERM="xterm-256color")
+            proc = subprocess.Popen(
+                [binary, "--agent-dir", agent_dir, "--no-session", "--no-mcp"] +
+                extra_args,
+                cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave,
+                close_fds=True)
+            os.close(slave)
+            output = bytearray()
+
+            def drain(seconds: float = 0.15) -> None:
+                deadline = time.time() + seconds
+                while time.time() < deadline:
+                    ready, _, _ = select.select([master], [], [], 0.05)
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    output.extend(chunk)
+
+            def wait_for(text: str, timeout: float = 10.0) -> bool:
+                deadline = time.time() + timeout
+                while time.time() < deadline:
+                    drain(0.1)
+                    if text in output.decode("utf-8", "replace"):
+                        return True
+                return False
+
+            return master, proc, output, drain, wait_for
+
+        def quit_tui(master, proc, drain) -> None:
+            try:
+                os.write(master, b"\x1b")
+                drain(0.2)
+                os.write(master, b"\x03")
+                drain(0.2)
+                os.write(master, b"\x03")
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            check(proc.returncode == 0, f"TUI changelog exit {proc.returncode}")
+
+        # Expanded startup What's New.
+        master, proc, output, drain, wait_for = spawn_tui({
+            "lastChangelogVersion": "0.0.9",
+            "collapseChangelog": False,
+        }, ["--no-plugins"])
+        try:
+            check(wait_for("What's New") and wait_for("0.1.0"),
+                  f"startup changelog {bytes(output)[-1600:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+        with open(settings_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        check(saved.get("lastChangelogVersion") == "0.1.0",
+              f"startup changelog persisted version {saved!r}")
+
+        # Up-to-date version does not show startup What's New.
+        master, proc, output, drain, wait_for = spawn_tui({
+            "lastChangelogVersion": "0.1.0",
+            "collapseChangelog": False,
+        }, ["--no-plugins"])
+        try:
+            check(wait_for("pi-cpp", 5.0), f"TUI start {bytes(output)[-800:]!r}")
+            drain(0.5)
+            check("What's New" not in output.decode("utf-8", "replace"),
+                  f"up-to-date startup notice {bytes(output)[-1200:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+
+        # Collapsed startup notice + /changelog still shows full content.
+        master, proc, output, drain, wait_for = spawn_tui({
+            "lastChangelogVersion": "0.0.9",
+            "collapseChangelog": True,
+        }, ["--no-plugins"])
+        try:
+            check(wait_for("Updated to v0.1.0"),
+                  f"collapsed startup changelog {bytes(output)[-1200:]!r}")
+            check("What's New" not in output.decode("utf-8", "replace"),
+                  f"collapsed startup unexpectedly expanded {bytes(output)[-1200:]!r}")
+            os.write(master, b"/changelog\r")
+            check(wait_for("What's New") and wait_for("0.1.0"),
+                  f"/changelog embedded {bytes(output)[-1400:]!r}")
+            os.write(master, b"/settings\r")
+            check(wait_for("Effective Settings") and wait_for("Collapse changelog:"),
+                  f"/settings changelog row {bytes(output)[-1400:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+
+        # Extension update notices: record on first install, notify on version bump.
+        pkg_root = os.path.join(temp, "extpkg")
+        os.makedirs(os.path.join(pkg_root, "plugins"))
+        with open(os.path.join(pkg_root, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump({
+                "name": "extpkg",
+                "version": "1.0.0",
+                "pi-cpp": {"plugins": ["plugins/hello.js"]},
+            }, handle)
+        with open(os.path.join(pkg_root, "plugins", "hello.js"), "w", encoding="utf-8") as handle:
+            handle.write('import { definePlugin } from "pi-cpp";\nexport default definePlugin({ name: "extpkg", setup() {} });\n')
+        with open(os.path.join(pkg_root, "CHANGELOG.md"), "w", encoding="utf-8") as handle:
+            handle.write("## [1.0.0] - 2026-12-30\n\n### Added\n\n- EXT_UPDATE_ONE\n")
+        install = subprocess.run(
+            [binary, "packages", "install", pkg_root, "--agent-dir", agent_dir,
+             "--cwd", work_dir, "--json"],
+            cwd=work_dir, capture_output=True, text=True, env=dict(os.environ), timeout=25)
+        check(install.returncode == 0,
+              f"extension changelog package install {install.returncode} / {install.stderr!r}")
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        settings["lastChangelogVersion"] = "0.1.0"
+        settings["collapseChangelog"] = False
+        settings["extensionChangelogVersions"] = {}
+        with open(settings_path, "w", encoding="utf-8") as handle:
+            json.dump(settings, handle)
+
+        master, proc, output, drain, wait_for = spawn_tui({}, [])
+        try:
+            check(wait_for("pi-cpp", 5.0), f"extension TUI start {bytes(output)[-800:]!r}")
+            drain(0.6)
+            check("Extension Updates" not in output.decode("utf-8", "replace"),
+                  f"first extension install notice {bytes(output)[-1400:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        check(settings.get("extensionChangelogVersions", {}).get("extpkg") == "1.0.0",
+              f"extension changelog recorded version {settings!r}")
+        with open(os.path.join(pkg_root, "package.json"), "w", encoding="utf-8") as handle:
+            json.dump({
+                "name": "extpkg",
+                "version": "1.1.0",
+                "pi-cpp": {"plugins": ["plugins/hello.js"]},
+            }, handle)
+        with open(os.path.join(pkg_root, "CHANGELOG.md"), "w", encoding="utf-8") as handle:
+            handle.write("## [1.1.0] - 2026-12-31\n\n### Added\n\n- EXT_UPDATE_TWO\n\n"
+                         "## [1.0.0] - 2026-12-30\n\n### Added\n\n- EXT_UPDATE_ONE\n")
+
+        master, proc, output, drain, wait_for = spawn_tui({}, [])
+        try:
+            check(wait_for("Extension Updates") and wait_for("EXT_UPDATE_TWO") and
+                  wait_for("1.1.0"),
+                  f"extension update notice {bytes(output)[-1800:]!r}")
+            check("EXT_UPDATE_ONE" not in output.decode("utf-8", "replace"),
+                  f"extension update included already-seen entry {bytes(output)[-1800:]!r}")
+        finally:
+            quit_tui(master, proc, drain)
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+        check(settings.get("extensionChangelogVersions", {}).get("extpkg") == "1.1.0",
+              f"extension changelog updated version {settings!r}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def test_tui_bridge(binary: str, server: MockServer) -> None:
+    import fcntl
+    import pty
+    import re
+    import termios
+    import struct
+
+    temp = tempfile.mkdtemp(prefix="pi-cpp-tui-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    ext_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "tui-ext")
+    os.makedirs(agent_dir)
+    os.makedirs(ext_dir)
+    write_config(agent_dir, server.port)
+    models_path = os.path.join(agent_dir, "models.json")
+    with open(models_path, encoding="utf-8") as handle:
+        models = json.load(handle)
+    models["providers"]["mock"]["models"].extend([
+        {
+            "id": "mock-model-2",
+            "name": "Mock Reasoning",
+            "api": "openai-completions",
+            "reasoning": True,
+            "contextWindow": 200000,
+            "maxTokens": 1000,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "type": "chat",
+        },
+        {
+            "id": "media-image",
+            "name": "Media Image",
+            "api": "pi-image",
+            "baseUrl": f"http://127.0.0.1:{server.port}/media",
+            "input": ["text", "image"],
+            "output": ["image", "text"],
+            "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2},
+            "type": "image",
+        },
+        {
+            "id": "media-classifier",
+            "name": "Media Classifier",
+            "api": "pi-decision",
+            "baseUrl": f"http://127.0.0.1:{server.port}/media",
+            "input": ["text", "image"],
+            "output": ["text"],
+            "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2},
+            "type": "classifier",
+        },
+    ])
+    with open(models_path, "w", encoding="utf-8") as handle:
+        json.dump(models, handle)
+
+    session_dir = os.path.join(temp, "sessions")
+    os.makedirs(session_dir)
+    target_session = os.path.join(session_dir, "2026-02-03T04-05-06-000Z_sess-target-0001.jsonl")
+    target_records = [
+        {"type": "session", "version": 3, "id": "sess-target-0001",
+         "timestamp": "2026-02-03T04:05:06.000Z", "cwd": work_dir},
+        {"type": "message", "id": "u1", "parentId": None,
+         "timestamp": "2026-02-03T04:05:07.000Z",
+         "message": {"role": "user", "content": [{"type": "text", "text": "TARGET_OLD_MESSAGE"}],
+                     "timestamp": 1770000000000}},
+        {"type": "message", "id": "a1", "parentId": "u1",
+         "timestamp": "2026-02-03T04:05:08.000Z",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "TARGET_OLD_REPLY"}],
+                     "api": "openai-completions", "provider": "mock", "model": "mock-model",
+                     "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0,
+                               "totalTokens": 2,
+                               "cost": {"input": 0, "output": 0, "cacheRead": 0,
+                                        "cacheWrite": 0, "total": 0}},
+                     "stopReason": "stop", "timestamp": 1770000001000}},
+    ]
+    with open(target_session, "w", encoding="utf-8") as handle:
+        for record in target_records:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    with open(os.path.join(ext_dir, "index.ts"), "w", encoding="utf-8") as handle:
+        handle.write(r'''import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "tui-ext",
+  setup(api) {
+    api.registerCommand("selectcmd", {
+      description: "Ask select in TUI",
+      handler: async (args, ctx) => {
+        const options = [];
+        for (let i = 1; i <= 10; i++) options.push("Option " + i);
+        const title = "Pick One" + (args ? " " + args : "");
+        const selected = await ctx.ui.select(title, options);
+        if (!selected) throw new Error("cancelled");
+        return { prompt: "SELECTED:" + selected };
+      },
+    });
+    api.registerCommand("confirmcmd", {
+      description: "Ask confirm in TUI",
+      handler: async (args, ctx) => {
+        const ok = await ctx.ui.confirm("Proceed?", "Confirm from TUI");
+        if (!ok) throw new Error("cancelled");
+        return { prompt: "CONFIRM_OK" };
+      },
+    });
+  },
+});
+''')
+
+    binary_abs = os.path.abspath(binary)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    env = dict(os.environ)
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    for var in ("PI_TUI_IMAGE_PROTOCOL", "KITTY_WINDOW_ID", "WEZTERM_EXECUTABLE",
+                "TERM_PROGRAM", "LC_TERMINAL"):
+        env.pop(var, None)
+    base_url = f"http://127.0.0.1:{server.port}"
+    env.update({
+        "PI_CPP_OAUTH_OPENAI_CODEX_AUTHORIZE_URL": base_url + "/oauth/openai/codex/authorize",
+        "PI_CPP_OAUTH_OPENAI_CODEX_TOKEN_URL": base_url + "/oauth/openai/codex/token",
+        "PI_CPP_OAUTH_OPENAI_CODEX_DEVICE_USERCODE_URL":
+            base_url + "/oauth/openai/codex/device/usercode",
+        "PI_CPP_OAUTH_OPENAI_CODEX_DEVICE_TOKEN_URL":
+            base_url + "/oauth/openai/codex/device/token",
+        "PI_CPP_OAUTH_NO_BROWSER": "1",
+    })
+    proc = subprocess.Popen(
+        [binary_abs, "--agent-dir", agent_dir, "--session-dir", session_dir, "--approve"],
+        cwd=work_dir,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+    )
+    os.close(slave)
+    output = bytearray()
+    test_started = time.time()
+    wait_history: list[dict[str, Any]] = []
+    notice_markers = [
+        "Effective Settings",
+        "Enter edits; changes are saved",
+        "Saving setting...",
+        "Settings updated.",
+        "Loading MCP status...",
+        "No MCP servers connected",
+        "Copied last assistant message",
+        "Exported md:",
+        "Session HTML exported:",
+        "Bug report written to:",
+        "Saved trust decision:",
+        "Fork from User Message",
+        "Prompt History",
+    ]
+    notice_seen: list[dict[str, Any]] = []
+    seen_markers: set[str] = set()
+    recent_text = ""
+
+    def strip_ansi(text: str) -> str:
+        return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+
+    def scan_notices(data: bytes) -> None:
+        nonlocal recent_text
+        recent_text = (recent_text + data.decode("utf-8", "replace"))[-4096:]
+        now = time.time() - test_started
+        for marker in notice_markers:
+            if marker not in seen_markers and marker in recent_text:
+                seen_markers.add(marker)
+                notice_seen.append({"t": round(now, 3), "notice": marker})
+
+    def tui_diagnostics() -> str:
+        screen = strip_ansi(bytes(output).decode("utf-8", "replace"))
+        tail = screen[-2500:]
+        return json.dumps(
+            {
+                "elapsed_s": round(time.time() - test_started, 3),
+                "wait_history": wait_history[-12:],
+                "wait_elapsed_ms": [entry["elapsed_ms"] for entry in wait_history[-12:]],
+                "notices_seen": notice_seen,
+                "key_state": {
+                    "settings_selector_visible": "Effective Settings" in tail,
+                    "mcp_loading_seen": "Loading MCP status..." in screen,
+                    "mcp_empty_notice_seen": "No MCP servers connected" in screen,
+                    "prompt_visible": "Message or /command" in tail,
+                },
+                "last_screen_tail": tail,
+            },
+            ensure_ascii=False,
+        )
+
+    def drain(timeout: float) -> None:
+        end = time.time() + timeout
+        while time.time() < end:
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            output.extend(data)
+            scan_notices(data)
+
+    def wait_for(needle_text: str, timeout: float, label: str = "") -> bool:
+        started = time.time()
+        end = started + timeout
+        found = False
+        while time.time() < end:
+            if needle_text.encode("utf-8") in bytes(output):
+                found = True
+                break
+            drain(0.1)
+        if not found:
+            found = needle_text.encode("utf-8") in bytes(output)
+        elapsed = time.time() - started
+        wait_history.append({
+            "needle": needle_text,
+            "label": label or needle_text[:32],
+            "found": found,
+            "elapsed_ms": round(elapsed * 1000, 1),
+        })
+        if not found:
+            print(f"TUI wait_for FAILED needle={needle_text!r} label={label!r} "
+                  f"timeout={timeout:.1f}s waited={elapsed:.3f}s", file=sys.stderr)
+            print(f"TUI diagnostics: {tui_diagnostics()}", file=sys.stderr)
+        return found
+
+    def wait_for_response(needle_text: str, timeout: float, label: str = "") -> bool:
+        """Wait for a streamed assistant text and then for the TUI footer to
+        report `idle` after it (previous turn settled) before sending the next prompt."""
+        if not wait_for(needle_text, timeout, label):
+            return False
+        response_at = bytes(output).find(needle_text.encode("utf-8"))
+        started = time.time()
+        end = started + timeout
+        while time.time() < end:
+            segment = bytes(output)[response_at:]
+            idle_pos = segment.rfind(b"idle ")
+            streaming_pos = segment.rfind(b"streaming ")
+            if idle_pos >= 0 and idle_pos > streaming_pos:
+                wait_history.append({
+                    "needle": "<idle>",
+                    "label": f"idle after {label or needle_text}",
+                    "found": True,
+                    "elapsed_ms": round((time.time() - started) * 1000, 1),
+                })
+                return True
+            drain(0.1)
+        wait_history.append({
+            "needle": "<idle>",
+            "label": f"idle after {label or needle_text}",
+            "found": False,
+            "elapsed_ms": round((time.time() - started) * 1000, 1),
+        })
+        print(f"TUI wait_for_response FAILED idle after needle={needle_text!r} "
+              f"label={label!r} waited={time.time() - started:.3f}s", file=sys.stderr)
+        print(f"TUI diagnostics: {tui_diagnostics()}", file=sys.stderr)
+        return False
+
+    try:
+        check(wait_for("pi-cpp", 10.0), f"TUI startup banner: {bytes(output)[:300]!r}")
+        check(wait_for("\x1b[>4;1m", 10.0), "TUI enables xterm modifyOtherKeys for Shift+Enter")
+        os.write(master, b"TUIHELLO\r")
+        check(wait_for_response("pong", 10.0, "TUIHELLO pong"),
+              f"TUI prompt streamed response: {bytes(output)[-800:]!r}")
+
+        os.write(master, b"/help\r")
+        check(wait_for("/status", 10.0), f"TUI slash /help response: {bytes(output)[-800:]!r}")
+        os.write(master, b"/settings\r")
+        check(wait_for("Effective Settings", 10.0, "/settings panel"),
+              f"TUI /settings panel: {bytes(output)[-800:]!r}")
+        check(wait_for("Auto-compact:", 10.0), f"TUI /settings editable rows: {bytes(output)[-800:]!r}")
+        check(wait_for("Hide thinking block:", 10.0),
+              f"TUI /settings hideThinkingBlock row: {bytes(output)[-800:]!r}")
+        check(wait_for("Collapse changelog:", 10.0),
+              f"TUI /settings collapseChangelog row: {bytes(output)[-800:]!r}")
+        # Edit Auto-compact (third editable row): toggle false, then true (persisted).
+        settings_path = os.path.join(agent_dir, "settings.json")
+        os.write(master, b"\x1b[B\x1b[B\r")
+        check(wait_for("Settings updated.", 10.0, "/settings update notice"),
+              f"TUI /settings update notice: {bytes(output)[-800:]!r}")
+        deadline = time.time() + 5
+        compaction_value = None
+        while time.time() < deadline:
+            try:
+                with open(settings_path, encoding="utf-8") as handle:
+                    compaction_value = json.load(handle).get("compaction", {}).get("enabled")
+            except Exception:
+                compaction_value = None
+            if compaction_value is False:
+                break
+            drain(0.1)
+        check(compaction_value is False, f"TUI /settings compaction toggle false {compaction_value!r}")
+        os.write(master, b"\r")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                with open(settings_path, encoding="utf-8") as handle:
+                    compaction_value = json.load(handle).get("compaction", {}).get("enabled")
+            except Exception:
+                compaction_value = None
+            if compaction_value is True:
+                break
+            drain(0.1)
+        check(compaction_value is True, f"TUI /settings compaction toggle true {compaction_value!r}")
+        os.write(master, b"\x1b")
+        drain(0.3)
+        os.write(master, b"/mcp\r")
+        check(wait_for("No MCP servers connected", 10.0, "/mcp notice"),
+              f"TUI /mcp notice: {bytes(output)[-800:]!r}")
+        os.write(master, b"/copy\r")
+        check(wait_for("Copied last assistant message", 10.0), f"TUI /copy notice: {bytes(output)[-800:]!r}")
+        os.write(master, b"/export md\r")
+        check(wait_for("Exported md:", 10.0), f"TUI /export notice: {bytes(output)[-800:]!r}")
+        share_out = os.path.join(work_dir, "tui-share.html")
+        os.write(master, f"/share --output {share_out}\r".encode())
+        check(wait_for("Session HTML exported:", 10.0),
+              f"TUI /share notice: {bytes(output)[-800:]!r}")
+        check(os.path.isfile(share_out) and
+              "TUIHELLO" in open(share_out, encoding="utf-8").read(),
+              f"TUI /share HTML output {share_out!r}")
+        bug_out = os.path.join(work_dir, "tui-bug.json")
+        os.write(master, f"/bug TUI bug hint --json --output {bug_out}\r".encode())
+        check(wait_for("Bug report written to:", 10.0),
+              f"TUI /bug notice: {bytes(output)[-800:]!r}")
+        with open(bug_out, encoding="utf-8") as handle:
+            bug_text = handle.read()
+        bug_report = json.loads(bug_text)
+        check(bug_report.get("schemaVersion") == 1 and
+              bug_report.get("hint") == "TUI bug hint" and
+              "test-key" not in bug_text,
+              f"TUI /bug report {bug_report!r}")
+        # /trust selector: save trusted, then save untrusted.
+        os.write(master, b"/trust\r")
+        check(wait_for("Project Trust", 10.0),
+              f"TUI /trust selector: {bytes(output)[-1000:]!r}")
+        os.write(master, b"\r")
+        check(wait_for("Saved trust decision: trusted. Restart pi-cpp", 10.0),
+              f"TUI /trust saved trusted: {bytes(output)[-1000:]!r}")
+        trust_path = os.path.join(agent_dir, "trust.json")
+        with open(trust_path, encoding="utf-8") as handle:
+            trust_data = json.load(handle)
+        canonical_work = os.path.realpath(work_dir)
+        check(trust_data.get(canonical_work) is True,
+              f"TUI /trust trusted file {trust_data!r} expected {canonical_work!r}")
+        os.write(master, b"/trust\r")
+        drain(0.5)
+        os.write(master, b"\x1b[B")
+        drain(0.15)
+        os.write(master, b"\x1b[B")
+        drain(0.15)
+        os.write(master, b"\r")
+        check(wait_for("Saved trust decision: untrusted. Restart pi-cpp", 10.0),
+              f"TUI /trust saved untrusted: {bytes(output)[-1000:]!r}")
+        with open(trust_path, encoding="utf-8") as handle:
+            trust_data = json.load(handle)
+        check(trust_data.get(canonical_work) is False,
+              f"TUI /trust untrusted file {trust_data!r}")
+        os.write(master, b"/fork\r")
+        check(wait_for("Fork from User Message", 10.0), f"TUI fork selector: {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b")
+        drain(0.2)
+        os.write(master, b"\x12")
+        check(wait_for("Prompt History", 10.0), f"TUI Ctrl+R history selector: {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b")
+        drain(0.2)
+        os.write(master, b"TUIHELLO\x12")
+        check(wait_for("Prompt History [TUIHELLO]", 10.0),
+              f"TUI Ctrl+R prefix-filtered history: {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b")
+        drain(0.2)
+        os.write(master, b"\x1b")
+        drain(0.2)
+
+        # Model selector: select the reasoning model.
+        os.write(master, b"/model\r")
+        check(wait_for("Select Model", 10.0), f"TUI model selector: {bytes(output)[-800:]!r}")
+        check(wait_for("mock-model-2", 10.0), f"TUI model selector items: {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b[B\r")
+        check(wait_for("Model: mock/mock-model-2", 10.0), f"TUI model selection: {bytes(output)[-800:]!r}")
+
+        # Thinking selector on reasoning model: off -> minimal -> low.
+        os.write(master, b"/thinking\r")
+        check(wait_for("Thinking Level", 10.0), f"TUI thinking selector: {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b[B\x1b[B\r")
+        check(wait_for("Thinking level: low", 10.0), f"TUI thinking selection: {bytes(output)[-800:]!r}")
+
+        # Session info and tree overlays (read-only; Enter closes).
+        os.write(master, b"/session\r")
+        check(wait_for("Session Info", 10.0), f"TUI session info: {bytes(output)[-800:]!r}")
+        check(wait_for("Session ID:", 10.0), f"TUI session info fields: {bytes(output)[-800:]!r}")
+        os.write(master, b"\r")
+        drain(0.3)
+        os.write(master, b"/tree\r")
+        check(wait_for("Session Tree", 10.0), f"TUI tree view: {bytes(output)[-800:]!r}")
+        os.write(master, b"\r")
+        drain(0.3)
+
+        # Resume picker: select the pre-existing target session (second entry).
+        os.write(master, b"/resume\r")
+        check(wait_for("Resume Session", 10.0), f"TUI resume selector: {bytes(output)[-800:]!r}")
+        check(wait_for("sess-target-0001", 10.0), f"TUI resume items: {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b[B\r")
+        check(wait_for("TARGET_OLD_MESSAGE", 10.0), f"TUI resumed session transcript: {bytes(output)[-800:]!r}")
+        check(wait_for("Session resumed.", 10.0), f"TUI resumed notice: {bytes(output)[-800:]!r}")
+
+        # Multiline input via Ctrl+J and Shift+Enter (CSI-u, as sent when the
+        # TUI enables Kitty keyboard protocol / xterm modifyOtherKeys).
+        os.write(master, b"TUI_MULTILINE\x1b[106;5uSECOND\r")
+        check(wait_for_response("multiline ok", 10.0, "TUI Ctrl+J CSI-u multiline"),
+              f"TUI Ctrl+J CSI-u multiline: {bytes(output)[-800:]!r}")
+        os.write(master, b"TUI_SHIFT_A\x1b[13;2uTUI_SHIFT_B\r")
+        check(wait_for_response("shift newline ok", 10.0, "TUI Shift+Enter multiline"),
+              f"TUI Shift+Enter multiline: {bytes(output)[-800:]!r}")
+        # Bracketed paste preserves embedded newlines without submitting.
+        os.write(master, b"\x1b[200~TUI_PASTE\nLINE2\x1b[201~\r")
+        check(wait_for_response("paste ok", 10.0, "TUI bracketed paste"),
+              f"TUI bracketed paste: {bytes(output)[-800:]!r}")
+        # Mouse wheel and page keys scroll the transcript without breaking input.
+        os.write(master, b"\x1b[<64;10;10M\x1b[<64;10;10M\x1b[<65;10;10M\x1b[5~\x1b[6~")
+        drain(0.2)
+
+        # Basic Markdown rendering.
+        os.write(master, b"TUI_MARKDOWN\r")
+        check(wait_for_response("Markdown Heading", 10.0, "TUI markdown"),
+              f"TUI markdown heading: {bytes(output)[-800:]!r}")
+        check(wait_for("bullet item", 10.0), f"TUI markdown bullet: {bytes(output)[-800:]!r}")
+        check(wait_for("code sample", 10.0), f"TUI markdown code: {bytes(output)[-800:]!r}")
+        check(wait_for("nested bullet", 10.0), f"TUI markdown nested list: {bytes(output)[-800:]!r}")
+        check(wait_for("ordered one", 10.0), f"TUI markdown ordered list: {bytes(output)[-800:]!r}")
+        check(wait_for("quoted text", 10.0), f"TUI markdown quote: {bytes(output)[-800:]!r}")
+        check(wait_for("italic", 10.0), f"TUI markdown italic: {bytes(output)[-800:]!r}")
+        check(wait_for("OpenAI", 10.0), f"TUI markdown link label: {bytes(output)[-800:]!r}")
+        check(wait_for("https://example.com/docs", 10.0),
+              f"TUI markdown link url: {bytes(output)[-800:]!r}")
+        check(wait_for("Alpha", 10.0), f"TUI markdown table header: {bytes(output)[-800:]!r}")
+        check(wait_for("Beta", 10.0), f"TUI markdown table cell: {bytes(output)[-800:]!r}")
+        markdown_bytes = bytes(output)
+        check(b"```" not in markdown_bytes, "TUI markdown fences should be hidden")
+        check(b"*italic*" not in markdown_bytes, "TUI markdown emphasis markers should be hidden")
+        check(b"**bold**" not in markdown_bytes, "TUI markdown bold markers should be hidden")
+        check(b"[OpenAI]" not in markdown_bytes, "TUI markdown link syntax should be hidden")
+        drain(0.8)
+
+        os.write(master, b"/confirmcmd\r")
+        check(wait_for("Confirm: Proceed?", 10.0), f"TUI extension confirm modal: {bytes(output)[-800:]!r}")
+        os.write(master, b"y")
+        check(wait_for("CONFIRM_OK", 10.0), f"TUI extension confirm prompt: {bytes(output)[-800:]!r}")
+        drain(0.8)
+
+        # Extension select modal scrolling (10 options, page size 8).
+        os.write(master, b"/selectcmd\r")
+        check(wait_for("Select: Pick One", 10.0), f"TUI extension select modal: {bytes(output)[-800:]!r}")
+        check(wait_for("2 more", 10.0), f"TUI select scroll indicator: {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b[B" * 9 + b"\r")
+        check(wait_for_response("SELECTED:Option 10", 10.0, "select scrolled"),
+              f"TUI select scrolled choice: {bytes(output)[-800:]!r}")
+        drain(0.3)
+
+        # Extension select modal search filter: filter to Option 7 and confirm it.
+        os.write(master, b"/selectcmd search\r")
+        check(wait_for("Select: Pick One search", 10.0), f"TUI extension select search modal: {bytes(output)[-800:]!r}")
+        os.write(master, b"Option 7")
+        check(wait_for("Filter: Option 7", 10.0), f"TUI select search filter: {bytes(output)[-800:]!r}")
+        os.write(master, b"\r")
+        check(wait_for_response("SELECTED:Option 7", 10.0, "select filtered"),
+              f"TUI select filtered choice: {bytes(output)[-800:]!r}")
+        drain(0.3)
+
+        os.write(master, b"/clone\r")
+        check(wait_for("Session cloned.", 10.0), f"TUI /clone notice: {bytes(output)[-800:]!r}")
+        drain(0.3)
+
+        # Media tools: generated image thumbnail (half-block) + classifier summary.
+        os.write(master, b"TUI_MEDIA\r")
+        check(wait_for("tui media done", 15.0),
+              f"TUI media tools result: {bytes(output)[-1200:]!r}")
+        check(wait_for("tui image caption", 5.0),
+              f"TUI generated image caption: {bytes(output)[-1200:]!r}")
+        check(wait_for("\u2580", 5.0),
+              f"TUI generated image thumbnail: {bytes(output)[-1200:]!r}")
+        check(wait_for("Classification (mock/media-classifier):", 5.0),
+              f"TUI classifier summary header: {bytes(output)[-1200:]!r}")
+        check(wait_for("cat: choice=approval [approval=0.80, correction=0.20] confidence=0.60", 5.0),
+              f"TUI classifier choice answer: {bytes(output)[-1200:]!r}")
+        check(wait_for("ok: probability=0.90", 5.0),
+              f"TUI classifier bool answer: {bytes(output)[-1200:]!r}")
+        drain(0.3)
+
+        # Native image protocols (Kitty graphics / iTerm2 inline images) plus
+        # environment-based auto detection and the Unicode half-block fallback.
+        halfblock_marker = "\u2580".encode("utf-8")
+        native_cases = (
+            ("kitty-forced", b"\x1b_G", {"PI_TUI_IMAGE_PROTOCOL": "kitty"}),
+            ("iterm2-forced", b"]1337;File=inline=1", {"PI_TUI_IMAGE_PROTOCOL": "iterm2"}),
+            ("halfblock-forced", halfblock_marker, {"PI_TUI_IMAGE_PROTOCOL": "halfblock"}),
+            ("kitty-auto-window", b"\x1b_G", {"PI_TUI_IMAGE_PROTOCOL": "auto", "KITTY_WINDOW_ID": "1"}),
+            ("kitty-auto-ghostty", b"\x1b_G", {"PI_TUI_IMAGE_PROTOCOL": "auto", "TERM": "xterm-ghostty"}),
+            ("kitty-auto-wezterm", b"\x1b_G", {"PI_TUI_IMAGE_PROTOCOL": "auto", "WEZTERM_EXECUTABLE": "/usr/bin/wezterm"}),
+            ("iterm2-auto-iterem", b"]1337;File=inline=1", {"PI_TUI_IMAGE_PROTOCOL": "auto", "TERM_PROGRAM": "iTerm.app"}),
+            ("iterm2-auto-wezterm-term", b"]1337;File=inline=1", {"PI_TUI_IMAGE_PROTOCOL": "auto", "TERM_PROGRAM": "WezTerm"}),
+            ("iterm2-auto-lc-terminal", b"]1337;File=inline=1", {"PI_TUI_IMAGE_PROTOCOL": "auto", "LC_TERMINAL": "iTerm2"}),
+        )
+        for protocol_name, marker, protocol_env in native_cases:
+            master_native, slave_native = pty.openpty()
+            fcntl.ioctl(slave_native, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+            native_env = dict(env)
+            native_env.update(protocol_env)
+            native_proc = subprocess.Popen(
+                [binary_abs, "--agent-dir", agent_dir, "--session-dir", session_dir, "--approve"],
+                cwd=work_dir, stdin=slave_native, stdout=slave_native, stderr=slave_native,
+                env=native_env,
+            )
+            os.close(slave_native)
+            native_output = bytearray()
+            try:
+                end_native = time.time() + 10.0
+                while time.time() < end_native and b"pi-cpp" not in bytes(native_output):
+                    ready_native, _, _ = select.select([master_native], [], [], 0.1)
+                    if ready_native:
+                        data_native = os.read(master_native, 65536)
+                        if not data_native:
+                            break
+                        native_output.extend(data_native)
+                os.write(master_native, b"TUI_MEDIA\r")
+                end_native = time.time() + 15.0
+                while time.time() < end_native and marker not in bytes(native_output):
+                    ready_native, _, _ = select.select([master_native], [], [], 0.1)
+                    if ready_native:
+                        data_native = os.read(master_native, 65536)
+                        if not data_native:
+                            break
+                        native_output.extend(data_native)
+                check(marker in bytes(native_output),
+                      f"TUI {protocol_name} image escaping: {bytes(native_output)[-1200:]!r}")
+                if protocol_name == "halfblock-forced":
+                    check(b"\x1b_G" not in bytes(native_output)
+                          and b"]1337;File=inline=1" not in bytes(native_output),
+                          f"TUI {protocol_name} should not emit native image escapes: "
+                          f"{bytes(native_output)[-1200:]!r}")
+                os.write(master_native, b"\x03")
+                try:
+                    native_proc.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    native_proc.kill()
+                    native_proc.wait(timeout=3)
+            finally:
+                try:
+                    os.close(master_native)
+                except OSError:
+                    pass
+                if native_proc.poll() is None:
+                    native_proc.kill()
+                    native_proc.wait(timeout=3)
+
+        # Tree navigation with branch summary selector (no summary, then custom).
+        # Add a fresh turn so the default tree filter (upstream: hides metadata
+        # and tool-call-only assistant entries) still has assistant entries to
+        # move up to without selecting a user message.
+        os.write(master, b"P03_MSG\r")
+        check(wait_for_response("MSG_ORIG", 10.0, "branch summary base prompt"),
+              f"TUI branch summary base prompt: {bytes(output)[-800:]!r}")
+        os.write(master, b"/tree\r")
+        drain(0.5)
+        os.write(master, b"\x1b[A")
+        drain(0.15)
+        os.write(master, b"\x1b[A\r")
+        check(wait_for("Summarize branch?", 10.0),
+              f"TUI branch summary choice: {bytes(output)[-800:]!r}")
+        os.write(master, b"\r")
+        check(wait_for("Switched branch.", 10.0),
+              f"TUI branch switch without summary: {bytes(output)[-800:]!r}")
+        drain(0.3)
+        os.write(master, b"/tree\r")
+        drain(0.5)
+        os.write(master, b"\x1b[A")
+        drain(0.15)
+        os.write(master, b"\x1b[A\r")
+        drain(0.5)
+        os.write(master, b"\x1b[B")
+        drain(0.15)
+        os.write(master, b"\x1b[B")
+        drain(0.15)
+        os.write(master, b"\r")
+        check(wait_for("Custom summarization instructions", 10.0),
+              f"TUI branch summary custom prompt: {bytes(output)[-800:]!r}")
+        os.write(master, b"focus tests\r")
+        check(wait_for("Navigated with branch summary.", 10.0),
+              f"TUI branch summary result: {bytes(output)[-800:]!r}")
+        drain(0.3)
+
+        # TUI interactive login: provider picker, OAuth select + device flow,
+        # then API key secret prompt.
+        os.write(master, b"/login\r")
+        check(wait_for("Select Provider to Log In", 10.0),
+              f"TUI login provider selector: {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b")
+        drain(0.2)
+        os.write(master, b"/login openai-codex\r")
+        check(wait_for("Select OpenAI Codex login method", 10.0),
+              f"TUI login OAuth method select: {bytes(output)[-800:]!r}")
+        os.write(master, b"\x1b[B\r")
+        check(wait_for("Logged in to openai-codex.", 10.0),
+              f"TUI login OAuth finish: {bytes(output)[-800:]!r}")
+        with open(os.path.join(agent_dir, "auth.json"), encoding="utf-8") as handle:
+            stored = json.load(handle)
+        check(stored.get("openai-codex", {}).get("refresh") == "refresh-device",
+              f"TUI login OAuth credential: {stored.get('openai-codex')!r}")
+        os.write(master, b"/login mock --api-key\r")
+        check(wait_for("Enter API key for mock", 10.0),
+              f"TUI login API key prompt: {bytes(output)[-800:]!r}")
+        os.write(master, b"tui-login-key\r")
+        check(wait_for("Logged in to mock.", 10.0),
+              f"TUI login API key finish: {bytes(output)[-800:]!r}")
+        with open(os.path.join(agent_dir, "auth.json"), encoding="utf-8") as handle:
+            stored = json.load(handle)
+        check(stored.get("mock") == {"type": "api_key", "key": "tui-login-key"},
+              f"TUI login API key credential: {stored.get('mock')!r}")
+        drain(0.3)
+
+        # hideThinkingBlock: Ctrl+T toggles and persists it (upstream app.thinking.toggle).
+        os.write(master, b"\x14")
+        check(wait_for("Thinking blocks: hidden", 10.0),
+              f"TUI thinking toggle notice: {bytes(output)[-800:]!r}")
+        deadline = time.time() + 5
+        hidden_value = None
+        while time.time() < deadline:
+            try:
+                with open(settings_path, encoding="utf-8") as handle:
+                    hidden_value = json.load(handle).get("hideThinkingBlock")
+            except Exception:
+                hidden_value = None
+            if hidden_value is True:
+                break
+            drain(0.1)
+        check(hidden_value is True, f"TUI thinking toggle persisted: {hidden_value!r}")
+        os.write(master, b"\x14")
+        check(wait_for("Thinking blocks: visible", 10.0),
+              f"TUI thinking toggle back: {bytes(output)[-800:]!r}")
+        drain(0.3)
+
+        os.write(master, b"\x03")
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+            check(False, "TUI did not exit on Ctrl-C")
+        check(proc.returncode == 0, f"TUI exit code {proc.returncode}")
+
+        # Child stderr is captured by the TUI instead of corrupting the screen.
+        untrusted_work = os.path.join(temp, "untrusted")
+        skill_dir = os.path.join(untrusted_work, ".pi", "skills", "demo")
+        os.makedirs(skill_dir)
+        with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as handle:
+            handle.write("---\nname: demo\ndescription: demo\n---\nDemo skill.\n")
+        master2, slave2 = pty.openpty()
+        fcntl.ioctl(slave2, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        proc2 = subprocess.Popen(
+            [binary_abs, "--agent-dir", agent_dir, "--session-dir", session_dir],
+            cwd=untrusted_work,
+            stdin=slave2,
+            stdout=slave2,
+            stderr=slave2,
+            env=env,
+        )
+        os.close(slave2)
+        output2 = bytearray()
+        try:
+            end = time.time() + 10.0
+            while time.time() < end:
+                ready, _, _ = select.select([master2], [], [], 0.1)
+                if ready:
+                    data = os.read(master2, 65536)
+                    if not data:
+                        break
+                    output2.extend(data)
+                if b"stderr:" in bytes(output2) and b"trust:" in bytes(output2) and b"Project Trust" in bytes(output2):
+                    break
+            check(b"stderr:" in bytes(output2) and b"trust:" in bytes(output2),
+                  f"TUI captured child stderr: {bytes(output2)[-800:]!r}")
+            check(b"Project Trust" in bytes(output2),
+                  f"TUI startup auto trust selector: {bytes(output2)[-800:]!r}")
+            os.write(master2, b"\r")
+            end = time.time() + 10.0
+            while time.time() < end and b"Saved trust decision: trusted" not in bytes(output2):
+                ready, _, _ = select.select([master2], [], [], 0.1)
+                if ready:
+                    data = os.read(master2, 65536)
+                    if not data:
+                        break
+                    output2.extend(data)
+            check(b"Saved trust decision: trusted" in bytes(output2),
+                  f"TUI startup trust selector saved: {bytes(output2)[-800:]!r}")
+            with open(os.path.join(agent_dir, "trust.json"), encoding="utf-8") as handle:
+                trust_auto = json.load(handle)
+            check(trust_auto.get(os.path.realpath(untrusted_work)) is True,
+                  f"TUI startup trust saved file {trust_auto!r}")
+            os.write(master2, b"\x03")
+            try:
+                proc2.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc2.kill()
+                proc2.wait(timeout=3)
+                check(False, "TUI stderr test did not exit on Ctrl-C")
+            check(proc2.returncode == 0, f"TUI stderr exit code {proc2.returncode}")
+        finally:
+            try:
+                os.close(master2)
+            except OSError:
+                pass
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=3)
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: rpc_test.py <pi-cpp-binary>", file=sys.stderr)
@@ -13028,6 +17180,27 @@ def main() -> int:
         test_pi_config_cli(binary, server)
         test_pi_messages_provider(binary, server)
         test_own_plugin_api(binary, server)
+        test_changelog_and_settings(binary, server)
+        test_tui_bridge(binary, server)
+        test_plugin_flags_shortcuts_active_tools(binary, server)
+        test_plugin_hook_semantics(binary, server)
+        test_agent_packages_manager(binary, server)
+        test_packages_and_plugins_cli(binary, server)
+        test_mcp_p0_7(binary, server)
+        test_auto_compaction(binary, server)
+        test_builtin_slash_commands(binary, server)
+        test_package_command_aliases(binary, server)
+        test_project_trust_gating(binary, server)
+        test_remaining_settings_keys(binary, server)
+        test_plugin_prompt_order(binary, server)
+        test_branch_summary(binary, server)
+        test_nested_tool_calls(binary, server)
+        test_media_rpc_and_tools(binary, server)
+        test_plugin_tools_and_hooks(binary, server)
+        test_plugin_commands_and_ui(binary, server)
+        test_plugin_api_v2(binary, server)
+        test_plugin_session_persistence(binary, server)
+        test_plugin_diagnostics(binary, server)
         test_p0_summarization_retry(binary, server)
         test_p0_manual_compact_abort(binary, server)
         test_context_and_system_prompt(binary, server)

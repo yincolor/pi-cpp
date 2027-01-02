@@ -4024,6 +4024,8 @@ class RpcServer {
     }
     if (type == "get_state") {
       handleGetState(id);
+    } else if (type == "get_plugins") {
+      handleGetPlugins(id);
     } else if (type == "get_ui_settings") {
       handleGetUiSettings(id);
     } else if (type == "get_messages") {
@@ -6391,6 +6393,39 @@ class RpcServer {
       std::cerr << "pi-cpp: plugin bridge error (" << op << "): " << error.what() << "\n";
       return Json::object();
     }
+  }
+
+  void handleGetPlugins(const std::optional<Json>& id) {
+    refreshPluginSnapshot();
+    Json data = Json::object();
+    Json plugins = Json::array();
+    size_t loaded = 0;
+    if (pluginHost_) {
+      for (const auto& item : pluginHost_->diagnostics()) {
+        Json entry = Json::object();
+        entry.set("name", item.name);
+        entry.set("path", item.path);
+        entry.set("scope", item.scope);
+        entry.set("project", item.project);
+        entry.set("status", item.status);
+        entry.set("loadMs", item.loadMs);
+        if (!item.error.empty()) entry.set("error", item.error);
+        if (item.status == "loaded") ++loaded;
+        plugins.push(std::move(entry));
+      }
+      const auto stats = pluginHost_->cacheStats();
+      Json cache = Json::object();
+      cache.set("transpileFiles", static_cast<int64_t>(stats.transpileFiles));
+      cache.set("transpileCacheHits", static_cast<int64_t>(stats.transpileCacheHits));
+      cache.set("bytecodeHits", static_cast<int64_t>(stats.bytecodeHits));
+      cache.set("bytecodeWrites", static_cast<int64_t>(stats.bytecodeWrites));
+      data.set("cache", std::move(cache));
+    } else {
+      data.set("cache", Json::object());
+    }
+    data.set("loaded", static_cast<int64_t>(loaded));
+    data.set("plugins", std::move(plugins));
+    emitSuccess(id, "get_plugins", &data);
   }
 
   void handleGetState(const std::optional<Json>& id) {

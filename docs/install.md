@@ -111,6 +111,6 @@ PI_SELF_UPDATE_COMMAND='echo would update {packageName} to {version}' pi-cpp upd
 
 - 发行包包括 CI 在 Debian 12 上构建的 deb/rpm/通用 tar.gz 与 Windows 便携 ZIP；无 macOS 安装包、
   Homebrew/npm 包或内置远程自更新。
-- 无远程 packages 市场；包来源直接复用原版 settings `packages` 的 npm/git/本地目录（见
-  `docs/packages.md`，已做真实 npm registry/GitHub git 远端手动验收）。`update models` 已内置
+- 无远程 packages 市场；settings `packages` 仅支持本地目录与 git 源，npm 源已移除（见
+  `docs/packages.md`；git 远端手动验收，本地源有自动化测试）。`update models` 已内置
   pi.dev 目录刷新（真实网络验收待实机）。

@@ -1122,7 +1122,8 @@ class URL {
     function modelCallAsync(op, params) {
       return Promise.resolve().then(() => {
         if (typeof pluginHost === "undefined") return {};
-        if (typeof pluginHost.callAsync === "function") return pluginHost.callAsync("plugin.sync", op, params || {});
+        // Sync host bridge op wrapped in a Promise; callAsync is reserved for
+        // blocking I/O ops (plugin.exec / plugin.http.request).
         if (typeof pluginHost.call === "function") return pluginHost.call("plugin.sync", op, params || {});
         return {};
       });
@@ -1505,8 +1506,14 @@ class URL {
   }
   function callHostAsync(op, params) {
     const payload = params === undefined ? {} : params;
-    if (typeof pluginHost.callAsync === "function") return pluginHost.callAsync("plugin.sync", op, payload);
-    return Promise.resolve(pluginHost.call("plugin.sync", op, payload));
+    // Sync host ops run on the plugin loop thread and are wrapped in a
+    // Promise; pluginHost.callAsync is reserved for blocking I/O ops
+    // (plugin.exec / plugin.http.request) executed on host worker threads.
+    try {
+      return Promise.resolve(pluginHost.call("plugin.sync", op, payload));
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
   function makeCtx(extIndex) {
     const ext = state.extensions[extIndex] || { cwd: info.cwd, projectTrusted: true };
@@ -1932,20 +1939,22 @@ class URL {
           message: message === undefined ? null : message,
           options: options === undefined ? null : options,
         };
-        if (typeof pluginHost.callAsync === "function") {
-          return pluginHost.callAsync("plugin.sync", "host.sendMessage", payload);
+        try {
+          return Promise.resolve(pluginHost.call("plugin.sync", "host.sendMessage", payload));
+        } catch (error) {
+          return Promise.reject(error);
         }
-        return Promise.resolve(pluginHost.call("plugin.sync", "host.sendMessage", payload));
       },
       sendUserMessage(text, options) {
         const payload = {
           text: String(text),
           options: options === undefined ? null : options,
         };
-        if (typeof pluginHost.callAsync === "function") {
-          return pluginHost.callAsync("plugin.sync", "host.sendUserMessage", payload);
+        try {
+          return Promise.resolve(pluginHost.call("plugin.sync", "host.sendUserMessage", payload));
+        } catch (error) {
+          return Promise.reject(error);
         }
-        return Promise.resolve(pluginHost.call("plugin.sync", "host.sendUserMessage", payload));
       },
       appendEntry(type, data) {
         pluginHost.call("plugin.sync", "session.appendEntry", { type: String(type), data: data === undefined ? null : data });

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -869,10 +870,32 @@ struct PluginHost::Core : std::enable_shared_from_this<PluginHost::Core> {
   void closeAllNet();
   void closeAllChildren();
   std::optional<Json> dispatchSync(const std::string& op, const std::vector<Json>& args);
+  // Per-call state for asynchronous host operations (plugin.exec,
+  // plugin.http.request): cancellation flag + registry key used for progress
+  // events delivered back to the plugin loop thread.
+  struct AsyncOpState {
+    std::string opId;
+    std::atomic<bool> cancelled{false};
+    // Streamed operations (http stream=true) keep their state registered until
+    // the background transfer finishes, not just until the promise settles.
+    std::atomic<bool> keepAlive{false};
+  };
+  std::mutex asyncOpsMutex;
+  std::map<std::string, std::shared_ptr<AsyncOpState>> asyncOps;
+  mutable std::mutex loopMutex;
+  // Posts a progress/event callback to the plugin loop thread, invoking the JS
+  // helper globalThis.__pi_cpp_plugin_event(opId, kind, payload). Safe to call
+  // from worker threads; no-op after the host loop has stopped.
+  void emitPluginEvent(const std::string& opId, const std::string& kind, const Json& payload);
   // Runs a blocking host op (plugin.exec / plugin.http.request) on a worker
   // thread and settles the JS promise via `resolver` on the loop thread.
   void runAsyncHostOp(const std::string& op, std::vector<Json> args,
                       std::shared_ptr<js::PromiseResolver> resolver);
+  // Starts a streamed HTTP request (plugin.http.request with stream=true):
+  // resolves once response headers arrive (or the request finished), while
+  // body chunks are pushed via emitPluginEvent(http.chunk/http.done).
+  std::optional<Json> openPluginHttpStream(const Json& call,
+                                           const std::shared_ptr<AsyncOpState>& opState);
   Json invokeUi(const std::string& method, const Json& params);
   ToolResult executeTool(int handle, const std::string& toolCallId, const Json& args,
                          CancelToken& cancel, const ToolUpdateCallback& onUpdate);
@@ -905,7 +928,8 @@ struct PluginHost::Core : std::enable_shared_from_this<PluginHost::Core> {
   }
   std::optional<Json> handleFsOp(const std::string& op, const Json& params);
   std::optional<Json> handleNodeOp(const std::string& op, const Json& params);
-  std::optional<Json> handlePluginOp(const std::string& op, const Json& params);
+  std::optional<Json> handlePluginOp(const std::string& op, const Json& params,
+                                     const std::shared_ptr<AsyncOpState>& opState = nullptr);
   Json snapshotCopy() const;
   Json dispatchHookOnLoop(const std::string& eventName, const Json& event);
   Json callBridge(const std::string& op, const Json& params);
@@ -1958,11 +1982,335 @@ void PluginHost::Core::readNetSocket(NetSocketState& st, std::string& data) {
   }
 }
 
+namespace {
+
+struct PluginExecResult {
+  std::string out;
+  std::string err;
+  int code = 0;
+  bool aborted = false;
+  bool timedOut = false;
+};
+
+// Runs a command for ctx.exec with optional streaming output and cancellation.
+// Output is returned buffered AND delivered chunk-by-chunk to `onData`.
+PluginExecResult runPluginExec(const Json& params,
+                               const std::function<void(bool, const std::string&)>& onData,
+                               const std::function<bool()>& isCancelled) {
+  PluginExecResult result;
+  const std::string command = jsonString(params, "command");
+  const std::string directFile = jsonString(params, "file");
+  std::vector<std::string> directArgs;
+  std::vector<char*> directArgv;
+  if (const Json* argsVal = params.find("args"); argsVal && argsVal->isArray()) {
+    for (const auto& item : argsVal->asArray()) {
+      directArgs.push_back(item.isString() ? item.asString() : item.dump());
+    }
+  }
+  if (!directFile.empty()) {
+    directArgs.insert(directArgs.begin(), directFile);
+    for (auto& item : directArgs) directArgv.push_back(const_cast<char*>(item.c_str()));
+    directArgv.push_back(nullptr);
+  }
+  const std::string execCwd = jsonString(params, "cwd");
+  const std::string input = jsonString(params, "input");
+  const int64_t timeoutMs = jsonInt(params, "timeout", 0);
+  const auto deadline = timeoutMs > 0
+                            ? std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(timeoutMs)
+                            : std::chrono::steady_clock::time_point::max();
+#ifndef _WIN32
+  int outPipe[2] = {-1, -1};
+  int errPipe[2] = {-1, -1};
+  int inPipe[2] = {-1, -1};
+  if (pipe(outPipe) != 0 || pipe(errPipe) != 0 || pipe(inPipe) != 0) {
+    if (outPipe[0] >= 0) { ::close(outPipe[0]); ::close(outPipe[1]); }
+    if (errPipe[0] >= 0) { ::close(errPipe[0]); ::close(errPipe[1]); }
+    if (inPipe[0] >= 0) { ::close(inPipe[0]); ::close(inPipe[1]); }
+    throw std::runtime_error("Failed to create pipes for child process");
+  }
+  const pid_t pid = fork();
+  if (pid < 0) {
+    ::close(outPipe[0]); ::close(outPipe[1]);
+    ::close(errPipe[0]); ::close(errPipe[1]);
+    ::close(inPipe[0]); ::close(inPipe[1]);
+    throw std::runtime_error("Failed to fork shell command");
+  }
+  if (pid == 0) {
+    dup2(inPipe[0], STDIN_FILENO);
+    dup2(outPipe[1], STDOUT_FILENO);
+    dup2(errPipe[1], STDERR_FILENO);
+    ::close(outPipe[0]); ::close(outPipe[1]);
+    ::close(errPipe[0]); ::close(errPipe[1]);
+    ::close(inPipe[0]); ::close(inPipe[1]);
+    if (!execCwd.empty()) {
+      if (chdir(execCwd.c_str()) != 0) _exit(127);
+    }
+    if (const Json* envVal = params.find("env"); envVal && envVal->isObject()) {
+      for (const auto& kv : envVal->asObject()) {
+        if (!kv.second.isString()) continue;
+        setenv(kv.first.c_str(), kv.second.asString().c_str(), 1);
+      }
+    }
+    if (!directFile.empty()) {
+      execvp(directFile.c_str(), directArgv.data());
+      _exit(127);
+    }
+    execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  ::close(outPipe[1]);
+  ::close(errPipe[1]);
+  ::close(inPipe[0]);
+  size_t inputOffset = 0;
+  bool killed = false;
+  int openFds = 3;
+  while (openFds > 0) {
+    if (isCancelled && isCancelled()) {
+      result.aborted = true;
+      killed = true;
+      break;
+    }
+    if (deadline != std::chrono::steady_clock::time_point::max() &&
+        std::chrono::steady_clock::now() >= deadline) {
+      result.timedOut = true;
+      killed = true;
+      break;
+    }
+    struct pollfd fds[3];
+    int count = 0;
+    int outIdx = -1, errIdx = -1, inIdx = -1;
+    if (outPipe[0] >= 0) { fds[count] = {outPipe[0], POLLIN, 0}; outIdx = count++; }
+    if (errPipe[0] >= 0) { fds[count] = {errPipe[0], POLLIN, 0}; errIdx = count++; }
+    if (inPipe[1] >= 0) { fds[count] = {inPipe[1], POLLOUT, 0}; inIdx = count++; }
+    int waitMs = 50;
+    if (deadline != std::chrono::steady_clock::time_point::max()) {
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 deadline - std::chrono::steady_clock::now())
+                                 .count();
+      if (remaining <= 0) {
+        result.timedOut = true;
+        killed = true;
+        break;
+      }
+      waitMs = static_cast<int>(std::min<int64_t>(remaining, 50));
+    }
+    const int rc = poll(fds, static_cast<nfds_t>(count), waitMs);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (rc == 0) continue;
+    if (outIdx >= 0 && (fds[outIdx].revents & (POLLIN | POLLHUP | POLLERR))) {
+      char buffer[8192];
+      const ssize_t n = read(outPipe[0], buffer, sizeof(buffer));
+      if (n > 0) {
+        const std::string chunk(buffer, static_cast<size_t>(n));
+        result.out.append(chunk);
+        if (onData) onData(false, chunk);
+      } else if (n == 0) {
+        ::close(outPipe[0]);
+        outPipe[0] = -1;
+        --openFds;
+      }
+    }
+    if (errIdx >= 0 && (fds[errIdx].revents & (POLLIN | POLLHUP | POLLERR))) {
+      char buffer[8192];
+      const ssize_t n = read(errPipe[0], buffer, sizeof(buffer));
+      if (n > 0) {
+        const std::string chunk(buffer, static_cast<size_t>(n));
+        result.err.append(chunk);
+        if (onData) onData(true, chunk);
+      } else if (n == 0) {
+        ::close(errPipe[0]);
+        errPipe[0] = -1;
+        --openFds;
+      }
+    }
+    if (inIdx >= 0 && (fds[inIdx].revents & (POLLOUT | POLLHUP | POLLERR))) {
+      if (inputOffset < input.size()) {
+        const ssize_t n = write(inPipe[1], input.data() + inputOffset, input.size() - inputOffset);
+        if (n > 0) inputOffset += static_cast<size_t>(n);
+      }
+      if (inputOffset >= input.size() || (fds[inIdx].revents & (POLLHUP | POLLERR))) {
+        ::close(inPipe[1]);
+        inPipe[1] = -1;
+        --openFds;
+      }
+    }
+  }
+  if (killed) kill(pid, SIGKILL);
+  if (outPipe[0] >= 0) ::close(outPipe[0]);
+  if (errPipe[0] >= 0) ::close(errPipe[0]);
+  if (inPipe[1] >= 0) ::close(inPipe[1]);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  if (WIFEXITED(status)) result.code = WEXITSTATUS(status);
+  else if (WIFSIGNALED(status)) result.code = 128 + WTERMSIG(status);
+  return result;
+#else
+  (void)onData;
+  (void)isCancelled;
+  std::string full = command;
+  if (!execCwd.empty()) full = "cd " + quoteShell(execCwd) + " && " + full;
+  full += " 2>&1";
+  FILE* pipe = PI_POPEN(full.c_str(), "r");
+  if (!pipe) throw std::runtime_error("Failed to spawn shell command");
+  char buffer[4096];
+  while (true) {
+    const size_t n = std::fread(buffer, 1, sizeof(buffer), pipe);
+    if (n > 0) result.out.append(buffer, n);
+    if (n < sizeof(buffer)) break;
+  }
+  const int closeStatus = PI_PCLOSE(pipe);
+  result.code = closeStatus;
+  return result;
+#endif
+}
+
+}  // namespace
+
+void PluginHost::Core::emitPluginEvent(const std::string& opId, const std::string& kind,
+                                       const Json& payload) {
+  if (opId.empty()) return;
+  std::lock_guard<std::mutex> lock(loopMutex);
+  if (!loop) return;
+  loop->post([opId, kind, payload](JsRuntime& runtime) {
+    try {
+      JsValue fn = getGlobalProperty(runtime, "__pi_cpp_plugin_event");
+      if (!fn.isFunction()) return;
+      callGlobal(runtime, "__pi_cpp_plugin_event", {Json(opId), Json(kind), payload});
+    } catch (...) {
+    }
+  });
+}
+
+std::optional<Json> PluginHost::Core::openPluginHttpStream(
+    const Json& call, const std::shared_ptr<AsyncOpState>& opState) {
+  struct StreamState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool headersReady = false;
+    bool finished = false;
+    long status = 0;
+    std::string error;
+    std::vector<std::pair<std::string, std::string>> headers;
+  };
+  pi::ai::PreparedRequest request;
+  request.url = jsonString(call, "url");
+  request.body = base64Decode(jsonString(call, "bodyBase64"));
+  if (const Json* headers = call.find("headers"); headers && headers->isArray()) {
+    for (const auto& item : headers->asArray()) {
+      if (item.isObject()) {
+        request.headers.emplace_back(jsonString(item, "name"), jsonString(item, "value"));
+      }
+    }
+  }
+  const int64_t timeoutMs = jsonInt(call, "timeoutMs", 30000);
+  const std::string method = jsonString(call, "method", "GET");
+  const std::string opId = opState ? opState->opId : "";
+  if (opState) opState->keepAlive.store(true);
+  auto state = std::make_shared<StreamState>();
+  auto self = shared_from_this();
+  std::thread([self, state, opState, opId, method, request, timeoutMs]() {
+    pi::ai::HttpOptions options;
+    options.timeoutMs = timeoutMs > 0 ? static_cast<long>(timeoutMs) : 30000L;
+    options.connectTimeoutMs = std::min<long>(options.timeoutMs, 30000L);
+    options.isCancelled = [opState]() { return opState && opState->cancelled.load(); };
+    pi::ai::HttpClient client;
+    bool aborted = false;
+    pi::ai::HttpResult result = client.requestStream(
+        method, request,
+        [&self, &opId, &opState, &aborted](const char* data, size_t size) {
+          if (opState && opState->cancelled.load()) {
+            aborted = true;
+            return false;
+          }
+          if (!opId.empty() && size > 0) {
+            self->emitPluginEvent(opId, "http.chunk",
+                                  Json(base64Encode(std::string(data, size))));
+          }
+          return true;
+        },
+        [&state](long status, const std::vector<std::pair<std::string, std::string>>& headers) {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          state->status = status;
+          state->headers = headers;
+          state->headersReady = true;
+          state->cv.notify_all();
+        },
+        options);
+    bool wasAborted = aborted;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (result.status > 0) state->status = result.status;
+      state->error = result.error;
+      state->headersReady = true;
+      state->finished = true;
+      state->cv.notify_all();
+      if (!state->error.empty() && result.error.rfind("aborted", 0) != 0 &&
+          opState && opState->cancelled.load()) {
+        wasAborted = true;
+      }
+    }
+    if (opState && opState->cancelled.load()) wasAborted = true;
+    if (!opId.empty()) {
+      Json done = Json::object();
+      done.set("status", static_cast<int64_t>(state->status));
+      done.set("error", wasAborted ? std::string("aborted") : state->error);
+      done.set("aborted", wasAborted);
+      self->emitPluginEvent(opId, "http.done", done);
+      std::lock_guard<std::mutex> lock(self->asyncOpsMutex);
+      auto it = self->asyncOps.find(opId);
+      if (it != self->asyncOps.end() && (!opState || it->second == opState)) {
+        self->asyncOps.erase(it);
+      }
+    }
+  }).detach();
+  std::unique_lock<std::mutex> lock(state->mutex);
+  const int64_t waitMs =
+      std::min<int64_t>(timeoutMs > 0 ? timeoutMs : 30000, 3600000) + 5000;
+  state->cv.wait_for(lock, std::chrono::milliseconds(waitMs),
+                     [&state]() { return state->headersReady || state->finished; });
+  const bool aborted = opState && opState->cancelled.load();
+  Json out = Json::object();
+  out.set("streamed", true);
+  out.set("ok", state->error.empty() && state->status >= 200 && state->status < 300);
+  out.set("status", static_cast<int64_t>(state->status));
+  out.set("error", aborted ? std::string("aborted") : state->error);
+  if (aborted) out.set("aborted", true);
+  Json headers = Json::array();
+  for (const auto& h : state->headers) {
+    Json item = Json::object();
+    item.set("name", h.first);
+    item.set("value", h.second);
+    headers.push(std::move(item));
+  }
+  out.set("headers", std::move(headers));
+  return out;
+}
+
 std::optional<Json> PluginHost::Core::handlePluginOp(const std::string& op,
-                                                     const Json& params) {
+                                                     const Json& params,
+                                                     const std::shared_ptr<AsyncOpState>& opState) {
   if (op == "plugin.host.info") {
     Json out = Json::object();
     out.set("cwd", processCwd);
+    return out;
+  }
+  if (op == "plugin.session.info") {
+    const Json snap = snapshotCopy();
+    const Json* session = snap.find("session");
+    Json out = Json::object();
+    if (session && session->isObject()) {
+      out.set("sessionId", session->stringOr("id"));
+      out.set("name", session->stringOr("name"));
+      const Json* entries = session->find("entries");
+      out.set("entries", entries && entries->isArray() ? *entries : Json::array());
+    } else {
+      out.set("sessionId", "");
+      out.set("entries", Json::array());
+    }
     return out;
   }
   if (op == "plugin.log") {
@@ -2001,6 +2349,123 @@ std::optional<Json> PluginHost::Core::handlePluginOp(const std::string& op,
     for (const auto& name : names) out.push(Json(name));
     return out;
   }
+  if (op == "plugin.cancel") {
+    const std::string opId = jsonString(params, "opId");
+    std::shared_ptr<AsyncOpState> state;
+    {
+      std::lock_guard<std::mutex> lock(asyncOpsMutex);
+      auto it = asyncOps.find(opId);
+      if (it != asyncOps.end()) state = it->second;
+    }
+    if (!state) return Json(false);
+    state->cancelled.store(true);
+    return Json(true);
+  }
+  if (op == "plugin.fs.stat") {
+    const fs::path path = resolveFsPath(jsonString(params, "path"));
+    std::error_code ec;
+    const fs::file_status linkStatus = fs::symlink_status(path, ec);
+    if (ec || linkStatus.type() == fs::file_type::not_found ||
+        linkStatus.type() == fs::file_type::none) {
+      return Json(nullptr);
+    }
+    std::error_code statusEc;
+    const fs::file_status targetStatus = fs::status(path, statusEc);
+    const bool isDirectory = fs::is_directory(targetStatus);
+    const bool isFile = fs::is_regular_file(targetStatus);
+    int64_t size = 0;
+    if (isFile) {
+      std::error_code sizeEc;
+      const auto bytes = fs::file_size(path, sizeEc);
+      if (!sizeEc) size = static_cast<int64_t>(bytes);
+    }
+    double mtimeMs = 0.0;
+    std::error_code timeEc;
+    const auto ftime = fs::last_write_time(path, timeEc);
+    if (!timeEc) {
+      const auto sctp = std::chrono::time_point_cast<std::chrono::milliseconds>(
+          ftime - decltype(ftime)::clock::now() + std::chrono::system_clock::now());
+      mtimeMs = static_cast<double>(sctp.time_since_epoch().count());
+    }
+    Json out = Json::object();
+    out.set("isFile", isFile);
+    out.set("isDirectory", isDirectory);
+    out.set("isSymlink", linkStatus.type() == fs::file_type::symlink);
+    out.set("size", size);
+    out.set("mtimeMs", mtimeMs);
+    return out;
+  }
+  if (op == "plugin.fs.mkdir") {
+    const fs::path path = resolveFsPath(jsonString(params, "path"));
+    const bool recursive = jsonBool(params, "recursive");
+    std::error_code ec;
+    if (recursive) {
+      fs::create_directories(path, ec);
+    } else {
+      if (fs::exists(path, ec)) {
+        throw std::runtime_error("EEXIST: file already exists, mkdir '" + path.string() + "'");
+      }
+      fs::create_directory(path, ec);
+    }
+    if (ec) {
+      throw std::runtime_error("EIO: cannot create directory '" + path.string() +
+                               "': " + ec.message());
+    }
+    return Json(true);
+  }
+  if (op == "plugin.fs.remove") {
+    const fs::path path = resolveFsPath(jsonString(params, "path"));
+    const bool recursive = jsonBool(params, "recursive");
+    std::error_code ec;
+    const fs::file_status linkStatus = fs::symlink_status(path, ec);
+    if (ec || linkStatus.type() == fs::file_type::not_found ||
+        linkStatus.type() == fs::file_type::none) {
+      return Json(false);
+    }
+    if (linkStatus.type() == fs::file_type::directory) {
+      if (recursive) {
+        fs::remove_all(path, ec);
+      } else {
+        const bool empty = fs::is_empty(path, ec);
+        if (ec) throw std::runtime_error("EIO: cannot inspect directory '" + path.string() + "'");
+        if (!empty) {
+          throw std::runtime_error("ENOTEMPTY: directory not empty, rmdir '" + path.string() + "'");
+        }
+        fs::remove(path, ec);
+      }
+    } else {
+      fs::remove(path, ec);
+    }
+    if (ec) {
+      throw std::runtime_error("EIO: cannot remove '" + path.string() + "': " + ec.message());
+    }
+    return Json(true);
+  }
+  if (op == "plugin.fs.rename") {
+    const fs::path from = resolveFsPath(jsonString(params, "from"));
+    const fs::path to = resolveFsPath(jsonString(params, "to"));
+    std::error_code ec;
+    if (!fs::exists(from, ec)) {
+      throw std::runtime_error("ENOENT: no such file or directory, rename '" + from.string() + "'");
+    }
+    if (to.has_parent_path()) fs::create_directories(to.parent_path(), ec);
+    ec.clear();
+    fs::rename(from, to, ec);
+    if (ec) {
+      throw std::runtime_error("EIO: cannot rename '" + from.string() + "' to '" + to.string() +
+                               "': " + ec.message());
+    }
+    return Json(true);
+  }
+  if (op == "plugin.fs.readBytes") {
+    return Json(base64Encode(readFileBytes(resolveFsPath(jsonString(params, "path")))));
+  }
+  if (op == "plugin.fs.writeBytes") {
+    const fs::path path = resolveFsPath(jsonString(params, "path"));
+    const std::string data = base64Decode(jsonString(params, "dataBase64"));
+    writeFileBytes(path, data, jsonBool(params, "append"));
+    return Json(true);
+  }
   if (op == "plugin.env.get") {
     const char* value = std::getenv(jsonString(params, "name").c_str());
     if (!value) return Json(nullptr);
@@ -2025,17 +2490,24 @@ std::optional<Json> PluginHost::Core::handlePluginOp(const std::string& op,
       call.set("command", jsonString(params, "command"));
     }
     call.set("cwd", jsonString(params, "cwd", processCwd));
-    const int64_t timeoutMs = jsonInt(params, "timeoutMs", 0);
-    if (timeoutMs > 0) call.set("timeout", timeoutMs);
+    call.set("timeout", jsonInt(params, "timeoutMs", 0));
     if (const Json* env = params.find("env"); env && env->isObject()) call.set("env", *env);
     const std::string input = jsonString(params, "input");
     if (!input.empty()) call.set("input", input);
-    auto raw = handleNodeOp("node.child_process.execSync", call);
-    const Json source = raw ? *raw : Json::object();
+    const std::string eventOpId = opState ? opState->opId : "";
+    auto onData = [this, &eventOpId](bool isStderr, const std::string& chunk) {
+      if (eventOpId.empty() || chunk.empty()) return;
+      emitPluginEvent(eventOpId, isStderr ? "exec.stderr" : "exec.stdout",
+                      Json(base64Encode(chunk)));
+    };
+    auto cancelled = [&opState]() { return opState && opState->cancelled.load(); };
+    PluginExecResult result = runPluginExec(call, onData, cancelled);
     Json out = Json::object();
-    out.set("code", source.intOr("status", 0));
-    out.set("stdout", source.stringOr("stdout"));
-    out.set("stderr", source.stringOr("stderr"));
+    out.set("code", static_cast<int64_t>(result.timedOut ? 124 : result.code));
+    out.set("stdout", result.out);
+    out.set("stderr", result.err);
+    if (result.aborted) out.set("aborted", true);
+    if (result.timedOut) out.set("timedOut", true);
     return out;
   }
   if (op == "plugin.http.request") {
@@ -2047,8 +2519,44 @@ std::optional<Json> PluginHost::Core::handlePluginOp(const std::string& op,
       call.set("headers", *headers);
     }
     call.set("timeoutMs", jsonInt(params, "timeoutMs", 30000));
-    auto raw = handleNodeOp("node.fetch", call);
-    return raw ? *raw : Json::object();
+    if (jsonBool(params, "stream", false)) return openPluginHttpStream(call, opState);
+    pi::ai::PreparedRequest request;
+    request.url = jsonString(call, "url");
+    request.body = base64Decode(jsonString(call, "bodyBase64"));
+    if (const Json* headers = call.find("headers"); headers && headers->isArray()) {
+      for (const auto& item : headers->asArray()) {
+        if (item.isObject()) {
+          request.headers.emplace_back(jsonString(item, "name"), jsonString(item, "value"));
+        }
+      }
+    }
+    pi::ai::HttpOptions options;
+    const int64_t timeoutMs = jsonInt(call, "timeoutMs", 30000);
+    options.timeoutMs = timeoutMs > 0 ? static_cast<long>(timeoutMs) : 30000L;
+    options.connectTimeoutMs = std::min<long>(options.timeoutMs, 30000L);
+    if (opState) {
+      auto state = opState;
+      options.isCancelled = [state]() { return state->cancelled.load(); };
+    }
+    pi::ai::HttpClient client;
+    pi::ai::HttpResult result =
+        client.request(jsonString(call, "method", "GET"), request, options);
+    const bool aborted = opState && opState->cancelled.load();
+    Json out = Json::object();
+    out.set("ok", result.error.empty() && result.status >= 200 && result.status < 300);
+    out.set("status", static_cast<int64_t>(result.status));
+    out.set("error", aborted ? std::string("aborted") : result.error);
+    out.set("bodyBase64", base64Encode(result.body));
+    Json headers = Json::array();
+    for (const auto& h : result.headers) {
+      Json item = Json::object();
+      item.set("name", h.first);
+      item.set("value", h.second);
+      headers.push(std::move(item));
+    }
+    out.set("headers", std::move(headers));
+    if (aborted) out.set("aborted", true);
+    return out;
   }
   return std::nullopt;
 }
@@ -2060,16 +2568,29 @@ void PluginHost::Core::runAsyncHostOp(const std::string& op, std::vector<Json> a
     resolver->reject("operation is not supported via callAsync: " + op);
     return;
   }
+  const Json params = args.empty() ? Json::object() : args[0];
+  auto opState = std::make_shared<AsyncOpState>();
+  opState->opId = jsonString(params, "_opId");
+  if (!opState->opId.empty()) {
+    std::lock_guard<std::mutex> lock(asyncOpsMutex);
+    asyncOps[opState->opId] = opState;
+  }
   auto self = shared_from_this();
-  std::thread([self, op, args = std::move(args), resolver = std::move(resolver)]() {
+  std::thread([self, op, opState, args = std::move(args),
+               resolver = std::move(resolver)]() mutable {
     try {
       const Json params = args.empty() ? Json::object() : args[0];
-      const std::optional<Json> result = self->handlePluginOp(op, params);
+      const std::optional<Json> result = self->handlePluginOp(op, params, opState);
       resolver->resolve(result.has_value() ? *result : Json());
     } catch (const std::exception& error) {
       resolver->reject(error.what());
     } catch (...) {
       resolver->reject("unknown host operation error");
+    }
+    if (!opState->opId.empty() && !opState->keepAlive.load()) {
+      std::lock_guard<std::mutex> lock(self->asyncOpsMutex);
+      auto it = self->asyncOps.find(opState->opId);
+      if (it != self->asyncOps.end() && it->second == opState) self->asyncOps.erase(it);
     }
   }).detach();
 }
@@ -5007,6 +5528,10 @@ PluginHost::PluginHost(std::string cwd, std::string agentDir, bool enabled,
 }
 
 PluginHost::~PluginHost() {
+  if (core_) {
+    std::lock_guard<std::mutex> lock(core_->loopMutex);
+    core_->loop = nullptr;
+  }
   if (loop_ && !loop_->isStopped()) {
     try {
       loop_->runSync([this](JsRuntime&) {
@@ -5073,6 +5598,11 @@ std::vector<PluginHost::Entry> PluginHost::discoverEntries(
     Entry entry;
     entry.path = key;
     entry.name = path.stem().string();
+    if (entry.name == "index") {
+      // Directory plugins (dir/index.ts) are named after their directory.
+      const std::string parentName = path.parent_path().filename().string();
+      if (!parentName.empty()) entry.name = parentName;
+    }
     entry.scope = scope;
     entry.project = project;
     entries.push_back(std::move(entry));
@@ -5268,8 +5798,19 @@ std::vector<std::string> PluginHost::loadAll(JsRuntime& runtime, const std::vect
       bool isOwnPlugin = false;
       if (def.isFunction()) {
         // Legacy pi-style default function extensions are no longer loaded.
-        core_->logLine("plugin '" + entry.path +
-                       "' uses a default function; use definePlugin({ setup(api) { ... } }) from \"pi-cpp\"");
+        const std::string message =
+            "plugin '" + entry.path +
+            "' uses a default function; use definePlugin({ setup(api) { ... } }) from \"pi-cpp\"";
+        core_->logLine(message);
+        PluginDiagnostic diagnostic;
+        diagnostic.name = entry.name;
+        diagnostic.path = entry.path;
+        diagnostic.scope = entry.scope;
+        diagnostic.project = entry.project;
+        diagnostic.status = "skipped";
+        diagnostic.loadMs = elapsedMs(extensionStart);
+        diagnostic.error = message;
+        diagnostics_.push_back(std::move(diagnostic));
         continue;
       }
       JSValue marker = JS_GetPropertyStr(ctx, def.raw(), "__piCppPlugin");
@@ -5281,8 +5822,18 @@ std::vector<std::string> PluginHost::loadAll(JsRuntime& runtime, const std::vect
         JS_FreeValue(ctx, marker);
       }
       if (!isOwnPlugin) {
-        core_->logLine("module '" + entry.path +
-                       "' has no definePlugin(...) default export; skipped");
+        const std::string message =
+            "module '" + entry.path + "' has no definePlugin(...) default export; skipped";
+        core_->logLine(message);
+        PluginDiagnostic diagnostic;
+        diagnostic.name = entry.name;
+        diagnostic.path = entry.path;
+        diagnostic.scope = entry.scope;
+        diagnostic.project = entry.project;
+        diagnostic.status = "skipped";
+        diagnostic.loadMs = elapsedMs(extensionStart);
+        diagnostic.error = message;
+        diagnostics_.push_back(std::move(diagnostic));
         continue;
       }
       JsValue activate = getGlobalProperty(runtime, "__pi_cpp_activate_plugin");
@@ -5303,6 +5854,16 @@ std::vector<std::string> PluginHost::loadAll(JsRuntime& runtime, const std::vect
       JsValue resultValue(ctx, result);
       awaitJsValue(runtime, std::move(resultValue), 300000);
       ++loadedCount_;
+      {
+        PluginDiagnostic diagnostic;
+        diagnostic.name = entry.name;
+        diagnostic.path = entry.path;
+        diagnostic.scope = entry.scope;
+        diagnostic.project = entry.project;
+        diagnostic.status = "loaded";
+        diagnostic.loadMs = elapsedMs(extensionStart);
+        diagnostics_.push_back(std::move(diagnostic));
+      }
       if (profile && profile->enabled) {
         const double applyMs = elapsedMs(extensionStart) - importMs;
         profile->importsMs += importMs;
@@ -5313,6 +5874,17 @@ std::vector<std::string> PluginHost::loadAll(JsRuntime& runtime, const std::vect
       std::string message = "failed to load plugin '" + entry.path + "': " + error.what();
       if (!error.stack().empty() && error.stack() != error.what()) message += "\n" + error.stack();
       errors.push_back(std::move(message));
+      {
+        PluginDiagnostic diagnostic;
+        diagnostic.name = entry.name;
+        diagnostic.path = entry.path;
+        diagnostic.scope = entry.scope;
+        diagnostic.project = entry.project;
+        diagnostic.status = "failed";
+        diagnostic.loadMs = elapsedMs(extensionStart);
+        diagnostic.error = errors.back();
+        diagnostics_.push_back(std::move(diagnostic));
+      }
       if (profile && profile->enabled) {
         const double totalMs = elapsedMs(extensionStart);
         if (importMs > 0) {
@@ -5324,15 +5896,32 @@ std::vector<std::string> PluginHost::loadAll(JsRuntime& runtime, const std::vect
         profile->perExtension.emplace_back(profileLabel + "(failed)", totalMs);
       }
     } catch (const std::exception& error) {
-      errors.push_back("failed to load plugin '" + entry.path + "': " + error.what());
+      const std::string message =
+          "failed to load plugin '" + entry.path + "': " + error.what();
+      errors.push_back(message);
+      PluginDiagnostic diagnostic;
+      diagnostic.name = entry.name;
+      diagnostic.path = entry.path;
+      diagnostic.scope = entry.scope;
+      diagnostic.project = entry.project;
+      diagnostic.status = "failed";
+      diagnostic.loadMs = elapsedMs(extensionStart);
+      diagnostic.error = message;
+      diagnostics_.push_back(std::move(diagnostic));
     }
+  }
+  if (core_->modules) {
+    cacheStats_.transpileFiles = core_->modules->transpileFiles();
+    cacheStats_.transpileCacheHits = core_->modules->transpileCacheHits();
+    cacheStats_.bytecodeHits = core_->modules->bytecodeCacheHits();
+    cacheStats_.bytecodeWrites = core_->modules->bytecodeCacheWrites();
   }
   if (profile && profile->enabled && core_->modules) {
     profile->transpileMs = core_->modules->transpileMs();
-    profile->transpileFiles = core_->modules->transpileFiles();
-    profile->transpileCacheHits = core_->modules->transpileCacheHits();
-    profile->bytecodeHits = core_->modules->bytecodeCacheHits();
-    profile->bytecodeWrites = core_->modules->bytecodeCacheWrites();
+    profile->transpileFiles = cacheStats_.transpileFiles;
+    profile->transpileCacheHits = cacheStats_.transpileCacheHits;
+    profile->bytecodeHits = cacheStats_.bytecodeHits;
+    profile->bytecodeWrites = cacheStats_.bytecodeWrites;
   }
   return errors;
 }

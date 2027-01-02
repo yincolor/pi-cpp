@@ -179,3 +179,44 @@ pi-cpp 是**自有的 C++ coding harness**，主要作为 **RPC 服务供其他�
 - 测试：`tests/test_core.cpp` 设置解析改用 `plugins` 并断言旧 `extensions` 迁移诊断；
   `tests/rpc_test.py` 全部改用 `--plugin`/`--no-plugins`/`plugins` 并新增旧参数与旧子命令拒绝断言；
   `tests/fixtures/rpc/plugins/` 夹具目录与 conformance `"plugin"` 字段同步。
+
+### 6.8 自有插件 API v0.2 与 P2.4 RPC 回归重建（2027-01-02，已实施）
+
+- **插件 API v0.2**：
+  - `ctx.fs` 补齐 `stat`（缺失返回 `null`）、`mkdir`（`recursive`）、`remove`（`recursive`，缺失返回
+    `false`）、`rename`、`readBytes`、`writeBytes`；错误带 Node 风格前缀（`ENOENT`/`EEXIST`/
+    `ENOTEMPTY`/`EIO`）。
+  - `ctx.http.fetch` 增加 `bytes()`、异步流式 `body`（`for await` / `getReader().read()`，
+    `stream: true` 时首部到达即 resolve，分块经 `http.chunk` 推送，`http.done` 收尾）与
+    `signal` 取消；缓冲式响应同样提供单块流 `body`。
+  - `ctx.exec` 增加 `signal` 取消与 `onStdout`/`onStderr` 进度（`exec.stdout`/`exec.stderr` 事件）；
+    取消以 `AbortError` 拒绝，超时返回 `code: 124`。
+  - 新增 `ctx.models`（`list/get/generateImages/classify`）、`ctx.executeTool`（嵌套工具调用带
+    `parentToolCallId`）、`api.unregisterMcpServer`、导出 `createAbortController()`；
+    `ctx.session.getEntries()/getSessionId()` 改为读取最新宿主快照（`plugin.session.info`）。
+  - 宿主协议：异步操作注册表（`_opId`）+ `plugin.cancel`；进度事件全局
+    `__pi_cpp_plugin_event(opId, kind, payload)`；流式操作保持注册直至 `http.done`；
+    `callAsync` 仍只开放 `plugin.exec`/`plugin.http.request`，bootstrap 中同步宿主桥
+    （`sendMessage`/`executeTool`/`models.*`）改为同步调用 + Promise 包装。
+  - 诊断与治理：`PluginHost` 记录每个插件条目的 `{name,path,scope,project,status,loadMs,error}`
+    与模块缓存统计 `{transpileFiles,transpileCacheHits,bytecodeHits,bytecodeWrites}`；新增 RPC
+    `get_plugins`（pi-cpp 扩展命令）；`pi-cpp doctor` 增加 `plugins` 静态检查（发现/清单诊断/
+    trust warning，不执行插件代码）；目录入口插件按目录名命名；TS/字节码缓存按源码 hash +
+    格式版本失效（回归覆盖）。
+  - 健壮性：`setup` 抛错/超时只使该插件失败；重复工具/命令保留首个；源码修改后缓存失效。
+- **P2.4 RPC 回归重建**（`tests/rpc_test.py`，按自有插件 API 与统一术语迁移）：
+  - 恢复/迁移：`test_auto_compaction`、`test_builtin_slash_commands`、`test_package_command_aliases`、
+    `test_project_trust_gating`、`test_remaining_settings_keys`、`test_plugin_prompt_order`、
+    `test_branch_summary`、`test_nested_tool_calls`、`test_media_rpc_and_tools`、
+    `test_plugin_tools_and_hooks`、`test_plugin_commands_and_ui`、`test_agent_packages_manager`、
+    `test_packages_and_plugins_cli`、`test_mcp_p0_7`、`test_plugin_flags_shortcuts_active_tools`、
+    `test_plugin_hook_semantics`、`test_changelog_and_settings`、`test_tui_bridge`。
+  - 新增 v0.2 用例：`test_plugin_api_v2`、`test_plugin_session_persistence`、
+    `test_plugin_diagnostics`。
+  - 不再重建（旧 pi/Node 专有，或能力已被自有 API 测试覆盖）：`test_pi_ext_*`（quickjs/advanced/
+    m2b/m2c/net_worker/runtime_fallback）、`test_rpc_client_compat`、`test_script_dry_runs`。
+  - 夹具：mock 服务增加 `/pi-stream`（chunked 流式端点）；`test_tool_search_and_exposure` 补齐
+    direct/deferred/hidden 工具；`test_media_rpc_and_tools` 插件改用 `ctx.models`。
+- **验证**：全量构建无告警；`ctest -LE pty` 19/19；全部非 PTY RPC 用例（76 项）逐个通过；
+  `test_changelog_and_settings` 的 RPC/设置校验部分通过（TUI/PTY 部分与 `test_tui_bridge` 需 PTY，
+  由 CI 覆盖）。

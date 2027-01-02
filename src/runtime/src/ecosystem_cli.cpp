@@ -1532,6 +1532,7 @@ int runDoctorCli(int argc, char** argv) {
   }
 
   // Native packages: validate manifests, conflicts, and project trust.
+  bool doctorProjectTrusted = false;
   {
     std::string defaultTrust = "ask";
     const std::vector<fs::path> userSettingsCandidates = {piCppDir / "settings.json"};
@@ -1546,7 +1547,7 @@ int runDoctorCli(int argc, char** argv) {
       }
       break;
     }
-    bool projectTrusted = false;
+    bool& projectTrusted = doctorProjectTrusted;
     if (args.approve.has_value()) {
       projectTrusted = *args.approve;
     } else {
@@ -1577,6 +1578,71 @@ int runDoctorCli(int argc, char** argv) {
     }
     if (!anyPackageCheck) {
       addCheck("packages", "ok", "package configuration is valid");
+    }
+  }
+
+  // Plugins: static discovery and manifest validation (plugin code is not run).
+  {
+    CliOptions pluginCli;
+    pluginCli.mode = "rpc";
+    pluginCli.noSession = true;
+    pluginCli.noExtensions = true;
+    pluginCli.noMcp = true;
+    pluginCli.noSkills = true;
+    pluginCli.noPromptTemplates = true;
+    pluginCli.noContextFiles = true;
+    pluginCli.agentDir = args.agentDir;
+    pluginCli.cwd = cwd.string();
+    pluginCli.projectTrustOverride = doctorProjectTrusted;
+    std::string pluginConfigError;
+    RuntimeConfig pluginConfig = loadConfig(pluginCli, &pluginConfigError);
+    if (!pluginConfigError.empty()) {
+      addCheck("plugins", "warning", "plugin configuration failed: " + pluginConfigError);
+    } else {
+      const std::string userDir = pluginConfig.sessionConfigDir.empty()
+                                      ? pluginConfig.piCppDir
+                                      : pluginConfig.sessionConfigDir;
+      PluginDiscoveryResult discovery =
+          discoverPluginEntries(cwd.string(), userDir, doctorProjectTrusted, pluginConfig);
+      Json details = Json::object();
+      Json list = Json::array();
+      size_t invalid = 0;
+      for (const auto& item : discovery.plugins) {
+        Json entry = Json::object();
+        entry.set("name", item.name);
+        entry.set("source", item.source);
+        entry.set("scope", item.scope);
+        entry.set("valid", item.valid);
+        entry.set("entryPoints", static_cast<int64_t>(item.entryPoints.size()));
+        Json itemDiagnostics = Json::array();
+        for (const auto& diagnostic : item.diagnostics) {
+          itemDiagnostics.push(diagnostic);
+          discovery.diagnostics.push_back("plugin '" + item.name + "': " + diagnostic);
+        }
+        if (!itemDiagnostics.asArray().empty()) {
+          entry.set("diagnostics", std::move(itemDiagnostics));
+        }
+        if (!item.valid) ++invalid;
+        list.push(std::move(entry));
+      }
+      details.set("plugins", std::move(list));
+      if (!discovery.diagnostics.empty()) {
+        Json diags = Json::array();
+        for (const auto& diagnostic : discovery.diagnostics) diags.push(diagnostic);
+        details.set("diagnostics", std::move(diags));
+      }
+      if (invalid > 0) {
+        addCheck("plugins", "warning",
+                 std::to_string(invalid) + " plugin(s) with manifest problems", &details);
+      } else if (!discovery.diagnostics.empty()) {
+        addCheck("plugins", "warning",
+                 "plugin discovery diagnostics: " + discovery.diagnostics.front(), &details);
+      } else if (discovery.plugins.empty()) {
+        addCheck("plugins", "ok", "no plugins discovered", &details);
+      } else {
+        addCheck("plugins", "ok",
+                 std::to_string(discovery.plugins.size()) + " plugin(s) discovered", &details);
+      }
     }
   }
 

@@ -68,7 +68,5 @@
 - `/export` 对含空格输出路径不做 shell 引号解析（可改用 TUI 先 cd 或使用简单路径）。
 - `/logout` 只删除写路径 `auth.json`，不清理环境变量/`models.json`；当前活动 provider 凭据需 `/reload` 或重启生效（RPC 侧未自动刷新 agent 凭据）。
 
-测试：历史 `tests/rpc_test.py::test_builtin_slash_commands` 覆盖 help/status/model/thinking/name/
-compact/reload/new/export/mcp/settings/copy/logout/login/share/bug/trust 与错误参数；该用例依赖旧扩展
-夹具，已于 2027-01-02 移除，斜杠命令的完整回归待按自有插件 API 重建（`rpc_conformance` 与其余 RPC
-用例仍覆盖部分命令形状）。
+测试：`tests/rpc_test.py::test_builtin_slash_commands` 覆盖 help/status/model/thinking/name/
+compact/reload/new/export/mcp/settings/copy/logout/login/share/bug/trust 与错误参数。

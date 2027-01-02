@@ -146,10 +146,8 @@
 
 ## 测试
 
-> 注（2027-01-02）：原 `tests/rpc_test.py::test_tui_bridge`（pty + mock HTTP/RPC/扩展夹具驱动 TUI）
-> 依赖旧扩展 API，已随 pi 兼容层移除；以下清单保留为 TUI 人工验收项与后续按自有插件 API 重建自动化的依据。
-
-TUI 验收清单（原 `test_tui_bridge` 覆盖范围）：
+`tests/rpc_test.py::test_tui_bridge`（pty + mock HTTP/RPC + 自有插件夹具 `selectcmd`/`confirmcmd`
+驱动 TUI；需 PTY，CI 覆盖）及下述验收清单：
 - 启动横幅、普通 prompt 流式回复 `pong`、`/help`；
 - `/model` 选择器切换模型（`mock-model-2`）；
 - `/thinking` 选择器设置 `low`；
