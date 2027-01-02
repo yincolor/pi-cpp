@@ -3586,3 +3586,10 @@
 - 测试：`tests/test_pi_ext_host.cpp` 新增 chord 根/子路径/旧别名诊断断言；`cmake --build build-san --target pi-cpp-test-pi-ext` 成功；`ctest --test-dir build-san -R '^pi_ext$' --output-on-failure -j1` 1/1 通过（6.28s）。
 - 文档同步：`ToDo.md`、`README.md`、`docs/node-compat.md`、`docs/parity-status-2026-12-29.md`、`CHANGELOG.md`、`Done.md`。
 - GitHub Actions CI 全绿由用户确认。
+
+## 2027-01-02 — 扩展运行时架构评估与路线定案（不实施 Node+vm 改造）
+
+- 用户复核“全部扩展迁移 Node + 每插件 `vm` 上下文 + 预编译内置 JS 扩展 + 删除 QuickJS”的评估报告与计划后，确认**不实施**该方向，维持现有 QuickJS 自包含 + 系统 Node `auto`/显式兜底策略；核心 C++ 宿主与 chord/durable/telemetry 边界保持 2027-01-01 定案。
+- 评估文档仅保存在被 `.gitignore` 忽略的 `tmp/extension-runtime-node-vm-assessment.md` 与 `tmp/extension-runtime-node-vm-plan.md`，标记为“未采纳/不实施”，不构成施工计划。
+- 本日无源码、构建配置或测试改动；后续交接步骤见 `ToDo.md` 顶部（真实凭据 E2/E6 验收 → 按真实扩展需求做长尾最小兼容 → 暂缓项需用户确认 → 可选跨平台/稳定性加固）。
+- 文档同步：`ToDo.md`、`GAPS.md`、`README.md`、`CHANGELOG.md`、`docs/pi-extensions.md`、`docs/node-compat.md`、`docs/parity-status-2026-12-29.md`。

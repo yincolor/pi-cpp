@@ -4,6 +4,8 @@
 > 基准：`tmp/pi-1.11.0`（原版 TypeScript `pi`，下称 **pi 1.11**）、`tmp/pi-rust-0.13.9`（下称 **pi-rust**）。  
 > 本文记录 pi-cpp 当前**已完成能力、剩余差距、有意不做项与后续计划**；完成证据见 `Done.md`，当前任务见 `ToDo.md`，模块细节见 `docs/`。下方 2026-12-25 起的进度记录为历史追加，最新状态以本页顶部矩阵为准。
 >
+> **2027-01-02 路线与交接**：用户复核 Node + 每插件 vm + 内置预编译 JS 扩展方案后决定不实施，维持 QuickJS 自包含 + 系统 Node `auto`/显式兜底；`tmp/extension-runtime-node-vm-*.md` 为未采纳评估，不是施工计划。当前无未闭环 P1 代码差距，交接顺序见 §五/`ToDo.md` 顶部。
+>
 > **2026-12-31 最终进展（CI 全绿 + OAuth 验收）**：GitHub Actions Linux/Windows/Debian 12 CI 全部通过；修复 Windows MSVC 编译/告警与 Debian Node/RPC 测试时序问题；本地 `mock-remote-mcp` OAuth 验收 8/8 通过并修复 403 challenge 优先级 bug；QuickJS webcrypto/X509、HTTP chunked/keep-alive、TUI md4c Markdown/搜索/树折叠、package 资源配置已完成。远程自更新/Homebrew/npm 分发按用户要求暂不做，macOS/Windows Terminal 实机验收暂缓。
 >
 > **2026-12-31 进展（阶段3B）**：完成 `T6`/`S10`（内置嵌入 `CHANGELOG.md`、`/changelog` 数据源、
@@ -230,23 +232,21 @@ pi-cpp 已推进到**核心自动化/协议矩阵/TUI 交互/插件扩展与 MCP
 - ✅ **RPC 模式 SDK 兼容**：`@earendil-works/pi-coding-agent/rpc-entry` 与 `RpcClient` 已补齐，全量 RPC conformance fixtures 已接入 ctest；不再列为明确不做。
 - ✅ **Linux/Windows CI**：GitHub Actions Linux 全量 + Debian 12 打包 + Windows MSVC portable 已远端通过；macOS CI 已按需求移除，Windows 实机人工验收仍待。
 
-## 五、后续计划（建议顺序）
+## 五、后续计划（建议顺序，2027-01-02 更新）
 
-1. **P0-1/P0-2 已完成（待真实凭据验收）**：完整模型目录、overrides、models-store 刷新、账户模型、
-   provider 重试/Retry-After、真实 provider E2E 脚本；用真实 key 执行 `real_provider_e2e.py` 并修
-   wire 差异。
-2. **P0-3/P0-4（下一批）**：扩展事件剩余语义（turn_end/context/message_end/provider_stream_event/
-   user_bash 等）、custom compact 字段、tool_search 持久化、摘要 abort、provider 级重试边界与
-   summarization retry 事件、JSON Schema 剩余关键字。
-3. **P0-7 MCP 收尾**：CIMD、step-up scope、外部 login 主动重连、removeServer cleanup、结构化 CLI（已完成，见 `Done.md`）。
-4. **TUI 可交付增强**：RPC `/share`/`/bug`/`/trust` 已完成；按用户决定不做 Markdown 表格/链接/斜体与选择器搜索。
-5. **跨平台与发布**：Linux/Windows/Debian 12 CI 与 deb/rpm/tar/ZIP 打包已完成；真实终端/Windows 实机验收、复用原版 pi-agent packages 实机验收与性能/稳定性扩面待做（公共 SDK 文档已完成）。
+> 2027-01-02 用户确认：不实施“全部扩展迁移 Node + 每插件 `vm` + 预编译内置 JS 扩展 + 删除 QuickJS”改造，维持 QuickJS 自包含 + Node 兜底策略。当前无未闭环 P1 代码差距。
+
+1. **真实外部验收（P1，待用户提供凭据/服务）**：按 `docs/acceptance-runbook.md` 完成 `E2` 真实 provider E2E（至少一个非 DeepSeek provider）与 `E6` 真实 MCP/OAuth；脚本先 `--dry-run`，结果记入 `Done.md`/`docs/parity-status-2026-12-29.md`。
+2. **扩展长尾兼容（P2，按真实需求触发）**：针对实际失败的扩展做定向 smoke/audit 和最小修复；复杂扩展提示切 `--extension-runtime node`；不扩写 QuickJS 到 100% Node API，不原生化 chord/durable/telemetry。
+3. **暂缓项（需用户确认）**：模型目录按需加载（需处理 `ModelRegistry` 指针稳定性）；marketplace/远程自更新/Homebrew/npm 分发；macOS CI/安装包；Windows 原生 Node 扩展后端。
+4. **可选工程加固**：macOS/Windows Terminal 实机验收、更大规模 parity fixtures、长时间稳定性/性能；Linux/Windows/Debian CI 与打包已通过。
+5. **交接规则**：每次改动更新唯一状态源 `docs/parity-status-2026-12-29.md`，追加 `Done.md`；文档与验证命令保持一致。
 
 ## 六、测试与验收现状
 
 - 构建：`cmake -S . -B build && cmake --build build -j4`（Linux 无告警）。
-- 测试：`ctest --test-dir build --output-on-failure` → **15/15 通过**
-  （sse/js_module/js_loop/ts_strip/keybindings/pi_ext/js_runtime/core/agent/tools/session/ai_mock_sse/rpc/rpc_conformance/rpc_upstream_parity）。
+- 测试：本地 `ctest` 注册 **23 项**（CI 注册 21 项）；GitHub Actions CI 全绿（2027-01-02 用户确认）。
+  本容器无 PTY/SSL 证书环境时按需排除受限用例并在 CI 复跑；最新逐项状态见 `docs/parity-status-2026-12-29.md`。
 - RPC 结构对比：`scripts/compare_rpc.py --pi-bin pi --pi-cpp-bin ./build/pi-cpp` 默认 mock 场景
   **6 records structures match（0 diff）**。
 - 协议/网络 mock：`tests/mock_http_test.py`（含 RFC6455 WebSocket Codex、OAuth、MCP HTTP/stdio、

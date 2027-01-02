@@ -1,5 +1,10 @@
 # pi-cpp 对齐状态与剩余清单（2026-12-29）
 
+> **实施记录（2027-01-02，扩展运行时路线定案）**：用户复核 “全部扩展迁移 Node + 每插件 `vm` 上下文
+> + 预编译内置 JS 扩展 + 删除 QuickJS” 的评估报告与计划后确认**不实施**，维持现有 QuickJS
+> 自包含 + 系统 Node `auto`/显式兜底策略；评估文档仅在被忽略目录 `tmp/`，未采纳、不作为施工计划。
+> 源码/测试/运行时行为均无改动；交接顺序见 `ToDo.md` 顶部与 §6 优先级汇总。
+
 > **实施记录（2027-01-01，durable/chord/telemetry 范围定案）**：按用户确认实施 B/A/A：
 > `@earendil-works/chord`（含旧别名 `@mariozechner/chord` 及全部公开子路径）注册为 QuickJS
 > 占位虚拟模块，导入抛 `ERR_PI_UNSUPPORTED`（带 `api`/`packageName`/`hint` 与
@@ -777,6 +782,10 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
 - **`@earendil-works/chord`（含旧别名 `@mariozechner/chord`）跨进程对象运行时明确不实现**：仅注册占位虚拟模块，导入即抛 `ERR_PI_UNSUPPORTED` 并提示 `--extension-runtime node`；需要它的扩展走系统 Node 后端。
 - **`pi-durable`/`pi-telemetry` 不原生化**：前者维持现有虚拟导出/存储 shim（宿主仅 session 文件级恢复），后者维持虚拟导出 shim（会话统计由 `stats`/`usage` 提供），不新增原生持久化引擎或 metrics 存储。
 
+2027-01-02 用户确认追加：
+
+- **不实施“全部扩展迁移 Node + 每插件 `vm` 上下文 + 预编译内置 JS 扩展 + 删除 QuickJS”的整体改造**：维持 QuickJS 自包含 + 系统 Node `auto`/显式兜底；Node 后端继续只作为复杂扩展/原生 addon 兜底；后续扩展工作只按真实需求做最小兼容修复。评估文档位于忽略目录 `tmp/`，不作为施工依据。
+
 ---
 
 ## 6. 后续分批计划
@@ -869,5 +878,5 @@ session-export 组件库、fullscreen TUI（`C2`/`S12` 校验参数并明确诊�
    `T6`/`S10`、`X8` 剩余 ALPN/`diffieHellman(serialized)`/worker `MessagePort` 转移；`X8` 的 fork 真 IPC、
    共享内存/完整 transferable、Cloudflare 沙箱等明确不做/Node 兜底
 2. 批次 F 收尾：`E3` Linux Kitty/xterm 本地实机验收已完成并记录；`E4` Windows CI portable + 便携 ZIP 与 Debian 打包已实际通过；剩余 macOS/Windows Terminal 明确暂缓，`E2`/`E6` 外部真实账号/服务验收待外部条件
-3. 下一步修复/增强计划：chord/durable/telemetry 范围已定案（2027-01-01，见顶部/§5）；当前无未闭环 P1 代码差距，按 `ToDo.md` 与用户实际扩展需求推进长尾兼容/真实环境验收；模型目录按需加载维持暂缓，重启前需用户确认范围
-4. 明确不做：§5 列出的项目（含 2026-12-29 追加的 `T4` 上传服务、`X11` decorator/JSX）；`A6` 的 provider composer 按上游实际不存在；`A5` 保持撤回（§3）
+3. 下一步（2027-01-02 交接）：维护现有 QuickJS/Node 策略，**不实施**全量 Node+vm/内置 JS 扩展/删除 QuickJS 改造（见顶部与 §5）；当前无未闭环 P1 代码差距；优先按 `docs/acceptance-runbook.md` 完成需外部条件的 E2/E6 真实凭据验收，其次按真实扩展失败做长尾最小兼容；模型目录按需加载、marketplace/自更新、macOS/Windows 原生扩展后端等暂缓项须用户确认后重启
+4. 明确不做：§5 列出的项目（含 2026-12-29 追加的 `T4` 上传服务、`X11` decorator/JSX，2027-01-01 chord/durable/telemetry 边界，2027-01-02 全量 Node+vm/内置 JS 扩展改造）；`A6` 的 provider composer 按上游实际不存在；`A5` 保持撤回（§3）

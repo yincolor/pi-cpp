@@ -138,6 +138,10 @@ Node fs/buffer/events/process 常用导出；定向复测中 `@juicesharp/rpiv-a
   Node 不可用或回退也失败时保留 QuickJS 的诊断/已加载结果，不崩溃。
 - 策略边界：QuickJS 只维护最小常用 Node 兼容层，不追求 100% Node API；复杂扩展/原生 addon
   由系统 Node 兜底。回退只覆盖加载/初始化阶段失败，运行期才触发的未支持 API 需显式切换 Node。
+- **路线决策（2027-01-02，用户确认）**：维持上述 QuickJS 自包含 + 系统 Node `auto`/显式兜底策略；
+  不实施“全部扩展迁移 Node + 每插件 `vm` 白名单 + 预编译内置 JS 扩展 + 删除 QuickJS”的整体改造。
+  `vm` 上下文不是安全沙箱，且全量迁移不会消除宿主桥/Node 依赖/codemode 成本。
+  后续仅按真实扩展失败做最小兼容修复；`tmp/extension-runtime-node-vm-*.md` 为未采纳评估，不构成施工计划。
 
 入口模块 `export default` 一个函数（可为 async）：
 

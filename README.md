@@ -4,7 +4,7 @@ pi-cpp 是 [pi coding agent](https://github.com/badlogic/pi-mono) 的 **C++17 �
 
 它不是包装脚本或简单 CLI 前端：AI 适配器、Agent 循环、工具执行、会话持久化、QuickJS 扩展运行时、MCP 客户端和 TUI 均以 C++ 实现，核心库也可以单独嵌入其他 C++ 项目。
 
-当前状态（2027-01-01）：本地 `ctest` 注册 **23 项**（CI 21 项）；GitHub Actions CI 已全部成功（Linux 全量、Windows MSVC portable + 便携 ZIP、Debian 12 全量与 deb/rpm/tar 打包；包含新增 8 项测试与 sanitizer/coverage/benchmark 三个 job，用户确认）。本轮补齐 QuickJS 扩展兼容边界：`@earendil-works/chord` 全部公开子路径注册为显式 `ERR_PI_UNSUPPORTED` 占位模块，durable/telemetry 维持现有 shim；定向 `pi_ext` 1/1 通过。Linux 真实 Kitty/xterm 终端验收通过，本地远程 MCP/OAuth 验收通过。仍待外部条件或明确暂缓的项目见[已知限制](#已知限制与边界)。
+当前状态（2027-01-02）：本地 `ctest` 注册 **23 项**（CI 21 项）；GitHub Actions CI 已全部成功（Linux 全量、Windows MSVC portable + 便携 ZIP、Debian 12 全量与 deb/rpm/tar 打包；包含新增测试与 sanitizer/coverage/benchmark 三个 job，用户确认）。QuickJS 扩展兼容边界按 2027-01-01 定案保持：`@earendil-works/chord` 全部公开子路径注册为显式 `ERR_PI_UNSUPPORTED` 占位模块，durable/telemetry 维持现有 shim。2027-01-02 复核后决定维持 QuickJS 自包含 + 系统 Node `auto`/显式兜底策略，不实施全量 Node+vm 改造或预编译内置 JS 扩展。Linux 真实 Kitty/xterm 终端验收通过，本地远程 MCP/OAuth 验收通过。仍待外部条件或明确暂缓的项目见[已知限制](#已知限制与边界)。
 
 ## 核心特性
 
@@ -181,6 +181,7 @@ docs/                        各模块行为、协议与验收文档
 - **Windows**：CI 运行 MSVC portable 测试与便携 ZIP 校验；不运行 POSIX `tools`/`pi_ext`/`rpc` 集成测试；Windows 无原生 Node 扩展后端，QuickJS socket/server/spawn 不完整。
 - **QuickJS Node 长尾**：fork 真 IPC、worker SharedArrayBuffer/完整 transferable、`cluster`/`dgram`/`http2`/`repl`/`wasi` 等继续由系统 Node 后端兜底或不做。
 - **扩展兼容边界（2027-01-01 定案）**：`@earendil-works/chord`（含旧别名 `@mariozechner/chord` 及全部子路径）是跨进程对象运行时，QuickJS 不实现；导入会抛 `ERR_PI_UNSUPPORTED` 并提示使用 `--extension-runtime node`。`pi-durable` 维持现有虚拟导出/存储 shim（不做原生持久化引擎），`pi-telemetry` 维持虚拟导出 shim（会话统计由 `stats`/`usage` 提供）。
+- **扩展运行时路线（2027-01-02 定案）**：维持 QuickJS 自包含 + 系统 Node `auto`/显式兜底；不实施“全部扩展迁移 Node + 每插件 `vm` 白名单 + 预编译内置 JS 扩展 + 删除 QuickJS”的整体改造，相关 `tmp/` 评估文档未采纳、不作为施工计划。
 - **明确不做/延后**：远程自更新与 Homebrew/npm 分发（项目尚未正式发布，本轮不做）；远程 packages 市场；themes 视觉运行时、真正 overlay/坐标焦点、fullscreen 视觉运行时（只接参数/诊断）；ACP 模式；PowerShell 工具；遥测；bug 上传服务；凭据从原版 pi 迁移。
 - **分发**：Linux deb/rpm/tar 与 Windows ZIP 已接入 CI/Release 流程；正式 tag 发布待发版。
 

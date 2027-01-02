@@ -8,6 +8,10 @@ pi-cpp 的 QuickJS 扩展宿主提供 Node 22 风格内建模块子集，使 pi-
 `src/runtime/src/pi_ext/pi_ext_host.cpp`（宿主 op：fs/crypto/zlib/fetch/child_process 等）
 与 `resources/pi_ext_js/unsupported.js`（自动生成嵌入表，导出为虚拟模块 `pi:unsupported`）。
 
+> **策略说明（2027-01-02）**：本兼容层按现有范围冻结维护，维持 QuickJS 自包含 + 系统 Node 兜底；
+> 不实施全量 Node + 每插件 `vm` 迁移，也不做预编译内置 JS 扩展。启用系统 Node 仍使用
+> `--extension-runtime node` 或默认 `auto` 的加载失败回退。
+
 ## 1. 已实现模块（M3-A）
 
 | 模块 | 覆盖内容 |

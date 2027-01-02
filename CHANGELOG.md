@@ -9,6 +9,7 @@
 ### Changed
 
 - Kept `pi-durable`/`pi-telemetry` virtual-export shims (no native durable engine or telemetry metrics store); documented chord as intentionally unsupported in QuickJS.
+- Kept the existing QuickJS/Node-auto extension runtime strategy after evaluating a full Node + per-plugin `vm` migration; no runtime behavior change.
 
 ## [0.1.0] - 2026-12-31
 

@@ -8,7 +8,20 @@
 > 全量 ctest 通过。
 
 
-## 最新状态（2027-01-01：chord 占位诊断落地 + durable/telemetry 范围定案）
+## 最新状态（2027-01-02：扩展运行时路线定案 + 交接计划）
+
+- **路线决策（2027-01-02，用户确认）**：不实施“全部扩展迁移 Node + 每插件 `vm` 上下文 + 预编译内置 JS 扩展 + 删除 QuickJS”的整体改造；维持现有 **QuickJS 自包含 + 系统 Node `auto`/显式兜底** 策略，核心会话/工具/UI/RPC 继续留在 C++ 宿主。评估报告与计划仅保存在被忽略的 `tmp/extension-runtime-node-vm-{assessment,plan}.md`，**未采纳、不作为施工依据**。
+- **当前基线（2027-01-02）**：GitHub Actions CI 全绿（用户确认）；本地 `ctest` 注册 23 项、CI 注册 21 项。
+- **保持的已完成边界**：`@earendil-works/chord`（及旧别名）仅做显式 `ERR_PI_UNSUPPORTED` 占位；`pi-durable`/`pi-telemetry` 维持 shim；Node 后端仅作为复杂扩展/原生 addon 的显式兜底，不是全量迁移目标。
+- **后续步骤（交接给下一个 AI）**：
+  1. **先核对基线**：`git status --short`，确认当前提交与 CI 状态；不要重新启动已否决的 Node+vm/内置 JS 扩展改造。
+  2. **P1 真实环境验收（需用户提供外部条件）**：按 `docs/acceptance-runbook.md` 执行 `E2` 真实 provider E2E（`scripts/real_provider_e2e.py`，至少一个非 DeepSeek provider）与 `E6` 真实 MCP/OAuth；先跑 `--dry-run`，真实凭据/服务由用户提供，记录结果到 `Done.md` 与 `docs/parity-status-2026-12-29.md`。
+  3. **P2 扩展长尾兼容（按真实需求触发）**：若用户报告具体扩展失败，用 `scripts/smoke_pi_examples.py --runtime quickjs`、`scripts/smoke_pi_npm.py`、`scripts/audit_pi_ext_exports.py` 定位；只做最小兼容修复或提示用户显式改用 `--extension-runtime node`；不追求 100% Node API，不原生化 chord/durable/telemetry。
+  4. **P3 暂缓项（需用户明确确认后才做）**：模型目录按需加载（需接受 `ModelRegistry` 指针稳定性改造）；marketplace/远程自更新/Homebrew/npm 分发；macOS CI/安装包；Windows 原生 Node 扩展运行时。
+  5. **P4 可选加固**：macOS/Windows Terminal 实机终端验收、更大规模上游 parity fixtures、长时间稳定性/性能测试；每次改动同步文档并追加 `Done.md`。
+- **完成定义**：每个后续改动通过构建/测试（无告警；`ctest` 全绿，环境受限时在 CI 复跑并记录）、更新 `docs/parity-status-2026-12-29.md` §2/§4/§6，追加 `Done.md`，并按需同步 `ToDo.md`/`GAPS.md`/`README.md`/`CHANGELOG.md`；`Goal.md` 保持不变。
+
+## 上一状态（2027-01-01：chord 占位诊断落地 + durable/telemetry 范围定案）
 
 - **已完成（本轮，2027-01-01）**：按用户确认落实扩展兼容定案：
   - `@earendil-works/chord`（含旧别名 `@mariozechner/chord`）全部公开子路径注册为 QuickJS 占位虚拟模块，导入即抛出 `ERR_PI_UNSUPPORTED`（带 `api`/`packageName`/`hint` 与 `--extension-runtime node` 回退提示），不再报模糊的 `Cannot find module`；不实现 chord 跨进程对象运行时。
