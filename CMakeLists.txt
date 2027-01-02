@@ -376,6 +376,13 @@ target_include_directories(pi-cpp-runtime
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include>
          $<INSTALL_INTERFACE:include>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src ${CMAKE_BINARY_DIR})
+# Vendored md4c uses C99 unnamed structs/unions; silence -Wpedantic for those
+# sources only so the rest of the project stays under -Wall -Wextra -Wpedantic.
+set_source_files_properties(
+  third_party/md4c/src/md4c.c
+  third_party/md4c/src/entity.c
+  PROPERTIES COMPILE_OPTIONS "$<$<OR:$<C_COMPILER_ID:GNU>,$<C_COMPILER_ID:Clang>>:-Wno-pedantic>"
+)
 add_dependencies(pi-cpp-runtime pi-cpp-changelog-header pi-cpp-plugin-js-header)
 target_link_libraries(pi-cpp-runtime PUBLIC pi-cpp-session pi-cpp-tools pi-cpp-js pi-cpp-ai)
 target_link_libraries(pi-cpp-runtime PRIVATE pi_sqlite3)
