@@ -7,7 +7,10 @@ pi-cpp 的插件在**内嵌 quickjs-ng** 中运行，唯一受支持的插件 AP
 
 > 边界：pi-cpp 不再提供系统 Node.js 扩展后端、Node 内置模块仿真或 pi 兼容虚拟模块；旧的默认导出
 > 函数插件不会加载（输出诊断并跳过）。插件只能使用 `pi-cpp` 模块、标准 JavaScript 能力与宿主显式
-> 暴露的 `ctx` 能力。类型剥离、缓存与相关实现位于
+> 暴露的 `ctx` 能力。标准 Web/JS 全局（`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、
+> `AbortController`、`EventTarget`、`structuredClone`、`console`、定时器、`btoa`/`atob` 等）由
+> `resources/plugins/runtime_prelude.js` 在插件模块之前注入；**不注入** `Buffer`/`process`/`require`/
+> `fetch`/`global` 等 Node 或历史兼容全局。类型剥离、缓存与相关实现位于
 > `resources/plugins/`、`src/runtime/src/js/` 与 `src/runtime/src/plugins/`。
 
 ## 1. 插件形态与文件约定
@@ -38,7 +41,7 @@ pi-cpp 的插件在**内嵌 quickjs-ng** 中运行，唯一受支持的插件 AP
 
 ### 1.2 发现位置与作用域
 
-`PluginHost::discoverEntries()`（`src/runtime/src/plugins/plugin_host.cpp:5549`）按以下来源发现入口，
+`PluginHost::discoverEntries()`（`src/runtime/src/plugins/plugin_host.cpp`）按以下来源发现入口，
 同一绝对路径只加载第一次出现的条目：
 
 | 顺序 | 来源 | 路径 | 说明 |
@@ -371,13 +374,16 @@ pi-cpp --mode rpc --approve --cwd <work> --agent-dir <agent_dir>
   （`src/runtime/src/packages_cli.cpp:1360`、`src/runtime/src/ecosystem_cli.cpp:1600`），只做文件/清单
   发现，不执行插件代码；未受信任项目的 `.pi-cpp/plugins` 给出 warning/忽略诊断。
 - **加载 profiling**：`PI_CPP_PLUGIN_PROFILE=1` 输出 discover/setup/bootstrap/import/apply/snapshots、
-  TS 转译/字节码缓存命中与最慢插件耗时（`src/runtime/src/plugins/plugin_host.cpp:5396`）。
+  TS 转译/字节码缓存命中与最慢插件耗时（`src/runtime/src/plugins/plugin_host.cpp`）。
 - **缓存**：TS 转译与 QuickJS 字节码位于 `<agentDir>/cache/plugins/`，按源码内容 hash 与格式版本
   寻址；修改源码后自动失效，不需要手动清缓存。
-- **测试套件**：`ctest -R '^(plugins|rpc_conformance)$'`；`tests/test_plugins.cpp` 覆盖自有插件 API、
-  `ctx.fs`/`exec`/`http`/`session`、看门狗、异步宿主调用、信任门控、失败隔离与缓存失效；
+- **测试套件**：`ctest -R '^(plugins|rpc_conformance|api_docs)$'`；`tests/test_plugins.cpp` 覆盖自有
+  插件 API、`ctx.fs`/`exec`/`http`/`session`、运行时 prelude 全局、看门狗、异步宿主调用、信任门控、
+  失败隔离与缓存失效；
   `tests/rpc_test.py::test_plugin_api_v2`、`test_plugin_diagnostics`、`test_plugin_session_persistence`、
-  `test_plugin_hook_semantics`、`test_plugin_flags_shortcuts_active_tools` 等覆盖 RPC 端到端行为。
+  `test_plugin_host_bridge_commands`、`test_plugin_hook_semantics`、
+  `test_plugin_flags_shortcuts_active_tools` 等覆盖 RPC 端到端行为。`api_docs`（`scripts/check_api_docs.py`）
+  校验 RPC/CLI/插件 API/斜杠命令文档清单与代码一致。
 
 ## 7. 限制与安全边界
 
@@ -385,7 +391,8 @@ pi-cpp --mode rpc --approve --cwd <work> --agent-dir <agent_dir>
   不可信来源的插件，尤其是项目插件（应只在受信任项目启用）。
 - 不提供：Node 内置模块/`node_modules` 依赖安装、pi SDK/旧扩展 API 兼容、自定义渲染组件/编辑器协议、
   虚拟模型路由、交互式子进程句柄（`ctx.exec` 的 stdin 只在启动时写入一次）、worker 线程、插件间
-  通信。
+  通信。旧桥接中的渲染/补全/编辑器/自定义 UI 钩子已移除；对应 RPC 命令仅保留协议形状并返回确定性
+  默认值（不会调用插件）。
 - `ctx.fs` 可读写当前用户可访问的任意路径，相对路径以 cwd 为基准；不会做目录沙箱限制。
 - `ctx.exec` 在 POSIX 使用 `/bin/sh -c` 或 `argv` 直接执行；Windows 使用 `_popen`（shell 输出合并到
   stdout，流式进度/取消/超时等待受平台实现限制）。外部 kill 信号退出码为 `128 + signal`，超时为 `124`。

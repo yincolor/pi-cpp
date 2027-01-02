@@ -257,6 +257,7 @@ add_custom_target(pi-cpp-changelog-header DEPENDS "${PI_CPP_CHANGELOG_HEADER}")
 # CONFIGURE_DEPENDS re-run.
 set(PLUGIN_JS_RESOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/resources/plugins")
 set(PLUGIN_HOST_BOOTSTRAP "${PLUGIN_JS_RESOURCE_DIR}/host_bootstrap.js")
+set(PLUGIN_RUNTIME_PRELUDE "${PLUGIN_JS_RESOURCE_DIR}/runtime_prelude.js")
 file(GLOB PLUGIN_JS_MODULE_FILES CONFIGURE_DEPENDS "${PLUGIN_JS_RESOURCE_DIR}/modules/*.js")
 set(PLUGIN_JS_HEADER "${CMAKE_BINARY_DIR}/plugin_js_sources.hpp")
 add_custom_command(OUTPUT "${PLUGIN_JS_HEADER}"
@@ -264,7 +265,7 @@ add_custom_command(OUTPUT "${PLUGIN_JS_HEADER}"
     -DRESOURCE_DIR=${PLUGIN_JS_RESOURCE_DIR}
     -DOUTPUT_FILE=${PLUGIN_JS_HEADER}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_plugin_js_header.cmake
-  DEPENDS ${PLUGIN_JS_MODULE_FILES} ${PLUGIN_HOST_BOOTSTRAP}
+  DEPENDS ${PLUGIN_JS_MODULE_FILES} ${PLUGIN_HOST_BOOTSTRAP} ${PLUGIN_RUNTIME_PRELUDE}
           ${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_plugin_js_header.cmake
   COMMENT "Generating embedded plugin JS header"
 )
@@ -648,6 +649,9 @@ if(PI_CPP_BUILD_TESTS)
               $<TARGET_FILE:pi-cpp-test-agent-http>)
     set_tests_properties(ai_mock_sse PROPERTIES LABELS "portable"
       ENVIRONMENT "NO_PROXY=127.0.0.1,localhost;no_proxy=127.0.0.1,localhost")
+    pi_cpp_add_test(NAME api_docs
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_api_docs.py)
+    set_tests_properties(api_docs PROPERTIES LABELS "portable")
     pi_cpp_add_test(NAME rpc
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/rpc_test.py
               $<TARGET_FILE:pi-cpp>)

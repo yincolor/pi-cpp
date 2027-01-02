@@ -6786,6 +6786,84 @@ export default definePlugin({
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def test_plugin_host_bridge_commands(binary: str, server: MockServer) -> None:
+    """Runtime prelude globals, ctx.executeTool and deterministic render/editor bridge defaults."""
+    temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-bridge-")
+    agent_dir = os.path.join(temp, "agent")
+    work_dir = os.path.join(temp, "work")
+    plugin_dir = os.path.join(work_dir, ".pi-cpp", "plugins", "bridge-probe")
+    os.makedirs(agent_dir)
+    os.makedirs(plugin_dir)
+    write_config(agent_dir, server.port)
+    with open(os.path.join(work_dir, "probe.txt"), "w", encoding="utf-8") as handle:
+        handle.write("probe-content")
+    source = '\nimport { definePlugin } from "pi-cpp";\n\nexport default definePlugin({\n  name: "bridge-probe",\n  setup(api) {\n    api.registerCommand("bridgeprobe", {\n      description: "Probe runtime prelude, ctx.executeTool and legacy global absence",\n      async handler(_args, ctx) {\n        const names = [\n          "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "AbortController",\n          "structuredClone", "btoa", "atob", "console", "setTimeout", "setInterval",\n          "setImmediate", "queueMicrotask", "EventTarget", "Buffer", "process", "require",\n        ];\n        const globals = names.map((n) => n + "=" + typeof globalThis[n]).join(",");\n        const url = new URL("https://example.com/path/a?b=1&c=two");\n        const roundtrip = new TextDecoder().decode(new TextEncoder().encode("h\\u00e9"));\n        const cloned = structuredClone({ a: [1, 2], b: "x" });\n        const model = api.getModel();\n        const models = ctx.models.list("chat", "mock").map((m) => m.id).join(",");\n        const toolResult = await ctx.executeTool("read", { path: "probe.txt" });\n        const content = Array.isArray(toolResult.content)\n          ? toolResult.content.map((c) => c.text || "").join("")\n          : "";\n        ctx.ui.notify("bridge:" + [\n          globals,\n          url.hostname + ":" + url.pathname + ":" + url.searchParams.get("b") + ":" + url.searchParams.get("c"),\n          roundtrip,\n          btoa("hi") + "/" + atob("aGk="),\n          cloned.a[1] + ":" + cloned.b,\n          model && model.provider === "mock" && model.id === "mock-model" ? "model-ok" : "model-bad",\n          models,\n          content.includes("probe-content") && !toolResult.isError ? "tool-ok" : "tool-bad",\n        ].join("|"), "info");\n        return "BRIDGE_PROBE_DONE";\n      },\n    });\n  },\n});\n'
+    with open(os.path.join(plugin_dir, "index.ts"), "w", encoding="utf-8") as handle:
+        handle.write(source)
+
+    rpc = RpcProc(binary, agent_dir, work_dir, no_session=False, extra_args=["--approve"])
+    try:
+        rpc.send({"id": "bp1", "type": "prompt", "message": "/bridgeprobe"})
+        response, notify_message = wait_plugin_notify(rpc, "bridge:", "bp1")
+        check(response is not None and response.get("success") is True,
+              f"bridgeprobe command response {response!r}")
+        expected = (
+            "bridge:TextEncoder=function,TextDecoder=function,URL=function,URLSearchParams=function,"
+            "AbortController=function,structuredClone=function,btoa=function,atob=function,"
+            "console=object,setTimeout=function,setInterval=function,setImmediate=function,"
+            "queueMicrotask=function,EventTarget=function,Buffer=undefined,process=undefined,"
+            "require=undefined|example.com:/path/a:1:two|h\u00e9|aGk=/hi|2:x|model-ok|mock-model|tool-ok"
+        )
+        check(notify_message == expected, f"bridgeprobe notify {notify_message!r} != {expected!r}")
+
+        # Render/autocomplete/editor bridge commands now return deterministic defaults.
+        rm = response_for(rpc, {"id": "bp-rm", "type": "render_message", "customType": "note",
+                                "message": {"type": "custom", "customType": "note", "content": "hi"}})
+        check(rm.get("success") is True and rm.get("data") == {},
+              f"render_message default {rm!r}")
+        rentry = response_for(rpc, {"id": "bp-rentry", "type": "render_entry",
+                                    "customType": "note", "entry": {"id": "e1"}})
+        check(rentry.get("success") is True and rentry.get("data") == {},
+              f"render_entry default {rentry!r}")
+        rtool = response_for(rpc, {"id": "bp-rtool", "type": "render_tool", "toolName": "read",
+                                   "phase": "call", "payload": {"args": {"path": "probe.txt"}}})
+        check(rtool.get("success") is True and rtool.get("data") == {},
+              f"render_tool default {rtool!r}")
+        tmd = response_for(rpc, {"id": "bp-tmd", "type": "transform_markdown",
+                                 "text": "**bold**"})
+        check(tmd.get("success") is True and tmd.get("data", {}).get("text") == "**bold**",
+              f"transform_markdown default {tmd!r}")
+        acg = response_for(rpc, {"id": "bp-acg", "type": "autocomplete_get",
+                                 "lines": ["ec"], "cursorLine": 0, "cursorCol": 2})
+        check(acg.get("success") is True and acg.get("data") is None,
+              f"autocomplete_get default {acg!r}")
+        aca = response_for(rpc, {"id": "bp-aca", "type": "autocomplete_apply",
+                                 "lines": ["ec"], "cursorLine": 0, "cursorCol": 2,
+                                 "item": {"value": "echo"}, "prefix": "ec"})
+        check(aca.get("success") is True and aca.get("data") == {
+            "lines": ["ec"], "cursorLine": 0, "cursorCol": 2},
+              f"autocomplete_apply default {aca!r}")
+        ti = response_for(rpc, {"id": "bp-ti", "type": "terminal_input", "data": "x"})
+        check(ti.get("success") is True and ti.get("data") is None,
+              f"terminal_input default {ti!r}")
+        re_in = response_for(rpc, {"id": "bp-re", "type": "render_editor", "width": 80})
+        check(re_in.get("success") is True and re_in.get("data") == {},
+              f"render_editor default {re_in!r}")
+        ei = response_for(rpc, {"id": "bp-ei", "type": "editor_input", "data": "x"})
+        check(ei.get("success") is True and ei.get("data") == {"handled": False},
+              f"editor_input default {ei!r}")
+        cui = response_for(rpc, {"id": "bp-cui", "type": "custom_ui_input",
+                                 "customId": 7, "data": "x"})
+        check(cui.get("success") is True and cui.get("data") == {"handled": False},
+              f"custom_ui_input default {cui!r}")
+        cuc = response_for(rpc, {"id": "bp-cuc", "type": "custom_ui_cancel", "customId": 7})
+        check(cuc.get("success") is True and cuc.get("data") == {"handled": False},
+              f"custom_ui_cancel default {cuc!r}")
+    finally:
+        rpc.close()
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 def test_plugin_diagnostics(binary: str, server: MockServer) -> None:
     """RPC get_plugins reports per-plugin source/status/timing/errors and cache stats."""
     temp = tempfile.mkdtemp(prefix="pi-cpp-rpc-plugin-diag-")
@@ -17201,6 +17279,7 @@ def main() -> int:
         test_plugin_api_v2(binary, server)
         test_plugin_session_persistence(binary, server)
         test_plugin_diagnostics(binary, server)
+        test_plugin_host_bridge_commands(binary, server)
         test_p0_summarization_retry(binary, server)
         test_p0_manual_compact_abort(binary, server)
         test_context_and_system_prompt(binary, server)

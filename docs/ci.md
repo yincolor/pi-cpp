@@ -2,7 +2,7 @@
 
 pi-cpp 使用 GitHub Actions 运行 Linux/Windows 双端构建与测试：`.github/workflows/ci.yml`（macOS 构建已按需求移出 CI）。
 
-当前状态（2027-01-02）：ctest 全集 **20 项**（portable 14 项），CI 与本地一致；
+当前状态（2027-01-02）：ctest 全集 **21 项**（portable 15 项），CI 与本地一致；
 `linux` 全量 `ctest`、`windows` MSVC portable + 便携 ZIP 校验、`package-debian12` 全量 `ctest` 与
 deb/rpm/tar 打包冒烟均已配置。CI 另含三个辅助 job：
 - `sanitizer`：ASan+UBSan 构建（`-DPI_CPP_SANITIZE=address,undefined`）+ portable 测试集（60 分钟上限）。
@@ -15,9 +15,9 @@ deb/rpm/tar 打包冒烟均已配置。CI 另含三个辅助 job：
 
 | Job | 运行环境 | 配置 | 测试范围 |
 | --- | --- | --- | --- |
-| `linux` | `ubuntu-latest` | GCC + Ninja + Release，安装 curl/OpenSSL/zlib/zstd/PNG/JPEG/WebP 开发包（搜索工具使用仓库内置 `fd`/`rg`） | 完整 `ctest`（20 项） |
-| `windows` | `windows-latest` | MSVC（CMake 默认 Visual Studio 生成器 x64）+ vcpkg `curl`/`openssl`/`zlib`/`zstd`/`libpng`/`libjpeg-turbo` + Release | `ctest -L portable`（14 项）、`--version`/`--help` 冒烟、生成并校验 Windows ZIP（含 `pi-cpp.exe`/`fd.exe`/`rg.exe`） |
-| `package-debian12` | `debian:12` 容器 | GCC + Ninja + Release，DPKG/RPM 打包工具 + `nodejs`（仅 `mock_remote_mcp*` 测试夹具的 JS mock server 需要；测试与打包使用仓库内置 `fd`/`rg`，不安装系统 ripgrep/fd-find） | 完整 `ctest`（20 项）+ CPack 生成 deb/rpm/通用 tar.gz + tar 包解压冒烟 + DEB 安装冒烟 + RPM 元数据检查 |
+| `linux` | `ubuntu-latest` | GCC + Ninja + Release，安装 curl/OpenSSL/zlib/zstd/PNG/JPEG/WebP 开发包（搜索工具使用仓库内置 `fd`/`rg`） | 完整 `ctest`（21 项，含 `api_docs` 文档漂移检查） |
+| `windows` | `windows-latest` | MSVC（CMake 默认 Visual Studio 生成器 x64）+ vcpkg `curl`/`openssl`/`zlib`/`zstd`/`libpng`/`libjpeg-turbo` + Release | `ctest -L portable`（15 项，含 `api_docs`）、`--version`/`--help` 冒烟、生成并校验 Windows ZIP（含 `pi-cpp.exe`/`fd.exe`/`rg.exe`） |
+| `package-debian12` | `debian:12` 容器 | GCC + Ninja + Release，DPKG/RPM 打包工具 + `nodejs`（仅 `mock_remote_mcp*` 测试夹具的 JS mock server 需要；测试与打包使用仓库内置 `fd`/`rg`，不安装系统 ripgrep/fd-find） | 完整 `ctest`（21 项）+ CPack 生成 deb/rpm/通用 tar.gz + tar 包解压冒烟 + DEB 安装冒烟 + RPM 元数据检查 |
 | `release` | `ubuntu-latest` | 仅 `v*` tag 触发 | 发布 `package-debian12`（deb/rpm/tar.gz）与 `windows`（ZIP）产物到 GitHub Release |
 
 真实厂商 key 冒烟工作流（原 `.github/workflows/real-provider.yml`）与 `scripts/real_provider_e2e.py`

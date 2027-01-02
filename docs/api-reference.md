@@ -108,16 +108,16 @@
 
 | 命令 | 用途 | 关键请求字段 |
 | --- | --- | --- |
-| `render_message` | 渲染 custom message（当前 pi-cpp 无自定义渲染组件，通常返回空） | `customType`、`message`、`options?`、`width?` |
-| `render_entry` | 渲染 custom entry | `customType`、`entry`、`options?`、`width?` |
-| `render_tool` | 渲染工具调用/结果 | `toolName`、`phase`、`payload`、`options?`、`context?`、`width?` |
-| `transform_markdown` | Markdown 变换钩子 | `text`、`context?` |
-| `autocomplete_get` | 获取补全建议 | `lines`、`cursorLine`、`cursorCol`、`force?` |
-| `autocomplete_apply` | 应用补全建议 | `lines`、`cursorLine`、`cursorCol`、`item`、`prefix` |
-| `terminal_input` | 终端输入拦截钩子 | `data` |
-| `render_editor` | 自定义编辑器渲染 | `width?`、`context?` |
-| `editor_input` | 自定义编辑器输入事件 | `data` |
-| `custom_ui_input` | 自定义 UI 组件输入 | `customId`、`data` |
+| `render_message` | 自定义消息渲染（无插件钩子；固定返回空对象 `{}`） | `customType`、`message`、`options?`、`width?` |
+| `render_entry` | 自定义条目渲染（固定返回 `{}`） | `customType`、`entry`、`options?`、`width?` |
+| `render_tool` | 工具调用/结果渲染（固定返回 `{}`） | `toolName`、`phase`、`payload`、`options?`、`context?`、`width?` |
+| `transform_markdown` | Markdown 变换（固定原样返回 `text`） | `text`、`context?` |
+| `autocomplete_get` | 补全建议（固定无建议，响应不含 `data`） | `lines`、`cursorLine`、`cursorCol`、`force?` |
+| `autocomplete_apply` | 应用补全建议（固定回显 `lines`/`cursorLine`/`cursorCol`） | `lines`、`cursorLine`、`cursorCol`、`item`、`prefix` |
+| `terminal_input` | 终端输入拦截（固定未处理，响应不含 `data`） | `data` |
+| `render_editor` | 自定义编辑器渲染（固定返回 `{}`） | `width?`、`context?` |
+| `editor_input` | 自定义编辑器输入（固定 `{handled:false}`） | `data` |
+| `custom_ui_input` | 自定义 UI 组件输入（固定 `{handled:false}`） | `customId`、`data` |
 | `custom_ui_cancel` | 关闭自定义 UI 组件 | `customId` |
 
 > `render_*`、自定义组件/编辑器等命令属于宿主 UI 桥接钩子；pi-cpp 自有插件 API v0.2 未暴露对应注册方法，
@@ -284,8 +284,13 @@
 透传宿主事件：`session_before_compact`、`session_before_tree`、`session_compact`、`session_compact_failed`、
 `ui_prompt_start`/`ui_prompt_end`、`entry_appended`、`cache_warming_decision` 等。
 
-> 每个 API 的参数、返回值、错误与限制、源码行号见 [`plugin-api.md`](plugin-api.md)；目录/配置/生命周期与
+> 每个 API 的参数、返回值、错误与限制、源码位置见 [`plugin-api.md`](plugin-api.md)；目录/配置/生命周期与
 > 可运行示例见 [`plugins.md`](plugins.md)。
+>
+> 运行时额外提供标准全局（`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`AbortController`/
+> `AbortSignal`、`Event`/`EventTarget`、`structuredClone`、`console`、定时器、`btoa`/`atob` 等，见
+> `resources/plugins/runtime_prelude.js`）；不提供 `Buffer`/`process`/`require`/`fetch`/`global`。
+> 渲染/补全/编辑器桥命令仅为协议兼容保留，返回固定默认值，不会调用插件。
 
 ## 6. 环境变量
 

@@ -11,6 +11,11 @@ namespace {
 
 }  // namespace
 
+const std::string& pluginRuntimePreludeSource() {
+  static const std::string source(kRuntimePrelude);
+  return source;
+}
+
 const std::string& pluginHostBootstrapSource() {
   static const std::string source(kBootstrap);
   return source;

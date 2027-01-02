@@ -1,6 +1,7 @@
 // pi-cpp plugin API v0.2 (QuickJS). This module is the public surface for
-// pi-cpp native plugins; it intentionally does not expose pi-agent or Node
-// compatibility modules.
+// pi-cpp native plugins. It talks to the host only through the documented
+// pluginHost ops and the internal __pi_cpp_bridge dispatcher in
+// host_bootstrap.js; no pi/Node compatibility modules are exposed.
 
 // Lightweight abort controller for ctx.exec / ctx.http.fetch cancellation.
 // The returned signal follows the subset of the DOM AbortSignal shape pi-cpp
@@ -283,65 +284,108 @@ function makeBufferedStream(bytes) {
   return stream;
 }
 
-function createContext(legacyCtx, meta, legacyApi) {
+
+function normalizeWidgetLines(value) {
+  if (Array.isArray(value)) return value.map(String);
+  if (value === undefined || value === null) return [];
+  return [String(value)];
+}
+
+function createContext(meta, raw) {
   const host = (op, params) => pluginHost.call("plugin.sync", op, params || {});
-  const legacyModels = legacyCtx && legacyCtx.modelRegistry ? legacyCtx.modelRegistry : null;
   // Asynchronous host call: the operation runs on a host worker thread and
   // resolves a Promise on the plugin loop, so blocking I/O (process execution,
   // HTTP) never stalls other plugin callbacks or timers.
   const hostAsync = (op, params, handlers, signal) => callAsyncHost(op, params, handlers, signal);
-  const baseCtx = legacyCtx && typeof legacyCtx === "object" ? legacyCtx : null;
-  const cwd = baseCtx && typeof baseCtx.cwd === "string" && baseCtx.cwd ? baseCtx.cwd : meta.cwd;
-  const legacyUi = baseCtx && baseCtx.ui ? baseCtx.ui : null;
+  const base = raw && typeof raw === "object" ? raw : {};
+  const cwd = typeof base.cwd === "string" && base.cwd ? base.cwd : meta.cwd;
   const ctx = {
     cwd,
     plugin: meta.name,
-    signal: baseCtx ? baseCtx.signal : undefined,
-    toolCallId: baseCtx ? baseCtx.toolCallId : undefined,
+    signal: base.signal,
+    toolCallId: base.toolCallId,
     ui: {
       notify(message, type) {
-        if (legacyUi && typeof legacyUi.notify === "function") return legacyUi.notify(message, type);
-        host("ui.notify", { message: String(message), notifyType: type === undefined ? undefined : String(type) });
+        host("ui.notify", {
+          message: String(message),
+          notifyType: type === undefined ? undefined : String(type),
+        });
       },
-      confirm(title, message, options) {
-        if (legacyUi && typeof legacyUi.confirm === "function") {
-          return legacyUi.confirm(title, message === undefined ? "" : message, options);
-        }
-        return Promise.resolve(false);
+      async confirm(title, message, options) {
+        if (options && options.signal && options.signal.aborted) return false;
+        const value = host("ui.confirm", {
+          title: String(title),
+          message: message === undefined ? "" : String(message),
+          timeout: options && options.timeout,
+        });
+        return !!value;
       },
-      select(title, options, opts) {
-        if (legacyUi && typeof legacyUi.select === "function") return legacyUi.select(title, options, opts);
-        return Promise.resolve(undefined);
+      async select(title, options, opts) {
+        if (opts && opts.signal && opts.signal.aborted) return undefined;
+        const value = host("ui.select", {
+          title: String(title),
+          options: Array.isArray(options) ? options.map(String) : [],
+          timeout: opts && opts.timeout,
+        });
+        return value === null || value === undefined ? undefined : value;
       },
-      input(title, placeholder, opts) {
-        if (legacyUi && typeof legacyUi.input === "function") return legacyUi.input(title, placeholder, opts);
-        return Promise.resolve(undefined);
+      async input(title, placeholder, opts) {
+        if (opts && opts.signal && opts.signal.aborted) return undefined;
+        const value = host("ui.input", {
+          title: String(title),
+          placeholder: placeholder === undefined ? undefined : String(placeholder),
+          timeout: opts && opts.timeout,
+        });
+        return value === null || value === undefined ? undefined : value;
       },
-      editor(title, prefill) {
-        if (legacyUi && typeof legacyUi.editor === "function") return legacyUi.editor(title, prefill);
-        return Promise.resolve(undefined);
+      async editor(title, prefill) {
+        const value = host("ui.editor", {
+          title: String(title),
+          prefill: prefill === undefined ? undefined : String(prefill),
+        });
+        return value === null || value === undefined ? undefined : value;
       },
       setStatus(key, text) {
-        if (legacyUi && typeof legacyUi.setStatus === "function") legacyUi.setStatus(key, text);
+        host("ui.setStatus", {
+          statusKey: String(key),
+          statusText: text === undefined ? undefined : String(text),
+        });
       },
       setWidget(key, lines, options) {
-        if (legacyUi && typeof legacyUi.setWidget === "function") legacyUi.setWidget(key, lines, options);
+        const payload = {
+          widgetKey: String(key),
+          widgetPlacement: options && options.placement,
+        };
+        if (typeof lines === "function") {
+          try {
+            const component = lines({}, {});
+            const rendered = component && typeof component.render === "function" ? component.render(80) : component;
+            payload.widgetLines = normalizeWidgetLines(rendered);
+          } catch (_) {
+            payload.widgetLines = [];
+          }
+        } else if (Array.isArray(lines)) {
+          payload.widgetLines = lines.map(String);
+        } else if (lines !== undefined && lines !== null) {
+          payload.widgetLines = [String(lines)];
+        }
+        host("ui.setWidget", payload);
       },
       setTitle(title) {
-        if (legacyUi && typeof legacyUi.setTitle === "function") legacyUi.setTitle(title);
+        host("ui.setTitle", { title: String(title) });
       },
       setWorkingMessage(message) {
-        if (legacyUi && typeof legacyUi.setWorkingMessage === "function") legacyUi.setWorkingMessage(message);
+        host("ui.setWorkingMessage", { message: message === undefined ? null : String(message) });
       },
       setWorkingVisible(visible) {
-        if (legacyUi && typeof legacyUi.setWorkingVisible === "function") legacyUi.setWorkingVisible(visible);
+        host("ui.setWorkingVisible", { visible: !!visible });
       },
       setEditorText(text) {
-        if (legacyUi && typeof legacyUi.setEditorText === "function") legacyUi.setEditorText(text);
+        host("ui.setEditorText", { text: String(text) });
       },
       getEditorText() {
-        if (legacyUi && typeof legacyUi.getEditorText === "function") return legacyUi.getEditorText();
-        return "";
+        const value = host("ui.getEditorText", {});
+        return typeof value === "string" ? value : "";
       },
     },
     fs: {
@@ -407,19 +451,77 @@ function createContext(legacyCtx, meta, legacyApi) {
     },
     models: {
       list(type, provider) {
-        return legacyModels ? (legacyModels.getModelsOfType(type, provider) || []) : [];
+        const snap = host("host.snapshot", {}) || {};
+        const models = Array.isArray(snap.allModels) ? snap.allModels : (Array.isArray(snap.models) ? snap.models : []);
+        const wanted = type === undefined || type === null || type === "" ? "chat" : String(type);
+        return models.filter((m) => m && String(m.type || "chat") === wanted &&
+          (provider === undefined || provider === null || m.provider === String(provider)));
       },
       get(type, provider, id) {
-        if (!legacyModels) return undefined;
-        try { return legacyModels.getModelOfType(type, provider, id); } catch (_) { return undefined; }
+        try {
+          if (typeof provider !== "string" || typeof id !== "string") return undefined;
+          return this.list(type, provider).find((m) => m.id === id);
+        } catch (_) {
+          return undefined;
+        }
       },
       async generateImages(model, request, options) {
-        if (!legacyModels) throw new Error("model registry unavailable");
-        return legacyModels.generateImages(model, request, options);
+        if (!model || typeof model !== "object" || typeof model.provider !== "string" || typeof model.id !== "string") {
+          throw new Error("models.generateImages() expects an image model as its first argument");
+        }
+        const opts = options && typeof options === "object" ? options : {};
+        const command = Object.assign({}, opts, { provider: model.provider, model: model.id });
+        if (request && typeof request === "object") {
+          if (Array.isArray(request.input)) command.input = request.input;
+          else if (request.prompt !== undefined) command.prompt = request.prompt;
+        }
+        let out;
+        try {
+          out = await Promise.resolve().then(() => host("models.generateImages", command));
+        } catch (error) {
+          out = { error: error && error.message ? error.message : String(error) };
+        }
+        if (out && typeof out === "object" && out.error) {
+          return {
+            api: String(model.api || ""),
+            provider: model.provider,
+            model: model.id,
+            output: [],
+            stopReason: "error",
+            errorMessage: String(out.error),
+            timestamp: Date.now(),
+          };
+        }
+        return out || {};
       },
       async classify(model, context, options) {
-        if (!legacyModels) throw new Error("model registry unavailable");
-        return legacyModels.classify(model, context, options);
+        if (!model || typeof model !== "object" || typeof model.provider !== "string" || typeof model.id !== "string") {
+          throw new Error("models.classify() expects a classifier model as its first argument");
+        }
+        const opts = options && typeof options === "object" ? options : {};
+        const command = Object.assign({}, opts, {
+          provider: model.provider,
+          model: model.id,
+          context: context && typeof context === "object" ? context : {},
+        });
+        let out;
+        try {
+          out = await Promise.resolve().then(() => host("models.classify", command));
+        } catch (error) {
+          out = { error: error && error.message ? error.message : String(error) };
+        }
+        if (out && typeof out === "object" && out.error) {
+          return {
+            api: String(model.api || ""),
+            provider: model.provider,
+            model: model.id,
+            answers: {},
+            stopReason: "error",
+            errorMessage: String(out.error),
+            timestamp: Date.now(),
+          };
+        }
+        return out || {};
       },
     },
     executeTool(name, args, options) {
@@ -570,38 +672,42 @@ function createContext(legacyCtx, meta, legacyApi) {
     },
     session: {
       appendEntry(type, data) {
-        if (legacyApi && typeof legacyApi.appendEntry === "function") legacyApi.appendEntry(String(type), data);
+        host("session.appendEntry", { type: String(type), data: data === undefined ? null : data });
       },
       getEntries() {
         const info = host("plugin.session.info", {}) || {};
-        if (Array.isArray(info.entries)) return info.entries;
-        const manager = baseCtx && baseCtx.sessionManager;
-        if (manager && typeof manager.getEntries === "function") return manager.getEntries() || [];
-        return [];
+        return Array.isArray(info.entries) ? info.entries : [];
       },
       getSessionId() {
         const info = host("plugin.session.info", {}) || {};
-        if (info.sessionId) return String(info.sessionId);
-        const manager = baseCtx && baseCtx.sessionManager;
-        if (manager && typeof manager.getSessionId === "function") return manager.getSessionId() || "";
-        return meta.sessionId || "";
+        return info.sessionId ? String(info.sessionId) : "";
       },
       setName(name) {
-        if (legacyApi && typeof legacyApi.setSessionName === "function") legacyApi.setSessionName(String(name));
+        host("session.setName", { name: String(name) });
       },
       setLabel(entryId, label) {
-        if (legacyApi && typeof legacyApi.setLabel === "function") legacyApi.setLabel(entryId, label);
+        host("session.setLabel", {
+          entryId: entryId === undefined || entryId === null ? "" : String(entryId),
+          label: label === undefined || label === null ? null : String(label),
+        });
       },
       appendUsage(record) {
-        if (legacyApi && typeof legacyApi.appendUsage === "function") legacyApi.appendUsage(record || {});
+        const rec = record && typeof record === "object" ? record : {};
+        host("session.appendUsage", {
+          kind: rec.kind === undefined ? "extension" : String(rec.kind),
+          provider: rec.provider === undefined ? "" : String(rec.provider),
+          model: rec.model === undefined ? "" : String(rec.model),
+          usage: rec.usage && typeof rec.usage === "object" ? rec.usage : {},
+          note: rec.note === undefined || rec.note === null ? null : String(rec.note),
+        });
       },
     },
     log(message) {
       host("plugin.log", { message: String(message), plugin: meta.name });
     },
   };
-  if (baseCtx && typeof baseCtx.update === "function") {
-    ctx.update = (partial) => baseCtx.update(partial);
+  if (typeof base.onUpdate === "function") {
+    ctx.update = (partial) => base.onUpdate(normalizeToolResult(partial, true));
   }
   return ctx;
 }
@@ -621,7 +727,11 @@ function normalizeToolResult(value, partial) {
   return out;
 }
 
-function createOwnApi(legacyApi, meta) {
+
+function createOwnApi(meta) {
+  const bridge = globalThis.__pi_cpp_bridge;
+  if (!bridge) throw new Error("pi-cpp plugin host bridge is not initialized");
+  const host = (op, params) => pluginHost.call("plugin.sync", op, params || {});
   const api = {
     plugin: Object.freeze({ name: meta.name, path: meta.path, cwd: meta.cwd }),
     cwd: meta.cwd,
@@ -629,7 +739,7 @@ function createOwnApi(legacyApi, meta) {
       if (!def || typeof def !== "object") throw new TypeError("registerTool expects a tool definition");
       if (!def.name || typeof def.name !== "string") throw new TypeError("registerTool requires a name");
       if (typeof def.execute !== "function") throw new TypeError("registerTool requires execute(input, ctx)");
-      legacyApi.registerTool({
+      bridge.registerTool(meta.extIndex, {
         name: String(def.name),
         label: def.label === undefined ? String(def.name) : String(def.label),
         description: def.description === undefined ? "" : String(def.description),
@@ -643,15 +753,9 @@ function createOwnApi(legacyApi, meta) {
         promptSnippet: def.promptSnippet,
         promptGuidelines: def.promptGuidelines,
         reachesTools: def.reachesTools,
-        execute: async (toolCallId, input, signal, onUpdate, legacyCtx) => {
-          const ctx = createContext(legacyCtx, meta, legacyApi);
-          ctx.toolCallId = toolCallId;
-          ctx.signal = signal;
-          ctx.update = (partial) => {
-            const normalized = normalizeToolResult(partial, true);
-            if (typeof onUpdate === "function") onUpdate(normalized);
-          };
-          const result = await def.execute(input && typeof input === "object" ? input : {}, ctx);
+        execute: async (toolCallId, input, rawCtx) => {
+          const context = createContext(meta, Object.assign({}, rawCtx, { toolCallId }));
+          const result = await def.execute(input && typeof input === "object" ? input : {}, context);
           return normalizeToolResult(result, false);
         },
       });
@@ -661,66 +765,94 @@ function createOwnApi(legacyApi, meta) {
       if (!options || typeof options.handler !== "function") {
         throw new TypeError("registerCommand requires a handler function");
       }
-      legacyApi.registerCommand(String(name), {
+      bridge.registerCommand(meta.extIndex, String(name), {
         description: options.description === undefined ? "" : String(options.description),
         argumentHint: options.argumentHint === undefined ? undefined : String(options.argumentHint),
-        handler: async (args, legacyCtx) => {
-          const ctx = createContext(legacyCtx, meta, legacyApi);
-          return options.handler(String(args === undefined || args === null ? "" : args), ctx);
+        handler: async (args, rawCtx) => {
+          const context = createContext(meta, rawCtx);
+          return options.handler(String(args === undefined || args === null ? "" : args), context);
         },
       });
     },
     registerShortcut(shortcut, options) {
       if (!shortcut) throw new TypeError("registerShortcut requires a shortcut");
       const opts = options && typeof options === "object" ? options : {};
-      legacyApi.registerShortcut(String(shortcut), {
+      bridge.registerShortcut(meta.extIndex, String(shortcut), {
         description: opts.description === undefined ? "" : String(opts.description),
         handler: typeof opts.handler === "function"
-          ? (legacyCtx) => opts.handler(createContext(legacyCtx, meta, legacyApi))
+          ? (rawCtx) => opts.handler(createContext(meta, rawCtx))
           : undefined,
       });
     },
     registerFlag(name, options) {
       if (!name) throw new TypeError("registerFlag requires a name");
-      legacyApi.registerFlag(String(name), options && typeof options === "object" ? options : {});
+      bridge.registerFlag(meta.extIndex, String(name), options && typeof options === "object" ? options : {});
     },
     registerMcpServer(name, config) {
       if (!name) throw new TypeError("registerMcpServer requires a name");
-      legacyApi.registerMcpServer(String(name), config);
+      host("mcp.register", { name: String(name), config: config === undefined ? null : config });
     },
     unregisterMcpServer(name) {
       if (!name) throw new TypeError("unregisterMcpServer requires a name");
-      legacyApi.unregisterMcpServer(String(name));
+      host("mcp.unregister", { name: String(name) });
     },
     on(event, handler) {
       if (typeof handler !== "function") return () => {};
-      return legacyApi.on(mapEvent(event), (payload, legacyCtx) => {
-        return handler(payload, createContext(legacyCtx, meta, legacyApi));
+      return bridge.on(meta.extIndex, mapEvent(event), (payload, rawCtx) => {
+        return handler(payload, createContext(meta, rawCtx));
       });
     },
-    getActiveTools() { return legacyApi.getActiveTools() || []; },
-    setActiveTools(names) { legacyApi.setActiveTools(Array.isArray(names) ? names.map(String) : []); },
-    getAllTools() { return legacyApi.getAllTools() || []; },
-    getFlag(name) { return legacyApi.getFlag(String(name)); },
-    getFlags() { return legacyApi.getFlags() || []; },
-    getSettings() { return legacyApi.getSettings() || {}; },
-    getModel() { return legacyApi.getModel(); },
-    getMcpServers() { return legacyApi.getMcpServers() || []; },
-    registerProvider(name, config) {
-      if (typeof name === "string") legacyApi.registerProvider(name, config);
-      else if (name && typeof name === "object") legacyApi.registerProvider(name);
+    getActiveTools() { return host("tools.listActive", {}) || []; },
+    setActiveTools(names) { host("tools.setActive", { names: Array.isArray(names) ? names.map(String) : [] }); },
+    getAllTools() { return host("tools.listAll", {}) || []; },
+    getFlag(name) {
+      const value = host("flag.get", { name: String(name) });
+      return value === null ? undefined : value;
     },
-    unregisterProvider(name) { legacyApi.unregisterProvider(String(name)); },
+    getFlags() { return host("flag.list", {}) || []; },
+    getSettings() { return host("settings.get", {}) || {}; },
+    getModel() {
+      const snap = host("host.snapshot", {}) || {};
+      return snap.model;
+    },
+    getMcpServers() { return host("mcp.list", {}) || []; },
+    registerProvider(name, config) {
+      let providerName = "";
+      let providerConfig;
+      if (typeof name === "string") {
+        providerName = name;
+        providerConfig = config === undefined ? null : config;
+      } else if (name && typeof name === "object") {
+        providerName = String(name.name || name.id || "");
+        providerConfig = name;
+      }
+      if (providerName) host("provider.register", { name: providerName, config: providerConfig });
+    },
+    unregisterProvider(name) { host("provider.unregister", { name: String(name) }); },
     sendMessage(message, options) {
-      if (typeof legacyApi.sendMessage === "function") return legacyApi.sendMessage(message, options);
-      return Promise.resolve();
+      const payload = {
+        message: message === undefined ? null : message,
+        options: options === undefined ? null : options,
+      };
+      try {
+        return Promise.resolve(host("host.sendMessage", payload));
+      } catch (error) {
+        return Promise.reject(error);
+      }
     },
     sendUserMessage(text, options) {
-      if (typeof legacyApi.sendUserMessage === "function") return legacyApi.sendUserMessage(text, options);
-      return Promise.resolve();
+      const payload = {
+        text: String(text),
+        options: options === undefined ? null : options,
+      };
+      try {
+        return Promise.resolve(host("host.sendUserMessage", payload));
+      } catch (error) {
+        return Promise.reject(error);
+      }
     },
     log(message) {
-      pluginHost.call("plugin.sync", "plugin.log", { message: String(message), plugin: meta.name });
+      host("plugin.log", { message: String(message), plugin: meta.name });
     },
   };
   return api;
@@ -748,16 +880,17 @@ if (typeof globalThis.__pi_cpp_activate_plugin !== "function") {
     if (!plugin || typeof plugin !== "object" || typeof plugin.setup !== "function") {
       throw new TypeError("invalid pi-cpp plugin default export; use definePlugin({ setup(api) { ... } })");
     }
-    const legacyApi = globalThis.__pi_cpp_create_api(
-        extIndex, pluginPath, pluginName, "", "", projectTrusted);
+    const bridge = globalThis.__pi_cpp_bridge;
+    if (!bridge) throw new Error("pi-cpp plugin host bridge is not initialized");
     const info = pluginHost.call("plugin.sync", "plugin.host.info", {}) || {};
+    const extension = bridge.createExtension(extIndex, pluginPath, pluginName, projectTrusted);
     const meta = {
+      extIndex,
       name: plugin.name && String(plugin.name) ? String(plugin.name) : String(pluginName || ""),
-      path: String(pluginPath || ""),
-      cwd: String(info.cwd || ""),
-      sessionId: "",
+      path: String(extension.path || pluginPath || ""),
+      cwd: String(extension.cwd || info.cwd || ""),
     };
-    const api = createOwnApi(legacyApi, meta);
+    const api = createOwnApi(meta);
     return await plugin.setup(api);
   };
 }

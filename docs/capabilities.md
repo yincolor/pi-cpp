@@ -14,7 +14,7 @@
 | MCP | stdio + Streamable HTTP、OAuth、resources/prompts/sampling/elicitation、动态刷新、lazy、缓存、exposure、项目信任门控、CLI | `rpc`、`mock_remote_mcp*` |
 | 插件 | 内嵌 QuickJS 唯一运行时；`pi-cpp` 模块 v0.2（`definePlugin`、`schema`、`createAbortController`、工具/命令/快捷键/flag/MCP/provider/事件注册与查询、消息注入）；`ctx.fs/env/exec/http/models/executeTool/ui/session`；异步宿主调用（`callAsync` + `plugin.cancel` + 进度事件）；看门狗；TS 类型剥离与内容寻址缓存；发现与诊断（`plugins` CLI、`get_plugins`、`doctor`） | `plugins`、`js_*`、`ts_strip`、`rpc_conformance`、`rpc` |
 | Packages | settings `packages`（本地目录 + git，`package.json` `"pi-cpp"` 清单，`plugins/skills/prompts` 过滤）；原生包 CLI（`pi-cpp-package.json`、目录/归档） | `rpc`（`test_pi_config_cli`、`test_example_plugin_packages` 等） |
-| 接口 | RPC（JSONL 命令/事件流）、print/JSON、TUI（RPC 子进程）、CLI 子命令（`auth`/`mcp`/`sessions`/`stats`/`doctor`/`completion`/`packages`/`plugins`/`config`/`import`/`share`/`bug`/`usage`/`update`）、C++ SDK 安装导出 | `rpc`、`rpc_conformance`、`sse`、`keybindings` |
+| 接口 | RPC（JSONL 命令/事件流）、print/JSON、TUI（RPC 子进程）、CLI 子命令（`auth`/`mcp`/`sessions`/`stats`/`doctor`/`completion`/`packages`/`plugins`/`config`/`import`/`share`/`bug`/`usage`/`update`）、C++ SDK 安装导出 | `rpc`、`rpc_conformance`、`api_docs`、`sse`、`keybindings` |
 
 ## 2. 已知限制
 
@@ -30,8 +30,10 @@
   组件/编辑器协议、虚拟模型路由、交互式子进程句柄（`ctx.exec` stdin 仅启动时写入一次）、worker
   线程、插件间通信。插件以用户权限运行，无安全沙箱；项目插件受项目信任门控。详见
   [`plugin-api.md`](plugin-api.md) 与 [`plugins.md`](plugins.md) §7。
-- **插件宿主内部**：`resources/plugins/host_bootstrap.js` 仍包含较大体量的历史通用桥接实现（供
-  `PiCpp.js` 适配层与内部调用使用），公共契约仅限 `pi-cpp` 模块、`api` 与 `ctx`；后续可按需裁剪。
+- **插件宿主内部**：`resources/plugins/host_bootstrap.js` 已裁剪为自有 API 所需的扩展注册表、工具/
+  命令/快捷键调用、事件/钩子分发与 `user_bash` 操作句柄；标准全局由 `resources/plugins/runtime_prelude.js`
+  提供（无 `Buffer`/`process`/`require`/`fetch`/`global` 等 Node/旧兼容全局）。旧渲染/补全/编辑器/
+  虚拟模型桥接已移除，对应 RPC 命令返回确定性默认值。公共契约仍仅限 `pi-cpp` 模块、`api` 与 `ctx`。
 - **Packages**：仅本地目录与 git；npm 源已移除；无 marketplace、远程分发或自更新。
 - **TUI**：行式渲染；不提供主题/键位运行时、全屏 overlay/坐标焦点、鼠标富交互；`/settings` 为行式
   列表；`/resume` 选择器为基础编号列表。

@@ -114,7 +114,7 @@ runtime ──> session ──> agent ──> ai
 | `trust.{hpp,cpp}`、`session_resolve.*`、`file_args.*` | 项目信任存储/判定、会话文件解析、`@file` 与 stdin 输入处理 |
 | `rpc.cpp` | 核心 `RpcServer`：命令循环、JSONL 请求/响应/事件、Agent 运行线程、会话管理、工具/模型/压缩/导出、UI 桥、插件宿主与 MCP 装配、钩子分发、`get_plugins`、`pluginHostBridge`、`runCli` |
 | `tui.cpp`、`keybindings.*`、`clipboard.*` | FTXUI 行式 TUI（仅作为 RPC 子进程客户端：`JsonlProcess` 启动 `pi-cpp --mode rpc`）、键位、剪贴板 |
-| `plugins/` | 插件子系统：`plugin_host.{hpp,cpp}`（发现/加载/调度/宿主桥/诊断）、`plugin_virtual_modules.{hpp,cpp}`（注册 `pi-cpp` 虚拟模块）、`plugin_codemode_worker.*`（codemode 独立 QuickJS worker）、`plugin_sqlite.*`（codemode 的 SQLite 桥） |
+| `plugins/` | 插件子系统：`plugin_host.{hpp,cpp}`（发现/加载/调度/宿主桥/诊断）、`plugin_virtual_modules.{hpp,cpp}`（注册 `pi-cpp` 虚拟模块并提供内嵌 JS 资源）、`plugin_codemode_worker.*`（codemode 独立 QuickJS worker）、`plugin_sqlite.*`（codemode 的 SQLite 桥）；JS 资源在 `resources/plugins/`（`runtime_prelude.js`、`host_bootstrap.js`、`modules/PiCpp.js`） |
 | `mcp.{hpp,cpp}`、`mcp_cli.*`、`mcp_oauth.*` | MCP stdio/Streamable HTTP 客户端、OAuth、资源/提示/采样/elicitation、CLI |
 | `packages.{hpp,cpp}`、`packages_cli.*`、`packages_manager.*` | 原生包状态/安装/CLI、settings `packages` 解析与过滤、插件/skill/prompt 资源注入、`plugins` 静态清单检查（`discoverPluginEntries`、`runPluginsCli`） |
 | `auth.{hpp,cpp}`、`auth_cli.*`、`oauth_flows.*` | 凭据解析/store、OAuth 登录刷新、`auth` CLI |
@@ -176,7 +176,7 @@ RPC 命令 / TUI → RpcServer（prompt / steer / follow_up）
 ```text
 PluginHost（C++ 主线程）
   ├─ JsLoop::callSync（后台 JS loop 线程）
-  │    └─ JsRuntime（QuickJS 上下文，加载 bootstrap + 插件模块）
+  │    └─ JsRuntime（QuickJS 上下文，加载 runtime prelude + bootstrap + 插件模块）
   │         ├─ importModule(pluginPath) → TsTranspiler（如为 TS）→ QuickJS 字节码缓存
   │         ├─ 默认导出检查 __piCppPlugin → 全局 __pi_cpp_activate_plugin
   │         └─ plugin.setup(api)（api/ctx 由 resources/plugins/modules/PiCpp.js 构造）
@@ -192,9 +192,11 @@ PluginHost（C++ 主线程）
        → Core 记录并在 buildSnapshots()/syncExtensionRegistrations() 反映到运行时
 ```
 
-`host_bootstrap.js` 与 `PiCpp.js` 在构建期由 `cmake/generate_plugin_js_header.cmake` 嵌入
-`plugin_js_sources.hpp`（`kBootstrap`/`kPiCpp`），由 `plugin_virtual_modules.cpp` 将 `pi-cpp`
-注册为唯一虚拟模块。`host_bootstrap.js` 内部的 `__pi_cpp_*` 全局与历史桥接代码属于实现细节，
+`runtime_prelude.js`（标准 Web/JS 全局）、`host_bootstrap.js`（自有 API 的扩展注册/事件钩子分发
+核心与 `__pi_cpp_bridge`）与 `modules/PiCpp.js`（公共 `pi-cpp` 模块）在构建期由
+`cmake/generate_plugin_js_header.cmake` 嵌入 `plugin_js_sources.hpp`（`kRuntimePrelude`/`kBootstrap`/
+`kPiCpp`）；`plugin_virtual_modules.cpp` 将 `pi-cpp` 注册为唯一虚拟模块，并在宿主创建 QuickJS
+上下文后依次求值 prelude 与 bootstrap。`host_bootstrap.js` 内部的 `__pi_cpp_*` 全局属于实现细节，
 不是插件公共契约。
 
 ### 3.4 codemode

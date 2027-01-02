@@ -1,14 +1,20 @@
 if(NOT RESOURCE_DIR OR NOT OUTPUT_FILE)
   message(FATAL_ERROR "generate_plugin_js_header.cmake requires RESOURCE_DIR and OUTPUT_FILE")
 endif()
+set(prelude_file "${RESOURCE_DIR}/runtime_prelude.js")
+if(NOT EXISTS "${prelude_file}")
+  message(FATAL_ERROR "Missing plugin runtime prelude resource: ${prelude_file}")
+endif()
 set(bootstrap_file "${RESOURCE_DIR}/host_bootstrap.js")
 if(NOT EXISTS "${bootstrap_file}")
   message(FATAL_ERROR "Missing host bootstrap resource: ${bootstrap_file}")
 endif()
+file(READ "${prelude_file}" prelude_src)
 file(READ "${bootstrap_file}" bootstrap_src)
 file(WRITE "${OUTPUT_FILE}"
   "// Generated from resources/plugins - do not edit\n"
   "#pragma once\n\n"
+  "static const char* const kRuntimePrelude = R\"PIJS(${prelude_src})PIJS\";\n\n"
   "static const char* const kBootstrap = R\"PIJS(${bootstrap_src})PIJS\";\n\n")
 set(modules_dir "${RESOURCE_DIR}/modules")
 file(GLOB plugin_module_files RELATIVE "${modules_dir}" "${modules_dir}/*.js")

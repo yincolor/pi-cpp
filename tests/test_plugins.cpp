@@ -573,6 +573,47 @@ export default definePlugin({
     }
   }
 
+
+  // Runtime prelude: curated standard globals are available and Node/legacy shims are absent.
+  {
+    const fs::path gWork = temp / "globals_work";
+    const fs::path gAgent = temp / "globals_agent";
+    fs::create_directories(gWork);
+    fs::create_directories(gAgent);
+    writeFile(gWork / ".pi-cpp" / "plugins" / "globals" / "index.js", R"JS(import { definePlugin } from "pi-cpp";
+export default definePlugin({
+  name: "globals",
+  setup(api) {
+    api.registerTool({
+      name: "globals_probe",
+      description: "runtime prelude probe",
+      parameters: { type: "object" },
+      async execute() {
+        const present = [
+          "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "AbortController",
+          "structuredClone", "btoa", "atob", "console", "setTimeout", "setInterval",
+          "setImmediate", "queueMicrotask", "EventTarget",
+        ].every((name) => globalThis[name] !== undefined);
+        const absent = ["Buffer", "process", "require", "fetch", "global"].every(
+          (name) => typeof globalThis[name] === "undefined");
+        const url = new URL("https://example.com/a?b=1");
+        return present && absent && url.searchParams.get("b") === "1" ? "GLOBALS_OK" : "GLOBALS_BAD";
+      },
+    });
+  },
+});
+)JS");
+    PluginHost globalsHost(gWork.string(), gAgent.string(), true, {}, {}, {}, {}, true);
+    check(globalsHost.loadedCount() == 1 && globalsHost.tools().size() == 1,
+          "runtime prelude probe plugin loaded");
+    if (!globalsHost.tools().empty()) {
+      pi::agent::CancelToken cancel;
+      auto result = globalsHost.tools()[0]->execute("globals-1", Json::object(), cancel, {});
+      check(!result.isError && contentText(result.content) == "GLOBALS_OK",
+            ("runtime prelude globals: " + contentText(result.content)).c_str());
+    }
+  }
+
   if (hadEnv) testSetEnv("PI_OWN_TEST_ENV", savedEnv.c_str());
   else testUnsetEnv("PI_OWN_TEST_ENV");
   fs::remove_all(temp, ec);
